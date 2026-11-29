@@ -1238,7 +1238,7 @@ pub fn send_tcp_window(
         return false;
     }
     let packet_length = 34 + tcp_length;
-    packet[..6].copy_from_slice(&config.gateway_mac);
+    packet[..6].copy_from_slice(&next_hop(&config, destination));
     packet[6..12].copy_from_slice(&config.mac);
     packet[12..14].copy_from_slice(&[0x08, 0x00]);
     packet[14] = 0x45;
@@ -1376,6 +1376,74 @@ pub fn ipv6_addresses(mac: [u8; 6]) -> ([u8; 16], Option<[u8; 16]>) {
 
 pub fn local_address() -> [u8; 4] {
     CONFIG.lock().local_ip
+}
+
+/// Devices on the same network (a phone, say) and their card addresses, so
+/// replies go straight to them instead of through the router.
+static NEIGHBORS: TicketLock<([([u8; 4], [u8; 6]); 8], usize)> = TicketLock::new(([([0; 4], [0; 6]); 8], 0));
+
+fn remember_neighbor(ip: [u8; 4], mac: [u8; 6]) {
+    let config = *CONFIG.lock();
+    if !config.ready || mac == config.gateway_mac || ip == [0; 4] || mac[0] & 1 != 0 {
+        return;
+    }
+    let mut neighbors = NEIGHBORS.lock();
+    if let Some(entry) = neighbors.0.iter_mut().find(|entry| entry.0 == ip) {
+        entry.1 = mac;
+        return;
+    }
+    let slot = neighbors.1;
+    neighbors.0[slot] = (ip, mac);
+    neighbors.1 = (slot + 1) % 8;
+}
+
+fn next_hop(config: &NetworkConfig, destination: [u8; 4]) -> [u8; 6] {
+    NEIGHBORS
+        .lock()
+        .0
+        .iter()
+        .find(|entry| entry.0 == destination)
+        .map_or(config.gateway_mac, |entry| entry.1)
+}
+
+/// Learns neighbors from a received frame and answers ARP requests for this
+/// host's address. True when the frame was ARP (nothing more to do with it).
+pub fn handle_link_frame(frame: &[u8]) -> bool {
+    if frame.len() < 42 {
+        return false;
+    }
+    let mut mac = [0u8; 6];
+    let mut ip = [0u8; 4];
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        0x0800 => {
+            mac.copy_from_slice(&frame[6..12]);
+            ip.copy_from_slice(&frame[26..30]);
+            remember_neighbor(ip, mac);
+            false
+        }
+        0x0806 => {
+            if frame[14..22] != [0, 1, 8, 0, 6, 4, 0, 1] && frame[14..22] != [0, 1, 8, 0, 6, 4, 0, 2] {
+                return true;
+            }
+            mac.copy_from_slice(&frame[22..28]);
+            ip.copy_from_slice(&frame[28..32]);
+            remember_neighbor(ip, mac);
+            let config = *CONFIG.lock();
+            if frame[21] == 1 && config.ready && config.local_ip != [0; 4] && frame[38..42] == config.local_ip {
+                let mut reply = [0u8; 60];
+                reply[..6].copy_from_slice(&mac);
+                reply[6..12].copy_from_slice(&config.mac);
+                reply[12..22].copy_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 2]);
+                reply[22..28].copy_from_slice(&config.mac);
+                reply[28..32].copy_from_slice(&config.local_ip);
+                reply[32..38].copy_from_slice(&mac);
+                reply[38..42].copy_from_slice(&ip);
+                let _ = crate::nic::transmit(&reply);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Validates an Ethernet frame as an unfragmented IPv4/TCP segment addressed

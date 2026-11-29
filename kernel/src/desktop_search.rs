@@ -3,8 +3,13 @@ use super::*;
 pub(super) const SEARCH_MAX: usize = 24;
 const OPEN_NS: u64 = 300_000_000;
 const CLOSE_NS: u64 = 240_000_000;
-pub(super) const SEARCH_PILL: Rect = Rect::new(166, 64, 420, 60);
-const ROW_HEIGHT: i32 = 34;
+pub(super) const SEARCH_PILL: Rect = Rect::new(167, 150, 419, 67);
+/// The results card under the pill, as designed.
+const SEARCH_PANEL: Rect = Rect::new(167, 232, 419, 181);
+const ROW_HEIGHT: i32 = 37;
+const PANEL_ROWS: usize = 4;
+/// What the pill and card grow out of.
+const SEARCH_CENTRE: Point = Point::new(376, 281);
 
 /// One Spotlight result.
 #[derive(Clone, Copy)]
@@ -15,11 +20,12 @@ enum Hit {
     App(usize),
     Setting(u8),
     Web,
+    File(u8),
 }
 
 /// System actions Spotlight can run: the label (off, on) and the words that
 /// find it.
-const ACTIONS: [(&str, &str, &str); 13] = [
+const ACTIONS: [(&str, &str, &str); 18] = [
     ("Lock screen", "Lock screen", "lock"),
     ("Restart", "Restart", "restart reboot"),
     ("Shut down", "Shut down", "shut down shutdown power off turn off"),
@@ -33,7 +39,55 @@ const ACTIONS: [(&str, &str, &str); 13] = [
     ("Show Linux apps", "Show Linux apps", "linux apps debian"),
     ("Turn on game mode", "Turn off game mode", "game mode gaming crosshair play"),
     ("Next terminal theme", "Next terminal theme", "terminal theme colours colors style look"),
+    ("Lock USB drives", "Unlock USB drives", "usb lock unlock drives lockdown ports stick"),
+    ("Clean up storage", "Clean up storage", "clean cleanup storage space disk free trash temp junk"),
+    ("Turn on Work focus", "Turn off Work focus", "focus work concentrate study quiet do not disturb"),
+    ("Turn on Sleep focus", "Turn off Sleep focus", "focus sleep night bed bedtime dim quiet"),
+    ("Turn on live wallpaper", "Turn off live wallpaper", "live wallpaper animated moving silk motion background lag slow"),
 ];
+
+/// Focus modes: 0 off, 1 Work (notifications held), 2 Sleep (held, dimmed,
+/// battery saver). What was on before is put back when focus ends.
+static FOCUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+static FOCUS_BEFORE: crate::sync::TicketLock<(bool, bool, u8)> = crate::sync::TicketLock::new((false, false, 100));
+
+fn focus() -> u8 {
+    FOCUS.load(Ordering::Relaxed)
+}
+
+impl DesktopState {
+    fn set_focus(&mut self, mode: u8) {
+        let before = FOCUS.swap(mode, Ordering::Relaxed);
+        if before == mode {
+            return;
+        }
+        let now = crate::time::monotonic_nanoseconds();
+        if before == 0 {
+            *FOCUS_BEFORE.lock() = (crate::notify::do_not_disturb(), self.battery_saver, self.brightness);
+        }
+        let (quiet, saver, brightness) = *FOCUS_BEFORE.lock();
+        if before == 2 {
+            self.set_battery_saver(saver);
+            self.set_brightness(brightness, now);
+        }
+        match mode {
+            0 => {
+                crate::notify::set_do_not_disturb(quiet);
+                crate::notify::push(1, "Focus off", "Notifications are back.");
+            }
+            1 => {
+                crate::notify::push(1, "Work focus on", "Notifications wait in the list until you turn it off.");
+                crate::notify::set_do_not_disturb(true);
+            }
+            _ => {
+                crate::notify::push(1, "Sleep focus on", "Quiet, dimmed and saving battery.");
+                crate::notify::set_do_not_disturb(true);
+                self.set_battery_saver(true);
+                self.set_brightness(brightness.min(30), now);
+            }
+        }
+    }
+}
 
 fn action_on(state: &DesktopState, index: usize) -> bool {
     match index {
@@ -43,6 +97,10 @@ fn action_on(state: &DesktopState, index: usize) -> bool {
         8 => state.battery_saver,
         9 => state.airplane,
         11 => game_mode(),
+        13 => crate::xhci::usb_lockdown(),
+        17 => super::wallpaper::live_enabled(),
+        15 => focus() == 1,
+        16 => focus() == 2,
         _ => false,
     }
 }
@@ -53,6 +111,63 @@ fn action_label(state: &DesktopState, index: usize) -> &'static str {
 }
 
 /// Whether `needle` starts a word of `haystack` or appears in `label`.
+/// Files whose names match the query, found once per query.
+struct FoundFiles {
+    query: [u8; SEARCH_MAX],
+    query_len: usize,
+    count: usize,
+    paths: [shell::Text<160>; 3],
+    folders: [bool; 3],
+}
+
+static FOUND: crate::sync::TicketLock<FoundFiles> = crate::sync::TicketLock::new(FoundFiles {
+    query: [0; SEARCH_MAX],
+    query_len: usize::MAX,
+    count: 0,
+    paths: [shell::Text::new(); 3],
+    folders: [false; 3],
+});
+
+/// Looks through Home, Documents and Downloads for names with the query in
+/// them (only when the query changed).
+fn find_files(needle: &[u8]) {
+    let mut found = FOUND.lock();
+    if found.query_len == needle.len() && found.query[..needle.len()] == *needle {
+        return;
+    }
+    found.query[..needle.len()].copy_from_slice(needle);
+    found.query_len = needle.len();
+    found.count = 0;
+    let Ok(text) = core::str::from_utf8(needle) else {
+        return;
+    };
+    if needle.len() < 2 {
+        return;
+    }
+    let mut rows = [DirEntryRow::EMPTY; 48];
+    for (_, folder) in files_places().iter().take(3) {
+        let (count, _) = list_directory(folder, &mut rows);
+        for row in &rows[..count] {
+            if found.count == found.paths.len() {
+                return;
+            }
+            if !ascii_contains(row.name_str(), text) {
+                continue;
+            }
+            let slot = found.count;
+            let mut path: shell::Text<160> = shell::Text::new();
+            if path.push_str_checked(folder)
+                && path.push_str_checked("/")
+                && path.push_str_checked(row.name_str())
+            {
+                found.paths[slot] = path;
+                found.folders[slot] = row.is_dir;
+                found.count += 1;
+            }
+        }
+    }
+}
+
 fn finds(needle: &[u8], label: &str, words: &str) -> bool {
     let contains = |text: &str| {
         text.as_bytes()
@@ -204,7 +319,7 @@ fn calculate(text: &[u8]) -> Option<i64> {
     (calc.at == text.len()).then_some(value)
 }
 
-fn format_number(value: i64, out: &mut ClockBuffer) {
+fn format_number(value: i64, out: &mut impl core::fmt::Write) {
     let negative = value < 0;
     let magnitude = value.unsigned_abs();
     let whole = magnitude / ONE as u64;
@@ -234,23 +349,36 @@ fn results(state: &DesktopState, out: &mut [Hit; 8]) -> usize {
     if let Some(value) = calculate(needle) {
         add(Hit::Calc(value), &mut count);
     }
-    if needle.len() >= 2 {
-        for index in 0..ACTIONS.len() {
-            if finds(needle, action_label(state, index), ACTIONS[index].2) {
-                add(Hit::Action(index), &mut count);
-            }
-        }
-    }
     for index in 0..launcher_len() {
         let name = launcher_name(index);
-        if needle.is_empty() || finds(needle, name, "") {
+        let found = if crate::settings::app_hidden(name) {
+            !super::decoy() && name.as_bytes().eq_ignore_ascii_case(needle)
+        } else {
+            needle.is_empty() || finds(needle, name, "")
+        };
+        if found {
             add(Hit::App(index), &mut count);
+        }
+    }
+    {
+        let found = FOUND.lock();
+        if found.query_len == needle.len() && found.query[..needle.len()] == *needle {
+            for slot in 0..found.count {
+                add(Hit::File(slot as u8), &mut count);
+            }
         }
     }
     if needle.len() >= 2 {
         for (page, name) in settings_ui::PAGES.iter().enumerate() {
             if finds(needle, name, "settings") {
                 add(Hit::Setting(page as u8), &mut count);
+            }
+        }
+    }
+    if needle.len() >= 2 {
+        for index in 0..ACTIONS.len() {
+            if finds(needle, action_label(state, index), ACTIONS[index].2) {
+                add(Hit::Action(index), &mut count);
             }
         }
     }
@@ -263,17 +391,18 @@ fn results(state: &DesktopState, out: &mut [Hit; 8]) -> usize {
     count
 }
 
-/// How many result rows fit between the pill and the dock.
-fn rows_that_fit() -> usize {
-    ((DOCK_RECT.y - 8 - (SEARCH_PILL.bottom() + 12) + 8) / (ROW_HEIGHT + 8)).max(1) as usize
+/// The first result shown: the card holds `PANEL_ROWS` and follows focus.
+fn first_shown(focus: usize) -> usize {
+    focus.saturating_sub(PANEL_ROWS - 1)
 }
 
+/// Row `slot` of the card (0 = top row shown).
 fn row_rect(slot: usize) -> Rect {
     Rect::new(
-        SEARCH_PILL.x + 22,
-        SEARCH_PILL.bottom() + 12 + slot as i32 * (ROW_HEIGHT + 8),
-        SEARCH_PILL.width - 44,
-        ROW_HEIGHT,
+        SEARCH_PANEL.x + 24,
+        SEARCH_PANEL.y + 20 + slot as i32 * ROW_HEIGHT,
+        SEARCH_PANEL.width - 48,
+        ROW_HEIGHT - 4,
     )
 }
 
@@ -322,6 +451,25 @@ impl DesktopState {
                 self.set_app(DesktopApp::Settings);
                 self.settings_show_page(page);
             }
+            Hit::File(slot) => {
+                let (path, folder) = {
+                    let found = FOUND.lock();
+                    (found.paths[slot as usize], found.folders[slot as usize])
+                };
+                let (parent, name) = match path.as_str().rfind('/') {
+                    Some(cut) => (&path.as_str()[..cut], &path.as_str()[cut + 1..]),
+                    None => ("/", path.as_str()),
+                };
+                self.open_files();
+                self.files_path.clear();
+                let _ = self.files_path.push_str_checked(if folder { path.as_str() } else { parent });
+                self.files_reload();
+                if !folder {
+                    self.files_selected = (0..self.files_entry_count)
+                        .find(|&index| self.files_entries[index].name_str() == name)
+                        .unwrap_or(usize::MAX);
+                }
+            }
             Hit::Web => {
                 let mut url = [0u8; MAX_URL];
                 let prefix = b"https://lite.duckduckgo.com/lite/?q=";
@@ -368,6 +516,19 @@ impl DesktopState {
                     TERMINAL_THEME.store(next, Ordering::Relaxed);
                     crate::notify::push(1, "Terminal theme", TERMINAL_THEMES[next].name);
                 }
+                13 => crate::xhci::set_usb_lockdown(!crate::xhci::usb_lockdown()),
+                14 => self.clean_up_now(),
+                15 => self.set_focus(if focus() == 1 { 0 } else { 1 }),
+                16 => self.set_focus(if focus() == 2 { 0 } else { 2 }),
+                17 => {
+                    let on = !super::wallpaper::live_enabled();
+                    super::wallpaper::set_live_enabled(on);
+                    crate::notify::push(
+                        1,
+                        if on { "Live wallpaper on" } else { "Live wallpaper off" },
+                        if on { "Silk follows the pointer. It costs speed on big screens." } else { "The wallpaper stays still." },
+                    );
+                }
                 _ => self.show_linux_apps(),
             },
         }
@@ -384,6 +545,7 @@ impl DesktopState {
             DesktopKey::Backspace => {
                 self.search_len = self.search_len.saturating_sub(1);
                 self.search_focus = 0;
+                find_files(&self.search_input[..self.search_len]);
             }
             DesktopKey::Character(ch)
                 if ch.is_ascii()
@@ -393,6 +555,7 @@ impl DesktopState {
                 self.search_input[self.search_len] = ch as u8;
                 self.search_len += 1;
                 self.search_focus = 0;
+                find_files(&self.search_input[..self.search_len]);
                 self.search_typed_ns = crate::time::monotonic_nanoseconds();
                 self.motion_until_ns = self.motion_until_ns.max(self.search_typed_ns + 300_000_000);
             }
@@ -416,19 +579,23 @@ impl DesktopState {
         }
         let mut hits = [Hit::Web; 8];
         let count = results(self, &mut hits);
-        for (slot, &hit) in hits.iter().enumerate().take(count.min(rows_that_fit())) {
+        let first = first_shown(self.search_focus);
+        for slot in 0..count.saturating_sub(first).min(PANEL_ROWS) {
             if row_rect(slot).contains(point) {
-                self.search_run(hit);
+                self.search_run(hits[first + slot]);
                 return Some(DesktopAction::Redraw);
             }
         }
-        if !SEARCH_PILL.contains(point) {
+        if !SEARCH_PILL.contains(point) && !SEARCH_PANEL.contains(point) {
             self.close_search();
         }
         Some(DesktopAction::Redraw)
     }
 }
 
+/// Spotlight as designed: a dark glass search pill over a results card,
+/// both growing out of the middle of the screen on the design's spring
+/// while the results fade in; the dock steps aside meanwhile.
 pub(super) fn draw_search(
     painter: &mut Painter<'_>,
     layout: Layout,
@@ -439,28 +606,28 @@ pub(super) fn draw_search(
     if !state.search_visible(now) {
         return;
     }
-    let progress = if state.search_open {
-        ease_out_back_milli(progress_of(now, state.search_at_ns, OPEN_NS))
+    let mut spring = motion::Motion::at(if state.search_open { 70 } else { 1_000 });
+    spring.aim(if state.search_open { 1_000 } else { 0 }, motion::POP, state.search_at_ns);
+    let grow = spring.value(now).clamp(0, 1_000);
+    if grow < 30 {
+        return;
+    }
+    let layout = grow_from(layout, SEARCH_CENTRE, grow);
+    let age = now.saturating_sub(state.search_at_ns);
+    let fade = if state.search_open {
+        ease_out_milli(progress_of(age, 0, 1_000_000_000)) as i32
     } else {
-        1000 - ease_in_out_milli(progress_of(now, state.search_at_ns, CLOSE_NS))
+        grow
     };
-    let rise = (1000 - progress) * 46 / 1000;
-    let grow = progress.clamp(0, 1200);
-    let width = SEARCH_PILL.width * (600 + grow * 4 / 10) / 1000;
-    let mut pill = Rect::new(
-        SEARCH_PILL.x + (SEARCH_PILL.width - width) / 2,
-        SEARCH_PILL.y - rise,
-        width,
-        SEARCH_PILL.height,
-    );
-    pill.y = pill.y.max(-30);
     let mut style = setup_field_style();
     style.tint = Rgba::new(0, 0, 0, 51);
     style.border = Rgba::new(0, 0, 0, 255);
     style.border_width = 1;
     style.inner_highlight = Rgba::new(255, 255, 255, 30);
-    let radii = CornerRadii::all(pill.height / 2);
-    let _ = frost_mode(painter, layout, pill, radii, style, 0xae72_0001, true);
+    let moving = grow < 1_000;
+    let pill = SEARCH_PILL;
+    let _ = frost_mode(painter, layout, pill, CornerRadii::all(pill.height / 2), style, 0xae72_0001, moving);
+    let _ = frost_mode(painter, layout, SEARCH_PANEL, CornerRadii::all(46), style, 0xae72_0002, moving);
     let mut line = ClockBuffer::new();
     let query = core::str::from_utf8(&state.search_input[..state.search_len]).unwrap_or("");
     if state.search_len == 0 {
@@ -471,137 +638,83 @@ pub(super) fn draw_search(
     if state.search_open && (now / 520_000_000).is_multiple_of(2) {
         let _ = line.write_str("_");
     }
-    let x = pill.x + 42;
     text(
         painter,
         layout,
         font,
-        Point::new(x, pill.y + pill.height / 2 - 9),
+        Point::new(pill.x + 42, pill.y + pill.height / 2 - 10),
         line.as_str(),
-        18,
+        20,
         if state.search_len == 0 {
-            Color::rgb(232, 232, 236)
+            Color::rgb(190, 190, 196)
         } else {
             Color::rgb(255, 255, 255)
         },
     );
-    let since_typed = now.saturating_sub(state.search_typed_ns);
-    if since_typed < 260_000_000 {
-        let pulse = 260_000_000 - since_typed;
-        painter.stroke_rounded_rect(
-            layout.rect(pill.expand((pulse / 50_000_000) as i32 + 1)),
-            layout.radii(CornerRadii::all(pill.height / 2 + 4)),
-            2,
-            Rgba::new(255, 255, 255, (pulse * 140 / 260_000_000) as u8),
-        );
-    }
-    if progress < 700 {
-        return;
-    }
     let mut hits = [Hit::Web; 8];
     let count = results(state, &mut hits);
-    let age = if state.search_open {
-        now.saturating_sub(state.search_at_ns)
-    } else {
-        0
-    };
-    for (slot, &hit) in hits.iter().enumerate().take(count.min(rows_that_fit())) {
-        let delay = 140_000_000 + slot as u64 * 45_000_000;
-        let arrive = ease_out_milli(progress_of(age.saturating_sub(delay), 0, 260_000_000)) as i32;
-        if arrive <= 0 {
-            continue;
+    let ink = |level: i32| mix_color(Color::rgb(40, 40, 44), Color::rgb(255, 255, 255), fade * level / 1_000);
+    if count == 0 {
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(SEARCH_PANEL.x + 66, SEARCH_PANEL.y + 28),
+            "Nothing found",
+            20,
+            ink(800),
+        );
+        return;
+    }
+    let first = first_shown(state.search_focus);
+    for slot in 0..count.saturating_sub(first).min(PANEL_ROWS) {
+        let index = first + slot;
+        let hit = hits[index];
+        let row = row_rect(slot);
+        if index == state.search_focus && state.search_open {
+            let y = motion::tween(motion::tween_key(9, 0), row.y, motion::QUICK, now);
+            painter.fill_rounded_rect(
+                layout.rect(Rect::new(row.x, y, row.width, row.height)),
+                layout.radii(CornerRadii::all(row.height / 2)),
+                Rgba::new(255, 255, 255, (fade * 34 / 1_000) as u8),
+            );
         }
-        let mut row = row_rect(slot);
-        row.y += (1000 - arrive) * 16 / 1000;
-        let focused = slot == state.search_focus;
-        let radius = layout.radii(CornerRadii::all(ROW_HEIGHT / 2));
-        painter.fill_rounded_rect(
-            layout.rect(row),
-            radius,
-            Rgba::new(
-                if focused { 255 } else { 226 },
-                if focused { 255 } else { 238 },
-                if focused { 255 } else { 244 },
-                (arrive * if focused { 150 } else { 84 } / 1000) as u8,
-            ),
-        );
-        painter.stroke_rounded_rect(
-            layout.rect(row),
-            radius,
-            1,
-            Rgba::new(255, 255, 255, (arrive * 120 / 1000) as u8),
-        );
-        let mut label = ClockBuffer::new();
-        let kind = match hit {
+        let mut label = ClockBuffer56::new();
+        match hit {
             Hit::Calc(value) => {
                 let _ = label.write_str("= ");
                 format_number(value, &mut label);
-                "Enter copies"
+                let _ = label.write_str("  (Enter copies)");
             }
             Hit::Action(index) => {
-                let _ = label.write_str(action_label(state, index));
-                "Action"
+                let _ = write!(label, "Actions: {}", action_label(state, index));
             }
             Hit::App(index) => {
-                let _ = label.write_str(launcher_name(index));
-                "App"
+                let _ = write!(label, "Apps: {}", launcher_name(index));
             }
             Hit::Setting(page) => {
-                let _ = label.write_str(settings_ui::PAGES[page as usize]);
-                "Settings"
+                let _ = write!(label, "Settings: {}", settings_ui::PAGES[page as usize]);
+            }
+            Hit::File(slot) => {
+                let found = FOUND.lock();
+                let path = found.paths[slot as usize];
+                let name = path.as_str().rsplit('/').next().unwrap_or("");
+                let _ = write!(label, "Files: {}", name.get(..name.len().min(34)).unwrap_or(name));
             }
             Hit::Web => {
-                let _ = label.write_str("Search the web for \"");
+                let _ = label.write_str("Web: ");
                 let query = core::str::from_utf8(&state.search_input[..state.search_len]).unwrap_or("");
-                let _ = label.write_str(query.get(..query.len().min(24)).unwrap_or(""));
-                let _ = label.write_str("\"");
-                "Web"
+                let _ = label.write_str(query.get(..query.len().min(28)).unwrap_or(""));
             }
-        };
+        }
         text(
             painter,
             layout,
             font,
-            Point::new(row.x + 18, row.y + ROW_HEIGHT / 2 - 7),
+            Point::new(SEARCH_PANEL.x + 66, row.y + row.height / 2 - 10),
             label.as_str(),
-            14,
-            Color::rgb(14, 22, 28),
-        );
-        text(
-            painter,
-            layout,
-            font,
-            Point::new(row.right() - 96, row.y + ROW_HEIGHT / 2 - 5),
-            kind,
-            10,
-            Color::rgb(36, 44, 52),
-        );
-    }
-    if count > 0 && state.search_open {
-        // The focus ring glides between rows.
-        let target = layout.rect(row_rect(state.search_focus.min(count.min(rows_that_fit()) - 1)).expand(2));
-        let y = motion::tween(motion::tween_key(9, 0), target.y, motion::QUICK, now);
-        painter.stroke_rounded_rect(
-            Rect::new(target.x, y, target.width, target.height),
-            layout.radii(CornerRadii::all(ROW_HEIGHT / 2 + 2)),
-            2,
-            Rgba::new(255, 255, 255, 190),
-        );
-    }
-    if count == 0 {
-        centered_text(
-            painter,
-            layout,
-            font,
-            Rect::new(
-                SEARCH_PILL.x,
-                SEARCH_PILL.bottom() + 14,
-                SEARCH_PILL.width,
-                30,
-            ),
-            "Nothing found",
-            14,
-            Color::rgb(30, 44, 54),
+            20,
+            ink(if index == state.search_focus { 1_000 } else { 820 }),
         );
     }
 }

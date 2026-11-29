@@ -4,6 +4,221 @@ All notable changes to AerOS. Versions are not tagged yet; everything below is u
 
 ## Unreleased
 
+### Figma pass: indicators, Spotlight, quick-settings menus (November 2026)
+
+- Volume and brightness indicators redrawn to the design: a slim frosted
+  pill at the screen edge with a level fill and smooth speaker/sun icons.
+- Spotlight redesigned: a dark glass pill with a results card under it,
+  growing out of the screen centre on the design's spring; the dock steps
+  aside while it is open. Results are labelled (Apps, Files, Settings,
+  Actions, Web) and file names in Home, Documents and Downloads are found.
+- Quick settings: resting on the power button opens a Shutdown / Restart /
+  Sleep menu; clicking the Wi-Fi pill lists nearby networks to join
+  (secured ones ask for the password in Settings).
+- Opening quick settings, the lock clock and the dock use the springs and
+  timings from the Figma motion.
+- No more wallpaper strip behind the dock: the dock caches kept a copy of
+  the wallpaper and pasted it back after it changed.
+- Glass and window buttons are no longer blocky on HiDPI screens: frost was
+  sampled in 3x3-pixel blocks at rest and the close cross was built from
+  single pixels; both are smooth now.
+- The live wallpaper renders in bands across up to four spare cores and
+  paces itself faster, so it keeps up on 2880x1800 screens.
+- Files: the path bar takes typing (click it or press Ctrl+L; the path
+  starts selected, "~" is home, Enter goes there).
+- Files right-click menus from the design: on an item Open, Properties,
+  Scan with Shield, Copy, Cut and More options (Rename, Delete, Hide, Copy
+  path); on empty space Show hidden items, New folder, New file, Paste,
+  Open in terminal (the Terminal starts in that folder) and Refresh.
+  Shift+F10 opens them from the keyboard.
+- Fixed the quick-settings power menu opening on the wrong button.
+- Bluetooth scans now find classic devices (headphones, older mice): the
+  event mask left out extended inquiry results, so they were dropped.
+  Classic devices without a name in their reply are asked for it.
+- Bluetooth pairing for LE keyboards and mice: click one in Settings >
+  Bluetooth (it should be in pairing mode). AerOS connects, pairs ("Just
+  Works"), switches it to boot mode and feeds its keys and movement in like
+  a USB one. Pairings are kept in BTKEYS.DAT on the boot partition and the
+  device reconnects by itself. Not yet: passkey pairing, classic Bluetooth,
+  headphones/audio, devices without boot mode.
+- Password-protected folders: Files > right-click empty space > Lock with
+  password. Opening the folder (or anything inside it) asks for your account
+  password, with the sign-in backoff after wrong tries; it locks again when
+  you leave it or lock the screen. The lock guards Files, it doesn't encrypt.
+- Escape in an empty launcher search now closes the launcher.
+- Spellcheck in Notes: misspelled words get a red wavy underline (75,000
+  American and British English words from SCOWL), and after a finished word
+  Notes offers the closest spelling: "Did you mean ...? Press Tab".
+- Self-healing system files: AerOS keeps a checked copy of its system files
+  (VMLINUZ, INITRD, FIRMWARE.PAK, the MediaTek Wi-Fi/Bluetooth firmware) in
+  /HEAL on the boot partition. Each boot a spare core hashes them; a damaged
+  or missing one is put back from its copy, verified, and a notification
+  says so. Installing a new AerOS takes fresh copies. Copies always leave
+  32 MB free, so on a nearly full partition the biggest files go without.
+  Settings > Power > Self-heal turns it off, which deletes the copies and
+  shows the space freed.
+- iPhone clipboard: Settings > Account > iPhone clipboard starts a small
+  service on your Wi-Fi network. An iOS Shortcut sends text to AerOS's
+  clipboard (POST /clip) or fetches it (GET /clip) with the pairing code
+  shown there; five wrong codes block for a minute, and nothing is served
+  while AerOS is locked. AerOS now answers ARP requests for its address,
+  so devices on the same network can reach it at all.
+- Duress PIN: Settings > Account > Duress PIN (or `duress` in Terminal)
+  sets a second sign-in code. Signing in with it opens a decoy session:
+  the desktop starts clean, locked folders and hidden items are gone from
+  Files, hidden apps can't be found, and `ear`, `passwd` and `duress` refuse
+  even the real password. Nothing is deleted; signing in with the real
+  password brings everything back. Stored in DURESS.DAT, apart from the
+  account file.
+- Wi-Fi on the laptop dropped 30 seconds after every join. The firmware's
+  beacon watch now gets the access point's beacon interval and DTIM as
+  Linux sends them, and a reported beacon loss is checked with a probe to
+  the access point before AerOS disconnects (not yet tried on the laptop).
+- Liquid glass: thinner, clearer glass with a rounded lens edge that bends
+  the background steeply only at the rim, a bright specular rim toward the
+  light and a softer one opposite. No more grain, dark shaded band or wide
+  rainbow fringes; Radeon and CPU glass match. Glass settings saved by the
+  old thick glass keep only their colour.
+- Quick settings light up under the pointer like light poured into the
+  glass: the colour there gets brighter and richer, the rim nearest the
+  cursor catches the light, the glass swells slightly under it, and the
+  light trails the pointer on a spring.
+- Faster glass on the Radeon: each glass panel is one GPU submission (the
+  four blur passes and the shading batched with cache syncs) instead of
+  five, the fence is polled instead of sleeping a tick per step, pixels move
+  between the frame and the GPU a row at a time, and the hover light runs in
+  the shader too. If the GPU's first glass doesn't match the CPU's, AerOS
+  draws glass on the CPU for the rest of that boot. The redraw log's
+  frost_us now splits glass time into shadow, GPU, capture, blur, shading.
+- Fixed a kernel panic when the pointer touched a round quick-settings
+  button (the hover light's corner radius came out one pixel too big).
+- The click ripple in app windows is gone (it held full-screen redraws for
+  almost half a second after every click, which made dragging windows stick).
+- Radeon present, step one of a full-GPU desktop: once the Linux driver has
+  the screen, AerOS draws into a frame the GPU can read and write. Glass is
+  shaded straight into that frame on the GPU (no copies in or out), and the
+  GPU copies each finished frame to the screen instead of the CPU comparing
+  and copying 20 MB. Any GPU failure falls back to the old CPU paths for the
+  rest of that boot. Logged as `AEROS_GPU_FRAME` and "gpu present" in
+  LINUX.LOG (not yet tried on the laptop).
+- Fixed: the shared frame above never switched on, because the screen's
+  address was forgotten once the desktop took it over.
+- Hardware cursor on the Radeon: once the Linux driver drives a single
+  screen, the pointer (halo, fill and outline, at the screen's zoom) goes
+  on the display's cursor plane, and moving it is an async plane update:
+  nothing is erased or redrawn and it no longer waits for a slow frame. It
+  hides over the Linux window like before. If a plane update fails, AerOS
+  draws the pointer itself again. The QEMU KMS self-test pipeline gained a
+  cursor plane with an async path, so this runs in the VM too.
+- The hardware cursor was on but invisible on the laptop: the pointer image
+  was written before the driver moved the buffer into VRAM. It is written
+  again once the plane holds it, read back, and if no pixel shows up AerOS
+  switches the plane off and draws the pointer itself.
+- Power menu is the new design only: clicking the power button in quick
+  settings (or the power key) holds the Shutdown / Restart / Sleep menu
+  open instead of opening the old Terminal / Task manager / Lock screen.
+  Up/Down and Enter pick a row, Escape closes it. The menu card is darker,
+  as designed.
+- Menus light the row under the pointer: the feather menu (Parcel is no
+  longer always blue), the right-click menus and the power menu use the
+  design's blue (#459BF8) on the hovered or keyboard-picked row, and nothing
+  is lit until then.
+- New profile picture on the sign-in screen: the white feather on a black
+  disc (assets/avatar-leaf.png), drawn smoothly at any screen size.
+- Faster after a GPU hiccup: a GPU job that was merely slow (the desktop
+  thread held up) could count as a hang after 500 ms and switch GPU glass and
+  GPU present off for the whole boot; it now gets 2 s and slow jobs are
+  logged. A glass failure no longer stops GPU present, and if present does
+  stop, the Linux window's fast path goes back to CPU copies instead of
+  redrawing the whole desktop for every frame.
+- Much faster glass on the Radeon. Every GPU job took 120 to 150 ms on the
+  laptop, and some never finished. The likely cause is the graphics block
+  powering itself down (GFXOFF) with the job left waiting for it, so AerOS
+  now keeps it powered while a job runs (it still powers down after 100 ms
+  idle). The
+  blur is also a sliding window now: each pixel costs a few memory reads
+  instead of up to 77 per pass, with exactly the same result. Slow jobs are
+  logged with their size, the GPU clock and whether GFX was off.
+- Fixed a clock bug that made waits time out at random: the fast clock read
+  the CPU counter, then its reference point, and if the 10-second re-base
+  landed in between, the time jumped billions of years ahead for that one
+  reading. That is what still switched GPU glass and present off after 10 to
+  118 ms. The Radeon also now runs the compute power profile (as Linux's own
+  compute driver does), since it sat at 200 to 600 MHz.
+- The sign-in profile picture is scaled once and kept, instead of resampled
+  every frame (the lock screen had gone from 21 to 28 ms a frame).
+- New Settings design: the sidebar is black at 81% over soft waves, with big
+  blue icons and labels (Bluetooth moved to a card), and Settings opens on an
+  overview with the profile picture and name, the device, and Bluetooth,
+  Sound and Wi-Fi cards with working switches and a volume slider. A card
+  opens its page; clicking the chosen sidebar item again goes back.
+
+### USB notices, USB lockdown and a storage cleaner (November 2026)
+
+- Plugging in a USB device posts a notification naming it (vendor and kind:
+  "Logitech mouse connected", "USB drive connected") and saying whether
+  AerOS can use it ("AerOS can't use webcams yet").
+- USB lockdown: when Shield finds a virus (not a mere warning), new USB
+  drives are refused until it is lifted with Spotlight "unlock USB";
+  keyboards and mice keep working. Shield's own boot self-test does not arm it.
+- Storage cleaner: Settings > About shows what Trash and temporary files take
+  up, with a Clean up button; Spotlight "clean up storage" does the same.
+- Focus modes from Spotlight ("focus"): Work holds notifications; Sleep also
+  dims the screen and turns on battery saver. Turning focus off puts back
+  what was on before.
+- Hidden apps: right-click a launcher tile (or press Delete on it) and pick
+  Hide app. It leaves the launcher pages and Spotlight; typing its full name
+  still finds it, and the same menu has Show app. Kept in `/data/HIDDEN.DAT`.
+- Typing in the open launcher goes straight into its search pill (a letter
+  used to trigger shortcuts, so "t" opened Terminal).
+- Pointer "recoil" fixed: the PS/2 touchpad driver started a new packet after
+  any 8 ms gap, so a frame that delayed its interrupt split real packets and
+  a movement byte read as flags threw the pointer back. It resyncs only after
+  half a second of silence now, like Linux.
+- The live Silk wallpaper is off unless turned on (Spotlight "live
+  wallpaper", remembered across restarts): following the pointer redrew the
+  whole screen on the CPU and made a 2880x1800 laptop crawl.
+- The lock and sign-in screens stopped redrawing the whole screen every
+  45 ms while nothing moved; they redraw for their entrance, typing, a
+  refused password, the minute and the caret blink.
+- Settings has a Bluetooth page: Refresh scans, and the devices heard are
+  listed by name with their signal (unnamed ones are counted). Pairing is
+  next.
+- Files writes disk images to USB sticks, like Rufus or Etcher: open a
+  .img, .iso or .raw with a stick plugged in, open it again within 8 seconds
+  to confirm, and progress shows in Files until a notification says it's
+  done. It refuses if AerOS is running from that stick, the image is on the
+  stick itself, or the image is bigger than the stick.
+- Spotlight's web row showed `""` for any query over four letters (its label
+  buffer was too small); it shows the whole query now.
+
+### Every USB controller, and a first step to Bluetooth (November 2026)
+
+- AerOS used to keep only the USB controller the mouse or keyboard was on and
+  switch the others off, so on the laptop (two controllers) half the USB
+  ports and the built-in Bluetooth could be dead. Every controller is kept now.
+- The boot log names each USB device (`AEROS_USB_DEVICE` with its vendor and
+  product ID and interface classes), and says at which step a device that
+  failed to start gave up (`AEROS_USB_FAIL`).
+- New `btusb.rs`: claims the Bluetooth controller's HCI interface, uploads
+  the MT7961 Bluetooth firmware (`MT7961B.BIN`, linux-firmware's
+  BT_RAM_CODE_MT7961_1_2_hdr.bin) with MediaTek's WMT commands as Linux's
+  btmtk does, resets the radio, reads its address and scans for 12 s (LE
+  advertising and classic inquiry), logging the names it hears to `BT.LOG`
+  on the boot partition. `BTOFF.TXT` there turns it off. The installer packs
+  the firmware. Pairing and devices come next.
+
+### Wi-Fi rejoins after a disconnect (November 2026)
+
+- The laptop's WIFI.LOG showed scanning, the WPA2 join and DHCP all working,
+  but every join after the first was refused ("station record: status
+  65539"): leaving a network only sent the router a deauthentication and left
+  the access point's station record in the card's firmware.
+- Leaving (or a failed join) now removes that record and marks the BSS
+  unjoined, as the Linux mt7921 driver does on disconnect.
+- WIFI.LOG now says why a connection was left, and scans get 20 s instead of
+  12 s (the first laptop scan ran past 12 s).
+
 ### Goals list: game mode, picture-in-picture, diagnostics, screen time (November 2026)
 
 - `docs/GOALS.md`: the wishlist as a checklist, ticked off as items land.

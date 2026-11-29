@@ -56,7 +56,10 @@ fn nanoseconds_at(tsc: u64) -> u64 {
         let origin = NS_BASE.load(Ordering::Acquire);
         let mult = TSC_MULT.load(Ordering::Acquire);
         if TSC_SEQ.load(Ordering::Acquire) == before {
+            // A counter read just before a re-base (or on a core a little
+            // behind) is older than `base`: that is now, not 2^64 ticks on.
             let delta = tsc.wrapping_sub(base);
+            let delta = if (delta as i64) < 0 { 0 } else { delta };
             return origin.wrapping_add(((u128::from(delta) * u128::from(mult)) >> 32) as u64);
         }
     }

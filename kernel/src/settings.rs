@@ -45,6 +45,7 @@ pub struct Prefs {
     pub airplane: bool,
     pub battery_saver: bool,
     pub adblock_off: bool,
+    pub live_wallpaper: bool,
 }
 
 impl Prefs {
@@ -56,7 +57,8 @@ impl Prefs {
             | u64::from(self.bluetooth) << 2
             | u64::from(self.airplane) << 3
             | u64::from(self.battery_saver) << 4
-            | u64::from(self.adblock_off) << 5;
+            | u64::from(self.adblock_off) << 5
+            | u64::from(self.live_wallpaper) << 6;
         Self::PRESENT | u64::from(self.volume) | u64::from(self.brightness) << 8 | switches << 16
     }
 
@@ -71,6 +73,7 @@ impl Prefs {
             airplane: switch(3),
             battery_saver: switch(4),
             adblock_off: switch(5),
+            live_wallpaper: switch(6),
         })
     }
 }
@@ -98,7 +101,7 @@ fn pack_glass(glass: crate::aerui::GlassOptics) -> [u8; 16] {
     let [angle_low, angle_high] = glass.light_angle.to_le_bytes();
     let [ior_low, ior_high] = glass.refraction.to_le_bytes();
     [
-        b'G',
+        b'H',
         glass.depth,
         ior_low,
         ior_high,
@@ -118,7 +121,15 @@ fn pack_glass(glass: crate::aerui::GlassOptics) -> [u8; 16] {
 }
 
 fn unpack_glass(bytes: &[u8]) -> Option<crate::aerui::GlassOptics> {
-    (bytes.len() >= 16 && bytes[0] == b'G').then(|| crate::aerui::GlassOptics {
+    // 'G' was the thick glass: keep only its colour and contrast choice.
+    if bytes.len() >= 16 && bytes[0] == b'G' {
+        return Some(crate::aerui::GlassOptics {
+            tint: crate::aerui::Rgba::new(bytes[10], bytes[11], bytes[12], bytes[13]),
+            adaptive: bytes[14] != 0,
+            ..crate::aerui::GlassOptics::DEFAULT
+        });
+    }
+    (bytes.len() >= 16 && bytes[0] == b'H').then(|| crate::aerui::GlassOptics {
         depth: bytes[1].min(40),
         refraction: u16::from_le_bytes([bytes[2], bytes[3]]).clamp(100, 300),
         splay: bytes[4].clamp(1, 60),
@@ -187,6 +198,144 @@ pub fn save() -> bool {
     written
 }
 
+/// Apps hidden from the launcher and Spotlight, by name hash.
+const HIDDEN_PATH: &str = "/data/HIDDEN.DAT";
+const HIDDEN_MAX: usize = 32;
+static HIDDEN: crate::sync::TicketLock<(bool, [u64; HIDDEN_MAX])> =
+    crate::sync::TicketLock::new((false, [0; HIDDEN_MAX]));
+
+fn app_key(name: &str) -> u64 {
+    name.bytes()
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ byte.to_ascii_lowercase() as u64).wrapping_mul(0x100_0000_01b3)
+        })
+        .max(1)
+}
+
+const LOCKED_PATH: &str = "/data/LOCKED.DAT";
+const LOCKED_MAX: usize = 16;
+static LOCKED: crate::sync::TicketLock<(bool, [u64; LOCKED_MAX])> =
+    crate::sync::TicketLock::new((false, [0; LOCKED_MAX]));
+
+fn locked_list() -> crate::sync::TicketGuard<'static, (bool, [u64; LOCKED_MAX])> {
+    let mut list = LOCKED.lock();
+    if !list.0 {
+        list.0 = true;
+        if let Ok(descriptor) = vfs::open_file(LOCKED_PATH, false, false, false, 0, false) {
+            let mut bytes = [0u8; LOCKED_MAX * 8];
+            let read = vfs::read(descriptor, &mut bytes).unwrap_or(0);
+            let _ = vfs::close(descriptor);
+            for (slot, chunk) in bytes[..read - read % 8].chunks_exact(8).enumerate() {
+                list.1[slot] = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+            }
+        }
+    }
+    list
+}
+
+/// The password-locked folder `path` is in (itself or a parent): the length
+/// of that folder's path within `path`.
+pub fn locked_folder(path: &str) -> Option<usize> {
+    let list = locked_list();
+    if list.1.iter().all(|&key| key == 0) {
+        return None;
+    }
+    let trimmed = path.trim_end_matches('/');
+    trimmed
+        .match_indices('/')
+        .map(|(at, _)| at)
+        .filter(|&at| at > 0)
+        .chain(core::iter::once(trimmed.len()))
+        .find(|&end| end > 0 && list.1.contains(&app_key(&trimmed[..end])))
+}
+
+/// Locks a folder behind the account password, or removes the lock.
+pub fn set_folder_locked(path: &str, locked: bool) -> bool {
+    let key = app_key(path.trim_end_matches('/'));
+    let mut list = locked_list();
+    let entries = &mut list.1;
+    if locked {
+        if !entries.contains(&key) {
+            let Some(free) = entries.iter_mut().find(|slot| **slot == 0) else {
+                return false;
+            };
+            *free = key;
+        }
+    } else {
+        for slot in entries.iter_mut().filter(|slot| **slot == key) {
+            *slot = 0;
+        }
+    }
+    let mut bytes = [0u8; LOCKED_MAX * 8];
+    let mut length = 0;
+    for &key in entries.iter().filter(|&&key| key != 0) {
+        bytes[length..length + 8].copy_from_slice(&key.to_le_bytes());
+        length += 8;
+    }
+    let Ok(descriptor) = vfs::open_file(LOCKED_PATH, true, false, true, 0o644, true) else {
+        return false;
+    };
+    let written = vfs::write(descriptor, &bytes[..length], false) == Ok(length);
+    let _ = vfs::close(descriptor);
+    written
+}
+
+fn hidden_list() -> crate::sync::TicketGuard<'static, (bool, [u64; HIDDEN_MAX])> {
+    let mut list = HIDDEN.lock();
+    if !list.0 {
+        list.0 = true;
+        if let Ok(descriptor) = vfs::open_file(HIDDEN_PATH, false, false, false, 0, false) {
+            let mut bytes = [0u8; HIDDEN_MAX * 8];
+            let read = vfs::read(descriptor, &mut bytes).unwrap_or(0);
+            let _ = vfs::close(descriptor);
+            for (slot, chunk) in bytes[..read - read % 8].chunks_exact(8).enumerate() {
+                list.1[slot] = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+            }
+        }
+    }
+    list
+}
+
+pub fn app_hidden(name: &str) -> bool {
+    let key = app_key(name);
+    hidden_list().1.contains(&key)
+}
+
+pub fn hidden_app_count() -> usize {
+    hidden_list().1.iter().filter(|&&key| key != 0).count()
+}
+
+/// Hides or shows an app; false when the list is full or could not be saved.
+pub fn set_app_hidden(name: &str, hidden: bool) -> bool {
+    let key = app_key(name);
+    let mut list = hidden_list();
+    let entries = &mut list.1;
+    if hidden {
+        if !entries.contains(&key) {
+            let Some(free) = entries.iter_mut().find(|slot| **slot == 0) else {
+                return false;
+            };
+            *free = key;
+        }
+    } else {
+        for slot in entries.iter_mut().filter(|slot| **slot == key) {
+            *slot = 0;
+        }
+    }
+    let mut bytes = [0u8; HIDDEN_MAX * 8];
+    let mut length = 0;
+    for &key in entries.iter().filter(|&&key| key != 0) {
+        bytes[length..length + 8].copy_from_slice(&key.to_le_bytes());
+        length += 8;
+    }
+    let Ok(descriptor) = vfs::open_file(HIDDEN_PATH, true, false, true, 0o644, true) else {
+        return false;
+    };
+    let written = vfs::write(descriptor, &bytes[..length], false) == Ok(length);
+    let _ = vfs::close(descriptor);
+    written
+}
+
 #[cfg(feature = "boot-test")]
 pub fn self_test() -> bool {
     let sample = Prefs {
@@ -198,6 +347,7 @@ pub fn self_test() -> bool {
         airplane: false,
         battery_saver: true,
         adblock_off: false,
+        live_wallpaper: true,
     };
     let round_trip = Prefs::unpack(sample.pack()) == Some(sample);
     let absent = Prefs::unpack(0).is_none();

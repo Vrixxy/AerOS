@@ -89,7 +89,7 @@ function Add-Entry([string]$Name, [object[]]$Parts) {
 }
 # Firmware for the MediaTek MT7921 Wi-Fi card (redistributable, from linux-firmware).
 $firmware = Join-Path $root "build\firmware\mediatek"
-$firmwareFiles = @{ "MT7961P.BIN" = "WIFI_MT7961_patch_mcu_1_2_hdr.bin"; "MT7961R.BIN" = "WIFI_RAM_CODE_MT7961_1.bin" }
+$firmwareFiles = @{ "MT7961P.BIN" = "WIFI_MT7961_patch_mcu_1_2_hdr.bin"; "MT7961R.BIN" = "WIFI_RAM_CODE_MT7961_1.bin"; "MT7961B.BIN" = "BT_RAM_CODE_MT7961_1_2_hdr.bin" }
 New-Item -ItemType Directory -Force $firmware | Out-Null
 foreach ($source in $firmwareFiles.Values) {
     $path = Join-Path $firmware $source

@@ -20,24 +20,24 @@ ticked off as items land. "Partly" items say what is still missing.
 ## Privacy
 
 - [ ] Encrypted vault folders
-- [ ] Password-protected folders
+- [x] Password-protected folders (Files > Lock with password; asks for the account password)
 - [x] Hidden folders and files (Files: Ctrl+H shows, Ctrl+Shift+H hides)
-- [ ] Hidden apps
-- [ ] Duress PIN
+- [x] Hidden apps (right-click a launcher tile > Hide app; type the full name to find it again)
+- [x] Duress PIN (Settings > Account; opens a decoy session with locked and hidden things gone, deletes nothing)
 - [ ] Second desktop (separate user space)
 - [x] Encrypted password manager (KeePassXC in the App Store)
-- [ ] USB port lockdown when Shield finds a virus
+- [x] USB port lockdown when Shield finds a virus (new USB drives are refused; Spotlight "unlock USB" lifts it)
 
 ## Quality of life
 
 - [x] Do Not Disturb (quick settings)
-- [ ] Focus modes (beyond on/off Do Not Disturb)
+- [x] Focus modes (Spotlight "focus": Work holds notifications; Sleep also dims and saves battery)
 - [x] Screen time with a daily limit (Settings > Power)
-- [ ] Storage cleaner
+- [x] Storage cleaner (Settings > About, or Spotlight "clean up": empties Trash and temporary files)
 - [x] Styleable terminal (6 themes: `theme`, or Spotlight "terminal theme")
 - [x] Picture-in-picture for Linux windows (Super+P)
 - [ ] Drag-and-drop shelf
-- [ ] Spellcheck
+- [x] Spellcheck (Notes: red underline, Tab takes the suggestion)
 - [x] Better Settings app (animated pages, Wi-Fi list, quick access from Spotlight)
 - [x] Game mode (Super+G: crosshair, Do Not Disturb, Shift+< locks Shift)
 - [x] Spotlight command bar (calculator, actions, settings, apps, web)
@@ -49,7 +49,7 @@ ticked off as items land. "Partly" items say what is still missing.
 - [x] Battery health shown in Settings
 - [x] Battery health warning below 50%
 - [x] Hardware diagnostics (Settings > About > Hardware)
-- [ ] Smart USB device recognition
+- [x] Smart USB device recognition (a notification names what was plugged in and whether AerOS can use it)
 - [ ] Sound tuned to the detected device
 - [x] Slow-charge detection ("smart power meter": warns when charging power stays low)
 - [x] Smart CPU core use (Linux guest gets one core per free CPU, up to 16)
@@ -57,13 +57,13 @@ ticked off as items land. "Partly" items say what is still missing.
 
 ## Big projects
 
-- [ ] Wi-Fi on the laptop's MT7961 (scan returns no networks yet)
-- [ ] Bluetooth
+- [x] Wi-Fi on the laptop's MT7961 (scans, WPA2 join, DHCP and rejoining after a lost link all work on the laptop)
+- [ ] Bluetooth (partly: the laptop's MT7961 Bluetooth starts and scans nearby devices, listed in Settings > Bluetooth; pairing LE keyboards and mice is in, untested on hardware; audio and classic devices next)
 - [x] GPU: Radeon display driver through the Linux driver adapter (acceleration still to come)
 - [x] Touchscreen driver (I2C-HID; needs testing on the laptop)
 - [ ] Precision touchpad over I2C-HID (the touchpad uses the PS/2 path today)
-- [ ] Phone as webcam, iPhone clipboard
+- [ ] Phone as webcam, iPhone clipboard (clipboard done: Settings > Account > iPhone clipboard, with an iOS Shortcut; webcam next)
 - [ ] `.aer` app package format
-- [ ] USB installer writer (Rufus-style)
-- [ ] Self-healing system files
+- [x] USB installer writer (Rufus-style): open a .img/.iso/.raw in Files with a stick plugged in, open it again to confirm, and it is written to the stick
+- [x] Self-healing system files (checked copies in /HEAL, repaired at boot)
 - [ ] Full Linux driver compatibility (the Linux guest covers apps meanwhile)

@@ -232,12 +232,12 @@ pub fn feed_byte(byte: u8) {
         drain_vmmouse();
         return;
     }
-    // The three bytes of a packet arrive within a millisecond or so; after a
-    // longer gap a byte must start a new packet, so one lost byte can't leave
-    // every later packet shifted (a delta read as flags sends the pointer
-    // the wrong way).
+    // After half a second of silence a byte starts a new packet (as Linux
+    // does), so a lost byte can't shift packets for long. A shorter limit
+    // split real packets whenever a slow frame delayed this interrupt, and
+    // the delta then read as flags sent the pointer back the way it came.
     let now = crate::time::monotonic_nanoseconds();
-    if now.saturating_sub(LAST_BYTE_NS.swap(now, Ordering::Relaxed)) > 8_000_000 {
+    if now.saturating_sub(LAST_BYTE_NS.swap(now, Ordering::Relaxed)) > 500_000_000 {
         PACKET_INDEX.store(0, Ordering::Relaxed);
     }
     let index = PACKET_INDEX.load(Ordering::Relaxed) as usize;

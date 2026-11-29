@@ -48,10 +48,11 @@ static const u8 edid[128] = {
 struct pipe {
 	struct drm_device *dev;
 	struct drm_plane plane;
+	struct drm_plane cursor;
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
-	int enables, disables, updates;
+	int enables, disables, updates, cursor_moves;
 	struct drm_framebuffer *scanout;
 };
 
@@ -149,6 +150,52 @@ static int plane_check(struct drm_plane *plane, struct drm_atomic_state *state)
 static const struct drm_plane_helper_funcs plane_helpers = {
 	.atomic_check = plane_check,
 	.atomic_update = plane_update,
+};
+
+/* A cursor plane with an async path like amdgpu's, so AerOS's hardware
+ * cursor runs in QEMU too. */
+static void cursor_update(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+
+	pr_info("kms selftest: cursor %s at %d,%d\n", new_state->fb ? "shown" : "hidden",
+		new_state->crtc_x, new_state->crtc_y);
+}
+
+static int cursor_check(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+
+	if (!new_state->crtc)
+		return 0;
+	return drm_atomic_helper_check_plane_state(new_state,
+						   drm_atomic_get_new_crtc_state(state, new_state->crtc),
+						   DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING, true, true);
+}
+
+static int cursor_async_check(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	return 0;
+}
+
+static void cursor_async_update(struct drm_plane *plane, struct drm_atomic_state *state)
+{
+	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
+	int moves = ++pipe_of(plane->dev)->cursor_moves;
+
+	swap(plane->state->fb, new_state->fb);
+	plane->state->crtc_x = new_state->crtc_x;
+	plane->state->crtc_y = new_state->crtc_y;
+	if (moves <= 3 || moves % 200 == 0)
+		pr_info("kms selftest: cursor moved to %d,%d (%d moves)\n", new_state->crtc_x,
+			new_state->crtc_y, moves);
+}
+
+static const struct drm_plane_helper_funcs cursor_helpers = {
+	.atomic_check = cursor_check,
+	.atomic_update = cursor_update,
+	.atomic_async_check = cursor_async_check,
+	.atomic_async_update = cursor_async_update,
 };
 
 static const struct drm_plane_funcs plane_funcs = {
@@ -261,6 +308,7 @@ static const struct drm_driver driver = {
 };
 
 static const u32 formats[] = { DRM_FORMAT_XRGB8888 };
+static const u32 cursor_formats[] = { DRM_FORMAT_ARGB8888 };
 
 static int build_pipe(struct pipe *p)
 {
@@ -281,7 +329,14 @@ static int build_pipe(struct pipe *p)
 	if (error)
 		return error;
 	drm_plane_helper_add(&p->plane, &plane_helpers);
-	error = drm_crtc_init_with_planes(dev, &p->crtc, &p->plane, NULL, &crtc_funcs, NULL);
+	error = drm_universal_plane_init(dev, &p->cursor, 1, &plane_funcs, cursor_formats,
+					 ARRAY_SIZE(cursor_formats), NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+	if (error)
+		return error;
+	drm_plane_helper_add(&p->cursor, &cursor_helpers);
+	dev->mode_config.cursor_width = 64;
+	dev->mode_config.cursor_height = 64;
+	error = drm_crtc_init_with_planes(dev, &p->crtc, &p->plane, &p->cursor, &crtc_funcs, NULL);
 	if (error)
 		return error;
 	drm_crtc_helper_add(&p->crtc, &crtc_helpers);

@@ -46,7 +46,18 @@ impl DesktopState {
         }
     }
 
+    /// The power key: quick settings with the Shutdown / Restart / Sleep
+    /// menu held open and its first row selected.
     pub(super) fn open_power_menu(&mut self) {
+        if self.screen != Screen::Desktop {
+            return;
+        }
+        self.set_overlay(Overlay::Quick);
+        super::panels::pin_power_menu(true, Some(0));
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn open_power_overlay(&mut self) {
         if self.power_open || self.screen != Screen::Desktop {
             return;
         }

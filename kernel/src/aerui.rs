@@ -558,21 +558,13 @@ impl FrostPixel {
         blue: 0,
     };
 
-    fn from_color(color: Color) -> Self {
-        Self {
-            red: color.red,
-            green: color.green,
-            blue: color.blue,
-        }
-    }
-
     fn color(self) -> Color {
         Color::rgb(self.red, self.green, self.blue)
     }
 }
 
-/// Nanoseconds spent per frost stage since the last `frost_profile_take`:
-/// shadow, capture, horizontal blur, vertical blur + colour + write, edges.
+/// Nanoseconds spent per glass stage since the last `frost_profile_take`:
+/// shadow, GPU glass, CPU capture, CPU blur, CPU shading + write.
 static FROST_PROFILE: [core::sync::atomic::AtomicU64; 5] = [
     core::sync::atomic::AtomicU64::new(0),
     core::sync::atomic::AtomicU64::new(0),
@@ -908,6 +900,32 @@ impl<'a> Painter<'a> {
         true
     }
 
+    /// `write_region`, leaving the pixels saved as `skip` as they are.
+    pub fn write_region_keyed(&mut self, bounds: Rect, src: &[u32], skip: u32) -> bool {
+        let info = self.frame.info();
+        let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
+            usize::try_from(bounds.x),
+            usize::try_from(bounds.y),
+            usize::try_from(bounds.width),
+            usize::try_from(bounds.height),
+        ) else {
+            return false;
+        };
+        if x + w > info.width || y + h > info.height || w * h > src.len() {
+            return false;
+        }
+        for row in 0..h {
+            let start = (y + row) * info.stride + x;
+            for (col, &pixel) in src[row * w..row * w + w].iter().enumerate() {
+                if pixel != skip {
+                    // SAFETY: bounds were checked against the framebuffer size.
+                    unsafe { core::ptr::write_volatile(info.address.add(start + col), pixel) };
+                }
+            }
+        }
+        true
+    }
+
     pub fn fill_rounded_rect(&mut self, bounds: Rect, radii: CornerRadii, color: Rgba) {
         let Some(area) = bounds.intersect(self.clip) else {
             return;
@@ -1065,7 +1083,9 @@ impl<'a> Painter<'a> {
         if glass_optics().optical() {
             let fitted = radii.fit(bounds);
             if step == 1 {
+                let t0 = crate::time::monotonic_nanoseconds();
                 self.paint_shadow(bounds, fitted, style);
+                frost_prof(0, t0);
             }
             if self.optical_glass(area, bounds, fitted, style, noise_seed) {
                 self.stroke_rounded_rect(bounds, fitted, style.border_width, style.border);
@@ -1665,12 +1685,21 @@ fn multiply_alpha(first: u8, second: u8) -> u8 {
 }
 
 fn capture(frame: &FrameBuffer, area: Rect, destination: &mut [FrostPixel]) {
+    let width = area.width as usize;
+    let mut chunk = [0u32; 256];
     for y in 0..area.height as usize {
-        for x in 0..area.width as usize {
-            destination[y * area.width as usize + x] = frame
-                .color_at(area.x + x as i32, area.y + y as i32)
-                .map(FrostPixel::from_color)
-                .unwrap_or(FrostPixel::BLACK);
+        let mut x = 0;
+        while x < width {
+            let n = (width - x).min(chunk.len());
+            frame.read_xrgb_row(area.x + x as i32, area.y + y as i32, &mut chunk[..n]);
+            for (offset, value) in chunk[..n].iter().enumerate() {
+                destination[y * width + x + offset] = FrostPixel {
+                    red: (value >> 16) as u8,
+                    green: (value >> 8) as u8,
+                    blue: *value as u8,
+                };
+            }
+            x += n;
         }
     }
 }
@@ -1916,17 +1945,16 @@ pub struct GlassOptics {
 }
 
 impl GlassOptics {
-    /// The Figma Glass preset every AerOS surface uses: light -45 degrees
-    /// (from the top left) at 80%, refraction, depth, dispersion, frost and
-    /// splay all at 100.
+    /// Thin liquid glass: a clear middle, a rounded lens edge that bends the
+    /// background steeply at the rim, light from the top left.
     pub const DEFAULT: Self = Self {
-        depth: 16,
+        depth: 15,
         refraction: 200,
-        splay: 28,
-        dispersion: 35,
-        frost: 100,
+        splay: 19,
+        dispersion: 12,
+        frost: 25,
         light_angle: 135,
-        light: 80,
+        light: 100,
         tint: Rgba::new(255, 255, 255, 0),
         adaptive: true,
     };
@@ -1941,6 +1969,30 @@ static GLASS: TicketLock<GlassOptics> = TicketLock::new(GlassOptics::DEFAULT);
 /// until the next strip has captured the untouched background above it.
 static GLASS_HELD: TicketLock<[u32; MAX_FROST_PIXELS]> = TicketLock::new([0; MAX_FROST_PIXELS]);
 static GLASS_SCALE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1024);
+/// The pointer over the glass being drawn (physical x, y, hover 0..=1000).
+static GLASS_POINTER: TicketLock<Option<(i32, i32, i32)>> = TicketLock::new(None);
+
+/// Lights the next glass drawn from the pointer (None turns it off again).
+pub fn set_glass_pointer(pointer: Option<(i32, i32, i32)>) {
+    *GLASS_POINTER.lock() = pointer.filter(|p| p.2 > 0);
+}
+
+/// Far-side rim strength and inner edge glow of the liquid glass (x256).
+const BACK_RIM: i32 = 205;
+const EDGE_GLOW: i32 = 13;
+
+/// How far the background is pulled in at `t` (0..=256, inner edge of the
+/// splay band to the rim): a rounded edge, flat inside, steep at the rim.
+fn lens_profile(t: i32) -> i32 {
+    let t = t.clamp(0, 256);
+    256 - (65_536 - t * t).isqrt()
+}
+
+/// (1 - d²/r²)² x 1024.
+fn soft_falloff(distance2: i64, reach2: i64) -> i64 {
+    let near = (1024 - distance2 * 1024 / reach2.max(1)).max(0);
+    near * near / 1024
+}
 
 pub fn glass_optics() -> GlassOptics {
     *GLASS.lock()
@@ -2109,11 +2161,29 @@ impl Painter<'_> {
         if rows < 4 {
             return false;
         }
-        let light_x = sin256(optics.light_angle as i32 + 90);
-        let light_y = -sin256(optics.light_angle as i32);
+        let pointer = *GLASS_POINTER.lock();
+        let mut light_x = sin256(optics.light_angle as i32 + 90);
+        let mut light_y = -sin256(optics.light_angle as i32);
+        if let Some((px, py, amount)) = pointer {
+            // The light swings toward the pointer.
+            let vx = (px - (bounds.x + bounds.width / 2)) as i64;
+            let vy = (py - (bounds.y + bounds.height / 2)) as i64;
+            let length = (vx * vx + vy * vy).isqrt().max(1);
+            let weight = 870 * amount as i64 / 1000;
+            let bx = (light_x as i64 * (1000 - weight) + vx * 256 / length * weight) / 1000;
+            let by = (light_y as i64 * (1000 - weight) + vy * 256 / length * weight) / 1000;
+            let norm = (bx * bx + by * by).isqrt().max(1);
+            light_x = (bx * 256 / norm) as i32;
+            light_y = (by * 256 / norm) as i32;
+        }
         let intensity = optics.light as i32;
-        let rim = (physical(3) * 8).max(16);
-        let shade = physical(14) * 16;
+        let rim = (physical(28) * 16 / 10).max(16);
+        let shade = physical(7) * 16;
+        let style = FrostStyle {
+            tint: Rgba::new(style.tint.red, style.tint.green, style.tint.blue, style.tint.alpha / 2),
+            noise_alpha: 0,
+            ..style
+        };
         let crystal = optics.tint;
         let filter = [crystal.red as i32, crystal.green as i32, crystal.blue as i32];
         let tint_luma = (style.tint.red as i32 * 54
@@ -2140,6 +2210,8 @@ impl Painter<'_> {
         #[cfg(feature = "linux-drivers")]
         let checking = !GPU_GLASS_CHECKED.load(core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "linux-drivers")]
+        let gpu_started = crate::time::monotonic_nanoseconds();
+        #[cfg(feature = "linux-drivers")]
         let gpu_ran = self.gpu_glass(
             area,
             shape,
@@ -2152,7 +2224,10 @@ impl Painter<'_> {
             optics,
             dark_glass,
             checking,
+            pointer.map(|(x, y, amount)| [x, y, amount, physical(55), physical(70)]),
         );
+        #[cfg(feature = "linux-drivers")]
+        frost_prof(1, gpu_started);
         #[cfg(feature = "linux-drivers")]
         if gpu_ran && !checking {
             return true;
@@ -2168,11 +2243,13 @@ impl Painter<'_> {
             let bottom = (strip_end + margin).min(frame_h);
             let height = (bottom - top) as usize;
             let count = width * height;
+            let t_capture = crate::time::monotonic_nanoseconds();
             capture(
                 self.frame,
                 Rect::new(left, top, width as i32, height as i32),
                 &mut scratch.source[..count],
             );
+            let t_blur = frost_prof(2, t_capture);
             if let Some((from, to)) = held_rows.take() {
                 self.flush_held(&held[..], area, from, to);
             }
@@ -2183,6 +2260,7 @@ impl Painter<'_> {
                 vertical_blur(&source[..count], &mut horizontal[..count], width, height, pass);
                 vertical_blur(&horizontal[..count], &mut source[..count], width, height, pass);
             }
+            let t_shade = frost_prof(3, t_blur);
             let blurred = &source[..count];
             let (gain, lift) = *contrast.get_or_insert_with(|| {
                 if !optics.adaptive {
@@ -2215,20 +2293,41 @@ impl Painter<'_> {
                     }
                     let coverage = ((distance + 8) * 255 / 16).clamp(0, 255) as u8;
                     let local_x = x - left;
-                    let mut rgb = if distance >= splay || bend == 0 {
+                    // Under the pointer the glass swells like a soft magnifier.
+                    let (swell_x, swell_y, glow) = match pointer {
+                        Some((px, py, amount)) => {
+                            let (dx, dy) = ((x - px) as i64, (y - py) as i64);
+                            let d2 = dx * dx + dy * dy;
+                            let reach = physical(55) as i64;
+                            let k = soft_falloff(d2, reach * reach * 2) * amount as i64 / 1000;
+                            let light = physical(70) as i64;
+                            let g = soft_falloff(d2, light * light * 2) * amount as i64 / 1000;
+                            (
+                                (-dx * k * 16 * 13 / 100 / 1024) as i32,
+                                (-dy * k * 16 * 13 / 100 / 1024) as i32,
+                                g as i32,
+                            )
+                        }
+                        None => (0, 0, 0),
+                    };
+                    let flat = distance >= splay || bend == 0;
+                    let mut rgb = if flat && swell_x == 0 && swell_y == 0 {
                         let p = blurred[local_y as usize * width + local_x as usize];
                         [p.red as i32, p.green as i32, p.blue as i32]
                     } else {
-                        let t = (splay - distance) * 256 / splay;
-                        let shift = bend * t / 256 * t / 256;
+                        let shift = if flat {
+                            0
+                        } else {
+                            bend * lens_profile((splay - distance) * 256 / splay) / 256
+                        };
                         let sample = |percent: i32, index: usize| {
                             let s = shift * percent / 100;
                             bilinear(
                                 blurred,
                                 width,
                                 height,
-                                local_x * 16 + nx * s / 256,
-                                local_y * 16 + ny * s / 256,
+                                local_x * 16 + nx * s / 256 + swell_x,
+                                local_y * 16 + ny * s / 256 + swell_y,
                                 index,
                             )
                         };
@@ -2251,21 +2350,38 @@ impl Painter<'_> {
                     );
                     let mut out = [graded.red as i32, graded.green as i32, graded.blue as i32];
                     let facing = (nx * light_x + ny * light_y) / 256;
-                    let highlight = if facing > 0 && distance < rim {
-                        intensity * facing / 256 * facing / 256 * (rim - distance) / rim * 255 / 100
+                    // Specular rim facing the light, a weaker one on the far side.
+                    let mut highlight = if distance < rim {
+                        let side = if facing > 0 { 256 } else { BACK_RIM };
+                        intensity * facing / 256 * facing / 256 * side / 256 * (rim - distance)
+                            / rim
+                            * 255
+                            / 100
                     } else {
                         0
                     };
-                    let shadow = if facing < 0 && distance < shade {
-                        intensity * -facing / 256 * (shade - distance) / shade * 90 / 100
-                    } else {
-                        0
-                    };
+                    if distance < shade {
+                        let inside = (shade - distance) * 256 / shade;
+                        highlight += EDGE_GLOW * inside / 256 * inside / 256;
+                    }
+                    if glow > 0 {
+                        // Light poured into the glass: brighter, richer colour.
+                        let luma = (out[0] * 54 + out[1] * 183 + out[2] * 19) / 256;
+                        for value in out.iter_mut() {
+                            *value = luma + (*value - luma) * (1024 + 287 * glow / 1024) / 1024;
+                            *value = *value * (1024 + 389 * glow / 1024) / 1024;
+                        }
+                        if distance < rim * 2 {
+                            let near = (rim * 2 - distance) * 256 / (rim * 2);
+                            highlight += 192 * glow / 1024 * near / 256 * near / 256;
+                        }
+                    }
+                    let highlight = highlight.min(255);
                     for (index, value) in out.iter_mut().enumerate() {
                         *value = (*value * (255 - crystal.alpha as i32)
                             + filter[index] * crystal.alpha as i32)
                             / 255;
-                        *value -= *value * shadow / 256;
+                        *value = (*value).clamp(0, 255);
                         *value += (255 - *value) * highlight / 256;
                     }
                     held[slot] = (coverage as u32) << 24
@@ -2276,6 +2392,7 @@ impl Painter<'_> {
             }
             held_rows = Some((strip, strip_end));
             strip = strip_end;
+            frost_prof(4, t_shade);
         }
         if let Some((from, to)) = held_rows {
             self.flush_held(&held[..], area, from, to);
@@ -2324,6 +2441,10 @@ impl Painter<'_> {
             "gpu glass check: {}x{}, {covered} pixels, {differ} differ (worst by {worst})",
             area.width, area.height
         ));
+        if differ * 50 > covered.max(1) || worst > 8 {
+            crate::linux::log_line(format_args!("gpu glass: doesn't match the CPU, drawing glass on the CPU"));
+            crate::linux::disable_gpu_glass();
+        }
     }
 
     /// The same glass on the Radeon (kernel/linux/gpu/glass.c): the whole
@@ -2344,6 +2465,7 @@ impl Painter<'_> {
         optics: GlassOptics,
         dark_glass: bool,
         checking: bool,
+        pointer: Option<[i32; 5]>,
     ) -> bool {
         let Some((source, result)) = crate::linux::gpu_glass_buffers() else {
             return false;
@@ -2355,20 +2477,26 @@ impl Painter<'_> {
             return false;
         }
         let (mut total, mut samples) = (0i64, 0i64);
-        for y in 0..height {
-            for x in 0..width {
-                let color = self
-                    .frame
-                    .color_at(left + x as i32, top + y as i32)
-                    .unwrap_or(Color::rgb(0, 0, 0));
-                source[y * width + x] =
-                    (color.red as u32) << 16 | (color.green as u32) << 8 | color.blue as u32;
+        let info = self.frame.info();
+        // In the shared frame the GPU reads the background and writes the
+        // glass itself (not for the check, which compares with the CPU).
+        let in_place = if checking { None } else { crate::linux::gpu_frame_address(info.address) };
+        if in_place.is_none() {
+            for y in 0..height {
+                self.frame
+                    .read_xrgb_row(left, top + y as i32, &mut source[y * width..(y + 1) * width]);
             }
         }
         if optics.adaptive {
             for y in ((area.y - top) as usize..(area.bottom() - top) as usize).step_by(9) {
                 for x in ((area.x - left) as usize..(area.right() - left) as usize).step_by(9) {
-                    let p = source[y * width + x];
+                    let p = if in_place.is_some() {
+                        self.frame.color_at(left + x as i32, top + y as i32).map_or(0, |c| {
+                            (c.red as u32) << 16 | (c.green as u32) << 8 | c.blue as u32
+                        })
+                    } else {
+                        source[y * width + x]
+                    };
                     total += ((p >> 16 & 255) as i64 * 54 + (p >> 8 & 255) as i64 * 183 + (p & 255) as i64 * 19) / 256;
                     samples += 1;
                 }
@@ -2423,12 +2551,17 @@ impl Painter<'_> {
                 optics.tint.blue as i32,
                 optics.tint.alpha as i32,
             ],
+            pointer: pointer.map_or([0; 3], |p| [p[0], p[1], p[2]]),
+            swell_reach: pointer.map_or(0, |p| p[3]),
+            glow_reach: pointer.map_or(0, |p| p[4]),
+            frame: in_place.unwrap_or(0),
+            frame_stride: info.stride as i32,
             ..Default::default()
         };
         if !crate::linux::gpu_glass(&args) {
             return false;
         }
-        if !checking {
+        if !checking && in_place.is_none() {
             self.flush_held(&result[..], area, area.y, area.bottom());
         }
         true
@@ -2436,20 +2569,10 @@ impl Painter<'_> {
 
     /// Writes a held strip of glass (rows `from..to` of `area`) to the frame.
     fn flush_held(&mut self, held: &[u32], area: Rect, from: i32, to: i32) {
+        let width = area.width as usize;
         for y in from..to {
-            for x in area.x..area.right() {
-                let value = held[(y - from) as usize * area.width as usize + (x - area.x) as usize];
-                let coverage = (value >> 24) as u8;
-                if coverage == 0 {
-                    continue;
-                }
-                let color = Color::rgb((value >> 16) as u8, (value >> 8) as u8, value as u8);
-                if coverage == 255 {
-                    self.frame.pixel(x, y, color);
-                } else {
-                    self.frame.blend(x, y, color, coverage);
-                }
-            }
+            let start = (y - from) as usize * width;
+            self.frame.put_coverage_row(area.x, y, &held[start..start + width]);
         }
     }
 }

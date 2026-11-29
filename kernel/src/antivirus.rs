@@ -1481,6 +1481,9 @@ fn push_event(kind: &'static str, name: DetectionName, path: &str) {
         "AV",
         format_args!("event={} name={} path={}", kind, name, path),
     );
+    if kind != "Warning" {
+        crate::xhci::set_usb_lockdown(true);
+    }
 }
 
 /// How many events there have been so far (the desktop watches this).

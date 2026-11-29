@@ -5,6 +5,7 @@
  * a hardware test can see that the modeset worked, and then gives AerOS the
  * buffer to draw its desktop into. */
 #include <linux/kernel.h>
+#include <linux/slab.h>
 #include <linux/delay.h>
 #include <linux/iosys-map.h>
 #include <drm/drm_client.h>
@@ -15,9 +16,12 @@
 #include <aeros/ops.h>
 #include <drm/drm_vblank.h>
 #include <drm/drm_crtc.h>
+#include <drm/drm_plane.h>
+#include <drm/drm_modeset_lock.h>
 #include <linux/backlight.h>
 
 bool aeros_display_taken;
+void aeros_gpu_scanout(struct drm_gem_object *gem, u32 pitch);
 struct backlight_device *aeros_backlight;
 
 /* AerOS's brightness setting, on the first registered panel backlight. */
@@ -34,6 +38,30 @@ int aeros_set_backlight(unsigned int percent)
 static struct drm_client_dev client;
 static struct drm_client_buffer *buffer;
 static struct drm_crtc *scanout_crtc;
+static int lit_screens;
+static struct drm_client_buffer *cursor;
+static bool cursor_shown;
+static u32 *cursor_pixels;
+
+/* Writes the saved image into the cursor buffer and counts what reads back. */
+static int cursor_write(int *visible, bool *iomem)
+{
+	struct iosys_map map;
+	u32 size = cursor->fb->width;
+	int ret, count = 0;
+
+	ret = drm_client_buffer_vmap(cursor, &map);
+	if (ret)
+		return ret;
+	iosys_map_memcpy_to(&map, 0, cursor_pixels, size * size * 4);
+	for (u32 i = 0; i < size * size; i++)
+		if (iosys_map_rd(&map, i * 4, u32) >> 24)
+			count++;
+	*visible = count;
+	*iomem = map.is_iomem;
+	drm_client_buffer_vunmap(cursor);
+	return 0;
+}
 
 static const struct drm_client_funcs client_funcs = {
 	.owner = NULL,
@@ -54,6 +82,100 @@ int aeros_display_wait_vblank(void)
 				  drm_crtc_vblank_count(crtc) != last, msecs_to_jiffies(20));
 	drm_crtc_vblank_put(crtc);
 	return left ? 0 : -ETIMEDOUT;
+}
+
+/* The pointer on the cursor plane, a size x size premultiplied ARGB image.
+ * Only with one screen lit: the plane belongs to a single CRTC. */
+int aeros_display_cursor_image(const u32 *argb, u32 size)
+{
+	struct drm_crtc *crtc = scanout_crtc;
+	struct iosys_map map;
+	u32 limit;
+	int ret;
+
+	if (!crtc || !crtc->cursor || lit_screens != 1)
+		return -ENODEV;
+	limit = crtc->dev->mode_config.cursor_width ?: 64;
+	if (size > limit || size > (crtc->dev->mode_config.cursor_height ?: 64))
+		return -E2BIG;
+	if (!cursor) {
+		cursor = drm_client_framebuffer_create(&client, size, size, DRM_FORMAT_ARGB8888);
+		if (IS_ERR(cursor)) {
+			ret = PTR_ERR(cursor);
+			cursor = NULL;
+			pr_err("display: no cursor buffer (%d)\n", ret);
+			return ret;
+		}
+	}
+	if (cursor->fb->width != size || cursor->pitch != size * 4) {
+		pr_err("display: cursor buffer %ux%u, pitch %u\n", cursor->fb->width, size, cursor->pitch);
+		return -EINVAL;
+	}
+	if (!cursor_pixels)
+		cursor_pixels = kmalloc(size * size * 4, GFP_KERNEL);
+	if (!cursor_pixels)
+		return -ENOMEM;
+	memcpy(cursor_pixels, argb, size * size * 4);
+	/* Mapped only while writing: showing it moves it into VRAM, so it is
+	 * written again once the plane has pinned it there. */
+	ret = drm_client_buffer_vmap(cursor, &map);
+	if (ret)
+		return ret;
+	iosys_map_memcpy_to(&map, 0, argb, size * size * 4);
+	drm_client_buffer_vunmap(cursor);
+	return 0;
+}
+
+/* Moves (or shows or hides) the cursor plane. A move of a shown cursor is
+ * an async update: no validation, no wait for vblank. */
+int aeros_display_cursor_move(int x, int y, int visible)
+{
+	struct drm_crtc *crtc = scanout_crtc;
+	struct drm_plane *plane = crtc ? crtc->cursor : NULL;
+	struct drm_modeset_acquire_ctx ctx;
+	u32 size;
+	int ret;
+
+	if (!plane || !cursor)
+		return -ENODEV;
+	if (!visible && !cursor_shown)
+		return 0;
+	size = cursor->fb->width;
+	drm_modeset_acquire_init(&ctx, 0);
+retry:
+	if (visible)
+		ret = plane->funcs->update_plane(plane, crtc, cursor->fb, x, y, size, size, 0, 0,
+						 size << 16, size << 16, &ctx);
+	else
+		ret = plane->funcs->disable_plane(plane, &ctx);
+	if (ret == -EDEADLK) {
+		ret = drm_modeset_backoff(&ctx);
+		if (!ret)
+			goto retry;
+	}
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	if (ret) {
+		pr_err("display: cursor plane %s failed (%d)\n", visible ? "update" : "disable", ret);
+		return ret;
+	}
+	if (visible && !cursor_shown) {
+		int lit = -1;
+		bool iomem = false;
+
+		ret = cursor_write(&lit, &iomem);
+		pr_info("display: hardware cursor on, %ux%u, rewritten %d, %d pixels visible, %s\n",
+			size, size, ret, lit, iomem ? "VRAM" : "system memory");
+		if (ret || lit <= 0) {
+			/* Nothing to see: AerOS draws the pointer itself instead. */
+			cursor_shown = true;
+			aeros_display_cursor_move(0, 0, 0);
+			return -EIO;
+		}
+		ret = 0;
+	}
+	cursor_shown = visible;
+	return 0;
 }
 
 int aeros_display_take_over(struct drm_device *dev)
@@ -90,6 +212,7 @@ int aeros_display_take_over(struct drm_device *dev)
 		lit++;
 	}
 	mutex_unlock(&client.modeset_mutex);
+	lit_screens = lit;
 	if (!lit) {
 		pr_err("display: no connector has a mode\n");
 		ret = -ENODEV;
@@ -129,6 +252,7 @@ int aeros_display_take_over(struct drm_device *dev)
 		goto unmap;
 	}
 	pr_info("display: %d screen(s), %ux%u, pitch %u\n", lit, width, height, buffer->pitch);
+	aeros_gpu_scanout(buffer->gem, buffer->pitch);
 	aeros_display_taken = 1;
 	pr_info("display: handed to AerOS (%d)\n", ret);
 	drm_client_register(&client);

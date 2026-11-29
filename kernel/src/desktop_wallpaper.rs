@@ -33,6 +33,17 @@ static HALF: Loaded = Loaded(UnsafeCell::new(None));
 static CURRENT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 static HAS_CUSTOM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The Silk pictures follow the pointer only when asked: the warp redraws
+/// the whole screen on the CPU at every move.
+static LIVE_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn live_enabled() -> bool {
+    LIVE_ON.load(Ordering::Relaxed)
+}
+
+pub(super) fn set_live_enabled(on: bool) {
+    LIVE_ON.store(on, Ordering::Relaxed);
+}
 
 pub(super) enum Source {
     Valley,
@@ -632,30 +643,33 @@ pub(super) fn live_step(
 /// `LIVE_STEP` pixels): enough for an 8K-wide screen.
 pub(super) const LIVE_COLUMNS: usize = 1_100;
 
-struct LiveRows(UnsafeCell<[[i64; 3]; 3 * LIVE_COLUMNS]>);
+/// Cores that can render bands of one live frame at once.
+pub(super) const LIVE_WORKERS: usize = 4;
 
-// SAFETY: only the desktop thread touches it.
+struct LiveRows(UnsafeCell<[[[i64; 3]; 3 * LIVE_COLUMNS]; LIVE_WORKERS]>);
+
+// SAFETY: each band of a frame uses its own worker's rows.
 unsafe impl Sync for LiveRows {}
 
-static LIVE_ROWS: LiveRows = LiveRows(UnsafeCell::new([[0; 3]; 3 * LIVE_COLUMNS]));
+static LIVE_ROWS: LiveRows = LiveRows(UnsafeCell::new([[[0; 3]; 3 * LIVE_COLUMNS]; LIVE_WORKERS]));
 
-/// Scratch rows for `render_live_wallpaper`.
-pub(super) fn live_rows() -> &'static mut [[i64; 3]; 3 * LIVE_COLUMNS] {
-    // SAFETY: see `LiveRows`; one wallpaper render at a time.
-    unsafe { &mut *LIVE_ROWS.0.get() }
+/// Scratch rows for `render_live_wallpaper` band `worker`.
+pub(super) fn live_rows(worker: usize) -> &'static mut [[i64; 3]; 3 * LIVE_COLUMNS] {
+    // SAFETY: see `LiveRows`; one band per worker at a time.
+    unsafe { &mut (*LIVE_ROWS.0.get())[worker % LIVE_WORKERS] }
 }
 
 /// Half-width sample rows for `render_live_wallpaper` (two of them).
 pub(super) const LIVE_HALF: usize = 4 * LIVE_COLUMNS + 2;
 
-struct LiveHalf(UnsafeCell<[u32; 2 * LIVE_HALF]>);
+struct LiveHalf(UnsafeCell<[[u32; 2 * LIVE_HALF]; LIVE_WORKERS]>);
 
-// SAFETY: only the desktop thread touches it.
+// SAFETY: each band of a frame uses its own worker's rows.
 unsafe impl Sync for LiveHalf {}
 
-static LIVE_HALF_ROWS: LiveHalf = LiveHalf(UnsafeCell::new([0; 2 * LIVE_HALF]));
+static LIVE_HALF_ROWS: LiveHalf = LiveHalf(UnsafeCell::new([[0; 2 * LIVE_HALF]; LIVE_WORKERS]));
 
-pub(super) fn live_half() -> &'static mut [u32; 2 * LIVE_HALF] {
-    // SAFETY: see `LiveHalf`; one wallpaper render at a time.
-    unsafe { &mut *LIVE_HALF_ROWS.0.get() }
+pub(super) fn live_half(worker: usize) -> &'static mut [u32; 2 * LIVE_HALF] {
+    // SAFETY: see `LiveHalf`; one band per worker at a time.
+    unsafe { &mut (*LIVE_HALF_ROWS.0.get())[worker % LIVE_WORKERS] }
 }

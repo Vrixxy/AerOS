@@ -59,6 +59,11 @@ struct aeros_linux_report {
 	int (*wait_vblank)(void);
 	unsigned int (*gpu_glass_buffers)(unsigned int **source, unsigned int **result);
 	int (*gpu_glass)(const void *job);
+	int (*gpu_frame)(unsigned int pixels, unsigned int **cpu, unsigned long long *gpu);
+	int (*gpu_present)(unsigned long long source, unsigned int stride, unsigned int width,
+			   unsigned int height);
+	int (*cursor_image)(const unsigned int *argb, unsigned int size);
+	int (*cursor_move)(int x, int y, int visible);
 };
 
 extern const struct aeros_ops *aeros;

@@ -32,6 +32,9 @@ const CBW_AREA: u64 = 256;
 const CSW_AREA: u64 = 320;
 const SMALL_AREA: u64 = 384; // 64 bytes of control scratch
 const DESCRIPTOR_AREA: u64 = 1024; // 3 KiB for descriptors
+/// Bluetooth ACL data in (512 bytes; the descriptor area is free once the
+/// device is configured).
+const ACL_IN_AREA: u64 = 2048;
 const DESCRIPTOR_MAX: u16 = 1024;
 
 // TRB types.
@@ -158,6 +161,10 @@ enum Kind {
     Pointer,
     /// A hub's status-change endpoint (its report says which ports changed).
     Hub,
+    /// A Bluetooth controller's HCI event endpoint.
+    Bluetooth,
+    /// A Bluetooth controller's ACL data (bulk in) endpoint.
+    BluetoothAcl,
 }
 
 /// One bit field of a HID input report.
@@ -272,6 +279,12 @@ impl Storage {
 #[derive(Clone, Copy)]
 struct Device {
     used: bool,
+    vendor: u16,
+    product: u16,
+    /// What the device is, for the "connected" notification (`CATEGORIES`).
+    category: u8,
+    /// A USB drive refused because of the lockdown.
+    blocked: bool,
     slot: u8,
     speed: u8,
     root_port: u8,
@@ -292,11 +305,17 @@ struct Device {
     hub_mtt: bool,
     hub_think: u8,
     storage: Storage,
+    /// Bluetooth ACL data out endpoint (on ring FUNCS - 1), 0 when none.
+    acl_out_dci: u8,
 }
 
 impl Device {
     const EMPTY: Self = Self {
         used: false,
+        vendor: 0,
+        product: 0,
+        category: 0,
+        blocked: false,
         slot: 0,
         speed: 0,
         root_port: 0,
@@ -315,6 +334,7 @@ impl Device {
         hub_mtt: false,
         hub_think: 0,
         storage: Storage::EMPTY,
+        acl_out_dci: 0,
     };
 }
 
@@ -361,7 +381,11 @@ impl XhciState {
     };
 }
 
-static XHCI: TicketLock<XhciState> = TicketLock::new(XhciState::EMPTY);
+/// Every xHCI controller in the machine: laptops wire their ports (and
+/// built-in devices such as Bluetooth) across several.
+const CONTROLLERS: usize = 4;
+static XHCI: [TicketLock<XhciState>; CONTROLLERS] =
+    [const { TicketLock::new(XhciState::EMPTY) }; CONTROLLERS];
 
 fn write_trb(address: u64, trb: [u32; 4]) {
     for (index, word) in trb.iter().enumerate() {
@@ -640,7 +664,12 @@ impl XhciState {
                 if func.dci == endpoint
                     && matches!(
                         func.kind,
-                        Kind::Keyboard | Kind::Mouse | Kind::Pointer | Kind::Hub
+                        Kind::Keyboard
+                            | Kind::Mouse
+                            | Kind::Pointer
+                            | Kind::Hub
+                            | Kind::Bluetooth
+                            | Kind::BluetoothAcl
                     )
                 {
                     found = Some((device_index, func_index));
@@ -675,6 +704,18 @@ impl XhciState {
                 Kind::Hub => {
                     let bitmap = data[0] as u16 | (data[1] as u16) << 8;
                     self.note_hub_change(slot, bitmap);
+                }
+                Kind::Bluetooth => {
+                    let got = func.report_bytes.saturating_sub(event[2] & 0xff_ffff) as usize;
+                    crate::btusb::event_bytes(&data[..got.min(64)]);
+                }
+                Kind::BluetoothAcl => {
+                    let got = (func.report_bytes.saturating_sub(event[2] & 0xff_ffff) as usize).min(512);
+                    let mut packet = [0u8; 512];
+                    for (offset, byte) in packet[..got].iter_mut().enumerate() {
+                        *byte = read_byte(func.report + offset as u64);
+                    }
+                    crate::btusb::acl_bytes(&packet[..got]);
                 }
                 _ => {}
             }
@@ -789,9 +830,13 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> XhciReport
             count += 1;
         }
     }
-    let mut fallback = None;
+    let mut total = XhciReport::EMPTY;
+    let mut kept = 0;
     for device in controllers[..count].iter().flatten() {
-        let report = initialize_controller(pci, *device, frames);
+        if kept == CONTROLLERS {
+            break;
+        }
+        let report = initialize_controller(pci, *device, frames, kept);
         crate::serial::format(format_args!(
             "AEROS_XHCI_CONTROLLER bdf={:02x}:{:02x}.{} id={:04x}:{:04x} present={} ports={} devices={} keyboards={} mice={} tablets={} hubs={} disks={}\n",
             device.bus,
@@ -808,36 +853,40 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> XhciReport
             report.hubs,
             report.disks
         ));
-        if report.keyboards + report.mice + report.tablets > 0 || count == 1 {
-            return report;
+        if !report.present {
+            continue;
         }
-        if fallback.is_none() {
-            fallback = Some(*device);
+        kept += 1;
+        if !total.present {
+            total.present = true;
+            total.base = report.base;
+            total.version = report.version;
+            total.slots = report.slots;
         }
-        halt(report.base);
+        total.ports += report.ports;
+        total.devices += report.devices;
+        total.keyboards += report.keyboards;
+        total.mice += report.mice;
+        total.tablets += report.tablets;
+        total.hubs += report.hubs;
+        if report.disks > 0 && total.disks == 0 {
+            total.disk_sectors = report.disk_sectors;
+            total.disk_read = report.disk_read;
+            total.disk_write = report.disk_write;
+        }
+        total.disks += report.disks;
     }
-    match fallback {
-        Some(device) => initialize_controller(pci, device, frames),
-        None => XhciReport::EMPTY,
-    }
-}
-
-/// Stops a controller this driver set up but will not use.
-fn halt(base: u64) {
-    if base == 0 {
-        return;
-    }
-    let cap_length = read_byte(base) as u64;
-    let operational = base + cap_length;
-    // SAFETY: the controller's registers, identity-mapped.
-    unsafe { write32(operational, 0, read32(operational, 0) & !1) };
-    let _ = wait_for(|| unsafe { read32(operational, 4) } & 1 != 0);
+    total.verified = total.devices > 0
+        && total.keyboards + total.mice + total.tablets + total.disks > 0
+        && (total.disks == 0 || (total.disk_read && total.disk_write));
+    total
 }
 
 fn initialize_controller(
     pci: &PciInventory,
     device: crate::pci::PciDevice,
     frames: &mut FrameAllocator,
+    which: usize,
 ) -> XhciReport {
     if device.bars[0] & 1 != 0 || !pci.enable_memory_bus_master(device) {
         return XhciReport::EMPTY;
@@ -967,7 +1016,7 @@ fn initialize_controller(
         }
     }
     state.ready = true;
-    *XHCI.lock() = state;
+    *XHCI[which].lock() = state;
 
     // Disk self-test: sector 0 carries the test signature, then an 8-sector
     // write/read-back round trip in a scratch area of the test image.
@@ -997,7 +1046,14 @@ fn initialize_controller(
 /// and reset, its memory cleared and laid out again, then every attached
 /// device enumerated afresh (slots and endpoints do not survive a reset).
 pub fn resume() -> bool {
-    let mut state = XHCI.lock();
+    let mut ok = true;
+    for controller in &XHCI {
+        ok &= resume_controller(&mut controller.lock());
+    }
+    ok
+}
+
+fn resume_controller(state: &mut XhciState) -> bool {
     if !state.ready {
         return true;
     }
@@ -1059,7 +1115,7 @@ pub fn resume() -> bool {
     if !wait_for(|| unsafe { read32(operational, 4) } & 1 == 0) {
         return false;
     }
-    scan_root_ports(&mut state);
+    scan_root_ports(state);
     true
 }
 
@@ -1475,13 +1531,33 @@ fn handle_pointer(pointer: &Pointer, report: &[u8; 64]) {
 /// Addresses a new device, reads its descriptors and brings up whatever
 /// functions this driver knows (HID keyboard/pointer, hub, mass storage).
 /// Hubs are scanned recursively. Returns whether a device was added.
+/// How far the last enumeration got, for the log when one fails.
+static ENUM_STEP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn step(value: u8) {
+    ENUM_STEP.store(value, core::sync::atomic::Ordering::Relaxed);
+}
+
 fn enumerate(state: &mut XhciState, attach: Attach) -> bool {
     let Some(index) = state.devices.iter().position(|device| !device.used) else {
         return false;
     };
     if enumerate_at(state, index, attach) {
+        if state.ready {
+            announce(&state.devices[index]);
+        }
         return true;
     }
+    const STEPS: [&str; 8] =
+        ["?", "enable slot", "address", "descriptor 8", "descriptor 18", "configuration", "set configuration", "endpoints"];
+    crate::serial::format(format_args!(
+        "AEROS_USB_FAIL port={} depth={} speed={} step={}
+",
+        attach.root_port,
+        attach.depth,
+        attach.speed,
+        STEPS[(ENUM_STEP.load(core::sync::atomic::Ordering::Relaxed) as usize).min(7)]
+    ));
     // Give a half-set-up device's controller slot back.
     let slot = state.devices[index].slot;
     state.devices[index] = Device::EMPTY;
@@ -1492,6 +1568,7 @@ fn enumerate(state: &mut XhciState, attach: Attach) -> bool {
 }
 
 fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
+    step(1);
     let Some((code, slot)) = state.command([0, 0, 0, TRB_ENABLE_SLOT << 10]) else {
         return false;
     };
@@ -1547,6 +1624,7 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
     contexts.dword(ep0 + 12, (device.control.base >> 32) as u32);
     contexts.dword(ep0 + 16, 8);
     state.devices[index] = device;
+    step(2);
     match state.command([
         state.input_context as u32,
         (state.input_context >> 32) as u32,
@@ -1562,6 +1640,7 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
     let small = scratch + SMALL_AREA;
     let big = scratch + DESCRIPTOR_AREA;
     zero(big, 64);
+    step(3);
     if !state.control(index, get_descriptor(1, 0, 8), big, 8, true) {
         return false;
     }
@@ -1582,11 +1661,17 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
             TRB_EVALUATE_CONTEXT << 10 | slot << 24,
         ]);
     }
+    step(4);
     if !state.control(index, get_descriptor(1, 0, 18), big, 18, true) {
         return false;
     }
+    let vendor = read_u16(big + 8);
+    let product = read_u16(big + 10);
+    state.devices[index].vendor = vendor;
+    state.devices[index].product = product;
     let device_class = read_byte(big + 4);
     let device_protocol = read_byte(big + 6);
+    step(5);
     if !state.control(index, get_descriptor(2, 0, 9), big, 9, true) {
         return false;
     }
@@ -1599,6 +1684,32 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
     // Everything from the configuration is copied out before the scratch
     // area is reused for report descriptors.
     let interfaces = &interfaces[..interface_count];
+    {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut text = [b' '; 54];
+        let mut used = 0;
+        for interface in interfaces.iter().take(6) {
+            for (at, byte) in [interface.class, interface.subclass, interface.protocol].into_iter().enumerate() {
+                text[used + at * 3] = HEX[(byte >> 4) as usize];
+                text[used + at * 3 + 1] = HEX[(byte & 15) as usize];
+                text[used + at * 3 + 2] = if at == 2 { b' ' } else { b'/' };
+            }
+            used += 9;
+        }
+        let classes = core::str::from_utf8(&text[..used]).unwrap_or("");
+        crate::serial::format(format_args!(
+            "AEROS_USB_DEVICE port={} depth={} id={:04x}:{:04x} class={:02x} interfaces={}
+",
+            attach.root_port,
+            attach.depth,
+            vendor,
+            product,
+            device_class,
+            classes
+        ));
+    }
+    state.devices[index].category = category(device_class, interfaces);
+    step(6);
 
     if !state.control(
         index,
@@ -1691,12 +1802,72 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
                 function.pointer = pointer;
                 func_count += 1;
             }
+            0xe0 if interface.subclass == 1 && interface.protocol == 1 && func_count < FUNCS => {
+                let Some((address, packet, interval)) = interface.endpoint(3, true) else {
+                    continue;
+                };
+                let dci = (address & 0x0f) as u32 * 2 + 1;
+                if state.devices[index].funcs.iter().any(|func| func.kind == Kind::Bluetooth) {
+                    continue;
+                }
+                let ring = func_count;
+                contexts.endpoint(
+                    dci,
+                    7,
+                    packet.min(64) as u32,
+                    interrupt_interval(attach.speed, interval),
+                    state.devices[index].rings[ring].base,
+                    16,
+                );
+                add_flags |= 1 << dci;
+                highest = highest.max(dci);
+                let function = &mut state.devices[index].funcs[func_count];
+                function.kind = Kind::Bluetooth;
+                function.dci = dci as u8;
+                function.ring = ring;
+                function.report_bytes = 64;
+                func_count += 1;
+                // ACL data: bulk in queued like a report, bulk out on the
+                // last ring.
+                if func_count < FUNCS - 1
+                    && let (Some((in_address, in_packet, _)), Some((out_address, out_packet, _))) =
+                        (interface.endpoint(2, true), interface.endpoint(2, false))
+                {
+                    let in_dci = (in_address & 0x0f) as u32 * 2 + 1;
+                    let out_dci = (out_address & 0x0f) as u32 * 2;
+                    let in_packet = (in_packet as u32).clamp(8, 512);
+                    contexts.endpoint(in_dci, 6, in_packet, 0, state.devices[index].rings[func_count].base, in_packet);
+                    contexts.endpoint(
+                        out_dci,
+                        2,
+                        (out_packet as u32).clamp(8, 512),
+                        0,
+                        state.devices[index].rings[FUNCS - 1].base,
+                        out_packet as u32,
+                    );
+                    add_flags |= 1 << in_dci | 1 << out_dci;
+                    highest = highest.max(in_dci).max(out_dci);
+                    let scratch = state.devices[index].scratch;
+                    let function = &mut state.devices[index].funcs[func_count];
+                    function.kind = Kind::BluetoothAcl;
+                    function.dci = in_dci as u8;
+                    function.ring = func_count;
+                    function.report = scratch + ACL_IN_AREA;
+                    function.report_bytes = in_packet;
+                    func_count += 1;
+                    state.devices[index].acl_out_dci = out_dci as u8;
+                }
+            }
             9 if hub_interface.is_none() => hub_interface = Some(*interface),
             8 if interface.subclass == 6
                 && interface.protocol == 0x50
                 && storage_interface.is_none() =>
             {
-                storage_interface = Some(*interface)
+                if usb_lockdown() {
+                    state.devices[index].blocked = true;
+                } else {
+                    storage_interface = Some(*interface)
+                }
             }
             _ => {}
         }
@@ -1785,6 +1956,7 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
     }
 
     let hub_or_functions = func_count > 0 || hub_status.is_some() || storage_ready;
+    step(7);
     if hub_or_functions {
         contexts.dword(4, add_flags);
         contexts.slot(&state.devices[index], highest);
@@ -2091,23 +2263,33 @@ fn setup_storage(state: &mut XhciState, device: usize) {
 /// Keyboards, mice and tablets currently enumerated.
 #[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
 pub fn input_devices() -> usize {
-    let state = XHCI.lock();
-    state
-        .devices
-        .iter()
-        .filter(|device| device.used)
-        .flat_map(|device| device.funcs.iter())
-        .filter(|func| matches!(func.kind, Kind::Keyboard | Kind::Mouse | Kind::Pointer))
-        .count()
+    XHCI.iter()
+        .map(|controller| {
+            controller
+                .lock()
+                .devices
+                .iter()
+                .filter(|device| device.used)
+                .flat_map(|device| device.funcs.iter())
+                .filter(|func| matches!(func.kind, Kind::Keyboard | Kind::Mouse | Kind::Pointer))
+                .count()
+        })
+        .sum()
+}
+
+fn is_disk(device: &Device) -> bool {
+    device.storage.sectors != 0 && device.storage.block_bytes == 512
+}
+
+/// The controller the USB disk hangs off.
+fn disk_controller() -> Option<&'static TicketLock<XhciState>> {
+    XHCI.iter().find(|controller| controller.lock().devices.iter().any(is_disk))
 }
 
 pub fn storage_sectors() -> u64 {
-    let state = XHCI.lock();
-    state
-        .devices
-        .iter()
-        .find(|device| device.storage.sectors != 0 && device.storage.block_bytes == 512)
-        .map_or(0, |device| device.storage.sectors)
+    disk_controller().map_or(0, |controller| {
+        controller.lock().devices.iter().find(|device| is_disk(device)).map_or(0, |device| device.storage.sectors)
+    })
 }
 
 /// Bulk-only "reset recovery": reset the transport, then un-halt both bulk
@@ -2131,12 +2313,11 @@ fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> b
     if sectors == 0 || sectors > 8 {
         return false;
     }
-    let mut state = XHCI.lock();
-    let Some(index) = state
-        .devices
-        .iter()
-        .position(|device| device.storage.sectors != 0 && device.storage.block_bytes == 512)
-    else {
+    let Some(controller) = disk_controller() else {
+        return false;
+    };
+    let mut state = controller.lock();
+    let Some(index) = state.devices.iter().position(is_disk) else {
         return false;
     };
     if lba + sectors as u64 > state.devices[index].storage.sectors || lba > u32::MAX as u64 {
@@ -2265,9 +2446,40 @@ fn handle_keyboard(report: [u8; 8], previous: [u8; 8]) {
     }
 }
 
+/// A boot-protocol keyboard report from a Bluetooth keyboard.
+pub fn bluetooth_keyboard(report: [u8; 8], previous: [u8; 8]) {
+    handle_keyboard(report, previous);
+}
+
+/// Sends one HCI ACL packet (header included) to the Bluetooth controller.
+pub fn bluetooth_acl_send(packet: &[u8]) -> bool {
+    let length = packet.len().min(PAGE_SIZE as usize);
+    for controller in &XHCI {
+        let mut state = controller.lock();
+        let Some(index) = state.devices.iter().position(has_bluetooth) else {
+            continue;
+        };
+        let dci = state.devices[index].acl_out_dci;
+        if dci == 0 {
+            return false;
+        }
+        let buffer = state.devices[index].data;
+        // SAFETY: the device's own DMA data page, PAGE_SIZE bytes.
+        let page = unsafe { core::slice::from_raw_parts_mut(buffer as usize as *mut u8, length) };
+        page.copy_from_slice(&packet[..length]);
+        return state.bulk(index, FUNCS - 1, dci, buffer, length as u32).is_some();
+    }
+    false
+}
+
 /// Drains the event ring; call this often (it never blocks).
 pub fn poll() {
-    let mut state = XHCI.lock();
+    for controller in &XHCI {
+        poll_controller(&mut controller.lock());
+    }
+}
+
+fn poll_controller(state: &mut XhciState) {
     if !state.ready {
         return;
     }
@@ -2282,13 +2494,214 @@ pub fn poll() {
         state.dispatch_transfer(event);
     }
     if rescan {
-        scan_root_ports(&mut state);
+        scan_root_ports(state);
     }
     for slot in 0..state.hub_changes.len() {
         let (hub_slot, bitmap) = state.hub_changes[slot];
         if bitmap != 0 {
             state.hub_changes[slot] = (0, 0);
-            handle_hub_change(&mut state, hub_slot, bitmap);
+            handle_hub_change(state, hub_slot, bitmap);
         }
+    }
+}
+
+/// The Bluetooth controller (vendor, product), when one is attached.
+pub fn bluetooth_id() -> Option<(u16, u16)> {
+    XHCI.iter().find_map(|controller| {
+        let state = controller.lock();
+        state.devices.iter().find(|device| has_bluetooth(device)).map(|device| (device.vendor, device.product))
+    })
+}
+
+fn has_bluetooth(device: &Device) -> bool {
+    device.used && device.funcs.iter().any(|func| func.kind == Kind::Bluetooth)
+}
+
+/// A control transfer to the Bluetooth controller (HCI commands, vendor
+/// requests). `data` is sent, or filled when `input`. False on failure.
+pub fn bluetooth_control(setup: [u8; 8], data: &mut [u8], input: bool) -> bool {
+    let length = data.len().min(PAGE_SIZE as usize);
+    for controller in &XHCI {
+        let mut state = controller.lock();
+        let Some(index) = state.devices.iter().position(has_bluetooth) else {
+            continue;
+        };
+        let buffer = state.devices[index].data;
+        // SAFETY: the device's own DMA data page, PAGE_SIZE bytes.
+        let page = unsafe { core::slice::from_raw_parts_mut(buffer as usize as *mut u8, length) };
+        if input {
+            page.fill(0);
+        } else {
+            page.copy_from_slice(&data[..length]);
+        }
+        let mut setup = setup;
+        setup[6..8].copy_from_slice(&(length as u16).to_le_bytes());
+        let ok = state.control(index, setup, if length == 0 { 0 } else { buffer }, length as u16, input);
+        if ok && input {
+            data[..length].copy_from_slice(page);
+        }
+        return ok;
+    }
+    false
+}
+
+/// What a device is, by its interfaces: (name, plural, AerOS can use it).
+const CATEGORIES: [(&str, &str, bool); 14] = [
+    ("USB device", "this kind of device", false),
+    ("keyboard", "keyboards", true),
+    ("mouse", "mice", true),
+    ("touch screen or tablet", "touch screens", true),
+    ("USB drive", "USB drives", true),
+    ("USB hub", "hubs", true),
+    ("Bluetooth adapter", "Bluetooth", false),
+    ("headset or speakers", "USB audio", false),
+    ("webcam", "webcams", false),
+    ("printer", "printers", false),
+    ("phone or network adapter", "USB network adapters", false),
+    ("phone or camera", "photo transfer", false),
+    ("game controller", "game controllers", false),
+    ("input device", "this input device", true),
+];
+
+fn category(device_class: u8, interfaces: &[Interface]) -> u8 {
+    let has = |class: u8| interfaces.iter().any(|interface| interface.class == class);
+    let hid = |subclass: u8, protocol: u8| {
+        interfaces
+            .iter()
+            .any(|interface| interface.class == 3 && interface.subclass == subclass && interface.protocol == protocol)
+    };
+    let rndis = interfaces.iter().any(|interface| interface.class == 0xe0 && interface.protocol == 3);
+    if has(0x0e) {
+        8
+    } else if has(0x01) {
+        7
+    } else if has(0xe0) && !rndis {
+        6
+    } else if has(0x08) {
+        4
+    } else if has(0x07) {
+        9
+    } else if has(0x06) {
+        11
+    } else if has(0x02) || has(0x0a) || rndis {
+        10
+    } else if device_class == 9 || has(0x09) {
+        5
+    } else if hid(1, 1) {
+        1
+    } else if hid(1, 2) {
+        2
+    } else if interfaces.iter().any(|interface| interface.class == 0xff && interface.subclass == 0x5d) {
+        12
+    } else if has(0x03) {
+        3
+    } else {
+        0
+    }
+}
+
+fn vendor_name(vendor: u16) -> &'static str {
+    match vendor {
+        0x046d => "Logitech",
+        0x045e => "Microsoft",
+        0x05ac => "Apple",
+        0x04e8 => "Samsung",
+        0x0781 => "SanDisk",
+        0x0951 => "Kingston",
+        0x03f0 => "HP",
+        0x1532 => "Razer",
+        0x1038 => "SteelSeries",
+        0x1b1c => "Corsair",
+        0x0b05 => "ASUS",
+        0x17ef => "Lenovo",
+        0x413c => "Dell",
+        0x0e8d => "MediaTek",
+        0x8087 => "Intel",
+        0x0bda => "Realtek",
+        0x18d1 => "Google",
+        0x2717 => "Xiaomi",
+        0x054c => "Sony",
+        0x057e => "Nintendo",
+        0x0930 => "Toshiba",
+        0x090c => "Silicon Motion",
+        0x13fe => "Phison",
+        0x152d => "JMicron",
+        0x174c => "ASMedia",
+        0x04f2 => "Chicony",
+        0x13d3 => "AzureWave",
+        0x1050 => "Yubico",
+        0x0a5c => "Broadcom",
+        0x0bc2 => "Seagate",
+        0x1058 => "Western Digital",
+        0x04a9 => "Canon",
+        0x04b8 => "Epson",
+        _ => "",
+    }
+}
+
+/// Tells the user what was plugged in and whether AerOS can use it.
+fn announce(device: &Device) {
+    let (name, plural, usable) = CATEGORIES[(device.category as usize).min(CATEGORIES.len() - 1)];
+    let mut title = crate::shell::Text::<64>::new();
+    let vendor = vendor_name(device.vendor);
+    if vendor.is_empty() {
+        let mut first = [0u8; 32];
+        let len = name.len().min(32);
+        first[..len].copy_from_slice(&name.as_bytes()[..len]);
+        first[0] = first[0].to_ascii_uppercase();
+        let _ = title.push_str_checked(core::str::from_utf8(&first[..len]).unwrap_or(name));
+    } else {
+        let _ = title.push_str_checked(vendor);
+        let _ = title.push_str_checked(" ");
+        let _ = title.push_str_checked(name);
+    }
+    let _ = title.push_str_checked(" connected");
+    let mut body = crate::shell::Text::<96>::new();
+    if device.blocked {
+        let _ = body.push_str_checked("Blocked: Shield found a virus. Search \"unlock USB\" to allow drives.");
+    } else if device.category == 4 {
+        let _ = body.push_str_checked("Open it in Files.");
+    } else if usable {
+        let _ = body.push_str_checked("Ready to use.");
+    } else {
+        let _ = body.push_str_checked("AerOS can't use ");
+        let _ = body.push_str_checked(plural);
+        let _ = body.push_str_checked(" yet.");
+    }
+    crate::serial::format(format_args!("AEROS_USB_NOTICE {} | {}\n", title.as_str(), body.as_str()));
+    crate::notify::push(1, title.as_str(), body.as_str());
+}
+
+/// USB lockdown: new USB drives are refused (keyboards and mice still work).
+/// Shield turns it on when it finds a virus; Spotlight turns it off.
+static USB_LOCKDOWN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Set once the desktop runs: Shield's boot self-test (a harmless test
+/// file) must not lock the ports.
+static LOCKDOWN_ARMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn arm_usb_lockdown() {
+    LOCKDOWN_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn usb_lockdown() -> bool {
+    USB_LOCKDOWN.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_usb_lockdown(on: bool) {
+    if on && !LOCKDOWN_ARMED.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if USB_LOCKDOWN.swap(on, core::sync::atomic::Ordering::Relaxed) == on {
+        return;
+    }
+    crate::serial::format(format_args!("AEROS_USB_LOCKDOWN on={on}\n"));
+    if on {
+        crate::notify::push(
+            1,
+            "USB drives locked",
+            "Shield found a virus, so new USB drives are blocked. Search \"unlock USB\" to allow them.",
+        );
+    } else {
+        crate::notify::push(1, "USB drives unlocked", "New USB drives can be used again.");
     }
 }

@@ -19,7 +19,7 @@ fn isqrt(value: i64) -> i64 {
     low
 }
 
-fn segment_d2(u: i32, v: i32, a: (i32, i32), b: (i32, i32)) -> i64 {
+pub(super) fn segment_d2(u: i32, v: i32, a: (i32, i32), b: (i32, i32)) -> i64 {
     let (dx, dy) = ((b.0 - a.0) as i64, (b.1 - a.1) as i64);
     let (px, py) = ((u - a.0) as i64, (v - a.1) as i64);
     let length = dx * dx + dy * dy;
@@ -34,7 +34,7 @@ fn segment_d2(u: i32, v: i32, a: (i32, i32), b: (i32, i32)) -> i64 {
 
 /// Paints a shape given as a point test in -1000..=1000 icon space, with
 /// 2x2 supersampling, into a square `half` logical pixels each way.
-fn paint_shape(
+pub(super) fn paint_shape(
     painter: &mut Painter<'_>,
     layout: Layout,
     center: Point,
@@ -47,17 +47,17 @@ fn paint_shape(
     for y in middle.y - extent..middle.y + extent {
         for x in middle.x - extent..middle.x + extent {
             let mut hits = 0u32;
-            for sy in 0..2 {
-                for sx in 0..2 {
-                    let u = ((x - middle.x) * 2 + sx) * 1000 / (2 * extent);
-                    let v = ((y - middle.y) * 2 + sy) * 1000 / (2 * extent);
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let u = ((x - middle.x) * 8 + sx * 2 + 1) * 1000 / (8 * extent);
+                    let v = ((y - middle.y) * 8 + sy * 2 + 1) * 1000 / (8 * extent);
                     if inside(u, v) {
                         hits += 1;
                     }
                 }
             }
             if hits > 0 {
-                painter.blend_pixel(x, y, ink.color(), (ink.alpha as u32 * hits / 4) as u8);
+                painter.blend_pixel(x, y, ink.color(), (ink.alpha as u32 * hits / 16) as u8);
             }
         }
     }
@@ -155,6 +155,160 @@ fn quick_circle(index: usize) -> Rect {
     Rect::new(593, 100 + (index as i32 - 1) * 51, 46, 46)
 }
 
+/// The networks list that drops over the buttons when the Wi-Fi pill is
+/// clicked, as designed.
+const WIFI_MENU: Rect = Rect::new(588, 100, 147, 141);
+const WIFI_MENU_ROWS: usize = 6;
+static WIFI_MENU_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn wifi_menu_row(row: usize) -> Rect {
+    Rect::new(WIFI_MENU.x + 10, WIFI_MENU.y + 10 + row as i32 * 20, WIFI_MENU.width - 20, 19)
+}
+
+/// The strongest networks heard, strongest first.
+fn wifi_menu_networks(out: &mut [crate::mt7921::Network; 24]) -> usize {
+    let count = crate::mt7921::networks(out);
+    out[..count].sort_unstable_by(|a, b| b.rssi.cmp(&a.rssi));
+    count.min(WIFI_MENU_ROWS)
+}
+
+fn draw_wifi_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state: &DesktopState, now: u64) {
+    let open = WIFI_MENU_OPEN.load(Ordering::Relaxed) && state.overlay == Overlay::Quick;
+    let shown = motion::tween(motion::tween_key(24, 0), if open { 1_000 } else { 0 }, motion::POP, now);
+    if shown < 30 {
+        return;
+    }
+    let layout = grow_from(layout, Point::new(WIFI_MENU.x + WIFI_MENU.width / 2, WIFI_MENU.y), shown.clamp(0, 1_000));
+    let mut style = FrostStyle::CLEAR;
+    style.blur_radius = 14;
+    style.tint = Rgba::new(120, 120, 128, 120);
+    style.border = Rgba::new(255, 255, 255, 60);
+    style.border_width = 1;
+    style.inner_highlight = Rgba::new(255, 255, 255, 40);
+    style.noise_alpha = 3;
+    let _ = frost(painter, layout, WIFI_MENU, CornerRadii::all(22), style, 0x9c71_0001);
+    let mut networks = [crate::mt7921::Network::EMPTY; 24];
+    let count = wifi_menu_networks(&mut networks);
+    let white = Color::rgb(255, 255, 255);
+    if count == 0 {
+        text(painter, layout, font, Point::new(WIFI_MENU.x + 18, WIFI_MENU.y + 16), "Looking for networks...", 9, white);
+        return;
+    }
+    let status = crate::mt7921::status();
+    for (row, network) in networks[..count].iter().enumerate() {
+        let bounds = wifi_menu_row(row);
+        let joined = status.link == crate::mt7921::Link::Connected
+            && status.ssid_len == network.ssid_len
+            && status.ssid == network.ssid;
+        if joined {
+            painter.fill_rounded_rect(
+                layout.rect(bounds),
+                layout.radii(CornerRadii::all(bounds.height / 2)),
+                Rgba::new(0, 145, 255, 220),
+            );
+        }
+        let bars = match network.rssi {
+            -60..=0 => 3,
+            -72..=-61 => 2,
+            _ => 1,
+        };
+        for bar in 0..3 {
+            let height = 3 + bar * 2;
+            painter.fill_rounded_rect(
+                layout.rect(Rect::new(bounds.x + 8 + bar * 3, bounds.y + 14 - height, 2, height)),
+                layout.radii(CornerRadii::all(1)),
+                Rgba::new(255, 255, 255, if bar < bars { 255 } else { 90 }),
+            );
+        }
+        let name = network.name();
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(bounds.x + 22, bounds.y + 5),
+            name.get(..name.len().min(20)).unwrap_or(name),
+            9,
+            white,
+        );
+    }
+}
+
+/// The menu that pops out to the left while the pointer rests on the power
+/// button, as designed: Shutdown, Restart, Sleep.
+pub(super) const POWER_MENU: Rect = Rect::new(424, 149, 144, 83);
+const POWER_ITEMS: [&str; 3] = ["Shutdown", "Restart", "Sleep"];
+/// Kept open by a click on the power button or the power key, not just hover.
+static POWER_PINNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static POWER_FOCUS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+pub(super) fn pin_power_menu(pinned: bool, focus: Option<usize>) {
+    POWER_PINNED.store(pinned, Ordering::Relaxed);
+    POWER_FOCUS.store(focus.unwrap_or(usize::MAX), Ordering::Relaxed);
+}
+
+fn power_pinned() -> bool {
+    POWER_PINNED.load(Ordering::Relaxed)
+}
+
+pub(super) fn power_menu_row(row: usize) -> Rect {
+    Rect::new(POWER_MENU.x + 14, POWER_MENU.y + 13 + row as i32 * 19, 92, 17)
+}
+
+/// Where the pointer keeps the menu open: the menu and the gap to the button.
+pub(super) fn power_menu_zone() -> Rect {
+    let button = quick_circle(2);
+    Rect::new(POWER_MENU.x, POWER_MENU.y, button.x - POWER_MENU.x, POWER_MENU.height)
+}
+
+fn draw_power_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, now: u64) {
+    let open = power_menu_open();
+    let shown = motion::tween(motion::tween_key(23, 0), if open { 1_000 } else { 0 }, motion::POP, now);
+    if shown < 30 {
+        return;
+    }
+    let button = quick_circle(2);
+    let layout = grow_from(layout, Point::new(button.x, button.y + button.height / 2), shown.clamp(0, 1_000));
+    let mut style = FrostStyle::CLEAR;
+    style.blur_radius = 14;
+    style.tint = Rgba::new(12, 13, 17, 200);
+    style.border = Rgba::new(255, 255, 255, 40);
+    style.border_width = 1;
+    style.inner_highlight = Rgba::new(255, 255, 255, 30);
+    style.noise_alpha = 3;
+    let _ = frost(painter, layout, POWER_MENU, CornerRadii::all(16), style, 0x9c70_0001);
+    for (row, label) in POWER_ITEMS.iter().enumerate() {
+        let bounds = power_menu_row(row);
+        let focused = POWER_FOCUS.load(Ordering::Relaxed) == row && power_pinned();
+        let lit = if focused { 1_000 } else { hover_amount(6, 20 + row) };
+        if lit > 0 {
+            painter.fill_rounded_rect(
+                layout.rect(bounds),
+                layout.radii(CornerRadii::all(bounds.height / 2)),
+                Rgba::new(69, 155, 248, (lit * 255 / 1_000) as u8),
+            );
+        }
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(bounds.x + 12, bounds.y + 3),
+            label,
+            11,
+            Color::rgb(255, 255, 255),
+        );
+    }
+}
+
+/// True while the pointer is on the power button or inside its menu, or
+/// while a click or the power key keeps it open.
+pub(super) fn power_menu_open() -> bool {
+    let current = HOVER_ID.load(Ordering::Relaxed);
+    power_pinned()
+        || (!WIFI_MENU_OPEN.load(Ordering::Relaxed)
+            && current >> 16 == 6
+            && ((current & 0xffff) == 2 || (current & 0xffff) >= 19))
+}
+
 pub(super) fn quick_bounds(index: usize) -> Rect {
     match index {
         0 => QUICK_WIFI,
@@ -211,6 +365,9 @@ pub(super) fn draw_quick(
         style.inner_highlight = Rgba::new(255, 255, 255, 30);
         style.noise_alpha = 3;
         let radii = CornerRadii::all(bounds.height.min(bounds.width) / 2);
+        if let Some(index) = (0..7).find(|&index| quick_bounds(index) == bounds) {
+            light_glass_for(6, index);
+        }
         let _ = frost(
             painter,
             layout,
@@ -219,6 +376,7 @@ pub(super) fn draw_quick(
             style,
             0x9c00_0000 ^ bounds.x as u32,
         );
+        crate::aerui::set_glass_pointer(None);
     };
     let ring = |painter: &mut Painter<'_>, bounds: Rect, index: usize| {
         if state.focus_visible && state.quick_focus == index {
@@ -412,11 +570,17 @@ pub(super) fn draw_quick(
         dark,
     );
     ring(painter, bounds, 4);
-    // The button under the pointer brightens.
-    for index in 0..5 {
+    // The solid buttons are lit from the pointer too (the glass ones light
+    // up inside the glass).
+    for index in 1..=4 {
         let item = quick_bounds(index);
-        hover_glow(painter, layout, 6, index, item, item.height.min(item.width) / 2, 46);
+        pointer_light(painter, layout, 6, index, item, item.height.min(item.width) / 2);
     }
+    draw_power_menu(painter, layout, font, now);
+    if state.overlay != Overlay::Quick {
+        WIFI_MENU_OPEN.store(false, Ordering::Relaxed);
+    }
+    draw_wifi_menu(painter, layout, font, state, now);
     true
 }
 
@@ -494,8 +658,11 @@ impl DesktopState {
                 }
             }
             2 => {
-                self.set_overlay(Overlay::None);
-                self.open_power_menu();
+                let pinned = !power_pinned();
+                pin_power_menu(pinned, None);
+                if pinned {
+                    WIFI_MENU_OPEN.store(false, Ordering::Relaxed);
+                }
             }
             3 => {
                 self.set_battery_saver(!self.battery_saver);
@@ -531,6 +698,27 @@ impl DesktopState {
         if self.overlay != Overlay::Quick {
             return None;
         }
+        if power_pinned() {
+            let row = POWER_FOCUS.load(Ordering::Relaxed);
+            let count = POWER_ITEMS.len();
+            match key {
+                DesktopKey::Down | DesktopKey::Tab => {
+                    POWER_FOCUS.store(if row >= count { 0 } else { (row + 1) % count }, Ordering::Relaxed)
+                }
+                DesktopKey::Up => POWER_FOCUS.store(if row >= count { count - 1 } else { (row + count - 1) % count }, Ordering::Relaxed),
+                DesktopKey::Activate if row < count => {
+                    self.set_overlay(Overlay::None);
+                    self.start_power_action(match row {
+                        0 => shellui::PowerAction::Shutdown,
+                        1 => shellui::PowerAction::Restart,
+                        _ => shellui::PowerAction::Sleep,
+                    });
+                }
+                DesktopKey::Escape | DesktopKey::Left => pin_power_menu(false, None),
+                _ => return None,
+            }
+            return Some(DesktopAction::Redraw);
+        }
         let focus = self.quick_focus;
         self.focus_visible = true;
         let slider = focus >= 5;
@@ -561,9 +749,57 @@ impl DesktopState {
         Some(DesktopAction::Redraw)
     }
 
-    /// A click inside the control center.
+    /// A click inside the control center (or its power menu).
     pub(super) fn quick_click(&mut self, point: Point) -> DesktopAction {
         let now = crate::time::monotonic_nanoseconds();
+        if power_menu_open()
+            && let Some(row) = (0..POWER_ITEMS.len()).find(|&row| power_menu_row(row).expand(2).contains(point))
+        {
+            self.set_overlay(Overlay::None);
+            self.start_power_action(match row {
+                0 => shellui::PowerAction::Shutdown,
+                1 => shellui::PowerAction::Restart,
+                _ => shellui::PowerAction::Sleep,
+            });
+            return DesktopAction::Redraw;
+        }
+        if power_menu_zone().contains(point) {
+            return DesktopAction::Idle;
+        }
+        if power_pinned() && !quick_bounds(2).contains(point) {
+            pin_power_menu(false, None);
+        }
+        if WIFI_MENU_OPEN.load(Ordering::Relaxed) {
+            if WIFI_MENU.contains(point) {
+                let mut networks = [crate::mt7921::Network::EMPTY; 24];
+                let count = wifi_menu_networks(&mut networks);
+                if let Some(row) = (0..count).find(|&row| wifi_menu_row(row).contains(point)) {
+                    WIFI_MENU_OPEN.store(false, Ordering::Relaxed);
+                    self.wifi_pick(networks[row]);
+                    if self.wifi_choice.is_some() && !self.wifi_pending {
+                        // It needs a password: Settings asks for it.
+                        self.set_overlay(Overlay::None);
+                        self.set_app(DesktopApp::Settings);
+                        self.settings_show_page(0);
+                    }
+                }
+                return DesktopAction::Redraw;
+            }
+            WIFI_MENU_OPEN.store(false, Ordering::Relaxed);
+            if !QUICK_WIFI.contains(point) {
+                return DesktopAction::Redraw;
+            }
+        }
+        let wifi_button = Rect::new(QUICK_WIFI.x + 8, QUICK_WIFI.y + 6, QUICK_WIFI.height - 12, QUICK_WIFI.height - 12);
+        if QUICK_WIFI.contains(point) && !wifi_button.expand(2).contains(point) {
+            // The pill opens the list; its round button switches Wi-Fi.
+            self.quick_focus = 0;
+            WIFI_MENU_OPEN.store(true, Ordering::Relaxed);
+            if crate::mt7921::present() {
+                let _ = crate::mt7921::scan();
+            }
+            return DesktopAction::Redraw;
+        }
         for index in 0..5 {
             if quick_bounds(index).contains(point) {
                 self.quick_focus = index;
@@ -589,6 +825,68 @@ impl DesktopState {
 
 // ------------------------------------------------------------------ HUD
 
+/// The designed speaker: a light body and two darker waves (fewer as the
+/// level drops, a cross when muted).
+fn hud_speaker(painter: &mut Painter<'_>, layout: Layout, center: Point, level: i32, muted: bool) {
+    let body = |u: i32, v: i32| {
+        let in_box = (-1000..=-200).contains(&u) && v.abs() <= 470;
+        let corner = (u < -880 && v.abs() > 350) && {
+            let (dx, dy) = (u + 880, v.abs() - 350);
+            dx * dx + dy * dy > 120 * 120
+        };
+        let in_cone = (-220..=200).contains(&u) && v.abs() <= 470 + (u + 220) * 200 / 420;
+        let cone_tip = u > 110 && v.abs() > 560 && {
+            let (dx, dy) = (u - 110, v.abs() - 560);
+            dx * dx + dy * dy > 90 * 90
+        };
+        (in_box && !corner) || (in_cone && !cone_tip)
+    };
+    paint_shape(painter, layout, center, 19, Rgba::new(217, 217, 217, 255), &body);
+    let waves = |u: i32, v: i32| {
+        if muted {
+            return segment_d2(u, v, (380, -300), (900, 300)) <= 75 * 75
+                || segment_d2(u, v, (380, 300), (900, -300)) <= 75 * 75;
+        }
+        let (dx, dy) = (u - 260, v);
+        let near = dx > 0 && dy.abs() * 1000 <= dx * 1150;
+        let round_end = |radius: i32| {
+            let edge = radius * 655 / 1000;
+            let tip = radius * 755 / 1000;
+            segment_d2(dx, dy.abs(), (edge, tip), (edge, tip)) <= 72 * 72
+        };
+        (level > 0 && ((near && arc_hit(dx, dy, 330, 145)) || round_end(330)))
+            || (level > 50 && ((near && arc_hit(dx, dy, 660, 150)) || round_end(660)))
+    };
+    paint_shape(painter, layout, center, 19, Rgba::new(160, 160, 164, 255), &waves);
+}
+
+/// The designed brightness mark: a sun drawn as a round core with eight
+/// rounded petals.
+fn hud_sun(painter: &mut Painter<'_>, layout: Layout, center: Point) {
+    const PETALS: [(i32, i32); 8] = [
+        (1000, 0),
+        (707, 707),
+        (0, 1000),
+        (-707, 707),
+        (-1000, 0),
+        (-707, -707),
+        (0, -1000),
+        (707, -707),
+    ];
+    paint_shape(painter, layout, center, 17, Rgba::new(217, 217, 217, 255), &|u, v| {
+        if u * u + v * v <= 560 * 560 {
+            return true;
+        }
+        PETALS.iter().any(|&(dx, dy)| {
+            let (cx, cy) = (dx * 640 / 1000, dy * 640 / 1000);
+            (u - cx) * (u - cx) + (v - cy) * (v - cy) <= 300 * 300
+        })
+    });
+}
+
+/// The volume (right) or brightness (left) indicator from the design: a
+/// dark glass pill, the level as a lighter glass fill rising from the
+/// bottom with a flat top, and the mark near the bottom.
 #[allow(clippy::too_many_arguments)]
 fn hud_bar(
     painter: &mut Painter<'_>,
@@ -609,55 +907,45 @@ fn hud_bar(
     } else {
         0
     };
-    let kick = if now.saturating_sub(event_ns) < 240_000_000 {
-        wave_milli(progress_of(now, event_ns, 240_000_000) as u64 * 2)
-    } else {
-        0
-    };
     let slide = ((1000 - entering.min(1000)) + leaving).clamp(0, 1300);
-    let width = 58 + kick.abs() / 160;
+    let width = 61;
     let x = if left {
-        32 - 96 * slide / 1000 - kick / 300
+        32 - 100 * slide / 1000
     } else {
-        DESIGN_WIDTH - 32 - width + 96 * slide / 1000 + kick / 300
+        DESIGN_WIDTH - 32 - width + 100 * slide / 1000
     };
-    let pill = Rect::new(x, 112, width, 152);
-    let radii = layout.radii(CornerRadii::all(width / 2));
-    painter.fill_rounded_rect(
-        layout.rect(Rect::new(
-            pill.x - 1,
-            pill.y + 4,
-            pill.width + 2,
-            pill.height + 2,
-        )),
-        radii,
-        Rgba::new(0, 0, 0, 44),
-    );
-    painter.fill_rounded_rect(layout.rect(pill), radii, Rgba::new(10, 10, 12, 150));
-    painter.stroke_rounded_rect(layout.rect(pill), radii, 1, Rgba::new(255, 255, 255, 46));
-    let fill_h = (pill.height * level.clamp(0, 100) / 100).max(0);
+    let pill = Rect::new(x, 112, width, 154);
+    let round = width / 2;
+    let mut style = FrostStyle::CLEAR;
+    style.blur_radius = 14;
+    style.tint = Rgba::new(0, 0, 0, 51);
+    style.border = Rgba::new(255, 255, 255, 40);
+    style.border_width = 1;
+    style.inner_highlight = Rgba::new(255, 255, 255, 34);
+    style.noise_alpha = 3;
+    let _ = frost(painter, layout, pill, CornerRadii::all(round), style, 0x4d00_0000 ^ left as u32);
+    let fill_h = pill.height * level.clamp(0, 100) / 100;
     if fill_h > 0 {
-        let clip = layout.rect(Rect::new(
-            pill.x,
-            pill.y + pill.height - fill_h,
-            pill.width,
-            fill_h,
-        ));
-        if fill_h >= pill.width {
-            painter.fill_rounded_rect(clip, radii, Rgba::new(92, 92, 96, 240));
-        } else {
-            if painter.set_clip(clip) {
-                painter.fill_rounded_rect(layout.rect(pill), radii, Rgba::new(92, 92, 96, 240));
+        let top = pill.y + pill.height - fill_h;
+        let level_rect = Rect::new(pill.x, top, pill.width, fill_h);
+        let grey = Rgba::new(192, 192, 192, 51);
+        if painter.set_clip(layout.rect(level_rect)) {
+            painter.fill_rounded_rect(layout.rect(pill), layout.radii(CornerRadii::all(round)), grey);
+            if fill_h < pill.height - 2 {
+                painter.fill_rounded_rect(
+                    layout.rect(Rect::new(pill.x, top, pill.width, 1)),
+                    layout.radii(CornerRadii::all(0)),
+                    Rgba::new(255, 255, 255, 46),
+                );
             }
-            painter.reset_clip();
         }
+        painter.reset_clip();
     }
-    let ink = Rgba::new(226, 226, 228, 255);
-    let center = Point::new(pill.x + width / 2, pill.y + pill.height - 24);
+    let center = Point::new(pill.x + width / 2 + 1, pill.y + 112);
     if left {
-        icon_sun(painter, layout, center, 11, ink);
+        hud_sun(painter, layout, center);
     } else {
-        icon_speaker(painter, layout, center, 12, ink, level, muted || level == 0);
+        hud_speaker(painter, layout, center, level, muted || level == 0);
     }
 }
 
@@ -993,12 +1281,95 @@ pub(super) const CONTEXT_LABELS: [&str; 4] = [
     "Open Terminal to this path",
 ];
 
-pub(super) fn context_panel(origin: Point) -> Rect {
+/// Files' right-click menus, as designed: one for an item, one for the
+/// empty space, and the item's "More options".
+const FILES_ITEM_MENU: [&str; 6] = ["Open", "Properties", "Scan with Shield", "Copy", "Cut", "More options"];
+const FILES_SPACE_MENU: [&str; 7] = ["", "New folder", "New file", "Paste", "Open in terminal", "", "Refresh"];
+const FILES_MORE_MENU: [&str; 4] = ["Rename", "Delete", "", "Copy path"];
+const FILES_MENU_WIDTH: i32 = 124;
+const FILES_MENU_PITCH: i32 = 18;
+
+pub(super) fn context_rows(state: &DesktopState) -> usize {
+    match state.ctx_files {
+        1 => FILES_ITEM_MENU.len(),
+        2 => FILES_SPACE_MENU.len(),
+        3 => FILES_MORE_MENU.len(),
+        _ if state.ctx_app.is_some() => 2,
+        _ => CONTEXT_LABELS.len(),
+    }
+}
+
+fn files_menu_label(state: &DesktopState, index: usize) -> &'static str {
+    match (state.ctx_files, index) {
+        (1, _) => FILES_ITEM_MENU[index],
+        (2, 0) if SHOW_HIDDEN.load(Ordering::Relaxed) => "Hide hidden items",
+        (2, 0) => "Show hidden items",
+        (2, 5) => {
+            let path = state.files_path.as_str().trim_end_matches('/');
+            if crate::settings::locked_folder(path) == Some(path.len()) {
+                "Remove password lock"
+            } else {
+                "Lock with password"
+            }
+        }
+        (2, _) => FILES_SPACE_MENU[index],
+        (_, 2) => {
+            let hidden = state
+                .files_entries
+                .get(state.files_selected)
+                .is_some_and(|row| row.name_str().starts_with('.'));
+            if hidden { "Unhide" } else { "Hide" }
+        }
+        (_, _) => FILES_MORE_MENU[index],
+    }
+}
+
+fn menu_panel(state: &DesktopState) -> Rect {
+    let rows = context_rows(state);
+    if state.ctx_files == 0 {
+        return context_panel(state.ctx_origin, rows);
+    }
+    let height = FILES_MENU_PITCH * rows as i32 + 22;
+    Rect::new(
+        (state.ctx_origin.x + 4).clamp(8, DESIGN_WIDTH - FILES_MENU_WIDTH - 8),
+        state.ctx_origin.y.clamp(8, DESIGN_HEIGHT - height - 8),
+        FILES_MENU_WIDTH,
+        height,
+    )
+}
+
+/// The context-menu row under the pointer, if any.
+pub(super) fn context_hover(state: &DesktopState, point: Point) -> Option<usize> {
+    let panel = menu_panel(state);
+    (0..context_rows(state)).find(|&index| menu_row(state, panel, index).contains(point))
+}
+
+fn menu_row(state: &DesktopState, panel: Rect, index: usize) -> Rect {
+    if state.ctx_files == 0 {
+        return context_row(panel, index);
+    }
+    Rect::new(panel.x + 9, panel.y + 11 + index as i32 * FILES_MENU_PITCH, panel.width - 18, 16)
+}
+
+fn context_label(state: &DesktopState, index: usize) -> &'static str {
+    if state.ctx_files != 0 {
+        return files_menu_label(state, index);
+    }
+    match state.ctx_app {
+        Some(_) if index == 0 => "Open",
+        Some(app) if launcher_hidden(app) => "Show app",
+        Some(_) => "Hide app",
+        None => CONTEXT_LABELS[index],
+    }
+}
+
+pub(super) fn context_panel(origin: Point, rows: usize) -> Rect {
+    let height = 43 * rows as i32 + 17;
     Rect::new(
         (origin.x + 20).clamp(8, DESIGN_WIDTH - 147),
-        (origin.y + 3).clamp(8, 356 - 189),
+        (origin.y + 3).clamp(8, 356 - height),
         139,
-        189,
+        height,
     )
 }
 
@@ -1013,12 +1384,136 @@ impl DesktopState {
         self.ctx_open = true;
         self.ctx_at_ns = now;
         self.ctx_origin = at;
-        self.ctx_focus = 0;
+        self.ctx_focus = usize::MAX;
+        self.ctx_app = None;
+        self.ctx_files = 0;
         self.motion_until_ns = self.motion_until_ns.max(now + 360_000_000);
+    }
+
+    /// Right-click in Files: the item menu on an item (selecting it), the
+    /// folder menu on empty space.
+    pub(super) fn open_files_menu(&mut self, at: Point) -> bool {
+        let parts = files_layout(window_base_rect(DesktopApp::Files));
+        if !parts.grid.contains(at) {
+            return false;
+        }
+        let item = (0..self.files_entry_count).find(|&index| files_cell(parts.grid, index).contains(at));
+        self.open_context_menu(at);
+        self.files_searching = false;
+        self.files_path_editing = false;
+        match item {
+            Some(index) => {
+                self.files_selected = index;
+                self.ctx_files = 1;
+            }
+            None => self.ctx_files = 2,
+        }
+        true
+    }
+
+    /// Shift+F10: the menu for the selected item, or for the folder.
+    pub(super) fn open_files_menu_keyboard(&mut self) {
+        let parts = files_layout(window_base_rect(DesktopApp::Files));
+        let at = if self.files_selected < self.files_entry_count {
+            let cell = files_cell(parts.grid, self.files_selected);
+            Point::new(cell.x + cell.width / 2, cell.y + cell.height / 2)
+        } else {
+            Point::new(parts.grid.x + 20, parts.grid.y + 20)
+        };
+        let _ = self.open_files_menu(at);
+    }
+
+    fn files_menu_activate(&mut self, menu: u8, index: usize) {
+        match (menu, index) {
+            (1, 0) => {
+                let _ = self.files_open_selected();
+            }
+            (1, 1) => self.files_properties(),
+            (1, 2) => self.files_scan_selected(),
+            (1, 3) => self.files_copy_selected(false),
+            (1, 4) => self.files_copy_selected(true),
+            (1, _) => {
+                let now = crate::time::monotonic_nanoseconds();
+                self.ctx_open = true;
+                self.ctx_files = 3;
+                self.ctx_focus = usize::MAX;
+                self.ctx_at_ns = now;
+                self.motion_until_ns = self.motion_until_ns.max(now + 360_000_000);
+            }
+            (2, 0) => self.files_toggle_show_hidden(),
+            (2, 1) => {
+                self.files_mode = FilesMode::NamingFolder;
+                self.name_input.clear();
+            }
+            (2, 2) => self.files_new_file(),
+            (2, 3) => self.files_paste(),
+            (2, 4) => {
+                self.terminal_cd = self.files_path;
+                self.set_app(DesktopApp::Terminal);
+            }
+            (2, 5) => self.files_toggle_folder_lock(),
+            (2, _) => self.files_reload(),
+            (_, 0) => self.files_begin_rename(),
+            (_, 1) => self.files_delete_selected(),
+            (_, 2) => self.files_toggle_hidden_selected(),
+            (_, _) => self.files_copy_path(),
+        }
+    }
+
+    /// Right-click on a launcher tile: Open, and Hide or Show.
+    pub(super) fn open_app_menu(&mut self, at: Point) -> bool {
+        let mut shown = [0; LAUNCHER_PAGE];
+        let count = launcher_shown(self, &mut shown);
+        let Some(slot) = (0..count).find(|&slot| launcher_tile(slot).contains(at)) else {
+            return false;
+        };
+        self.open_context_menu(at);
+        self.ctx_app = Some(shown[slot]);
+        true
+    }
+
+    fn toggle_app_hidden(&mut self, index: usize) {
+        let name = launcher_name(index);
+        let hide = !launcher_hidden(index);
+        if !crate::settings::set_app_hidden(name, hide) {
+            crate::notify::push(1, "Could not hide the app", "Up to 32 apps can be hidden.");
+            return;
+        }
+        let mut title = ClockBuffer56::new();
+        let _ = write!(title, "{name} {}", if hide { "hidden" } else { "shown" });
+        crate::notify::push(
+            1,
+            title.as_str(),
+            if hide {
+                "Type its full name to find it."
+            } else {
+                "It is back in the launcher."
+            },
+        );
+        if hide {
+            self.launcher_query.clear();
+            self.launcher_typing = false;
+            let last = launcher_visible_len().saturating_sub(1);
+            self.app_focus = launcher_at(launcher_slot_of(index).min(last));
+        }
     }
 
     fn context_activate(&mut self, index: usize) {
         self.ctx_open = false;
+        let files = core::mem::replace(&mut self.ctx_files, 0);
+        if files != 0 {
+            self.files_menu_activate(files, index);
+            return;
+        }
+        if let Some(app) = self.ctx_app.take() {
+            if index == 0 {
+                self.app_focus = app;
+                self.launch_entry(app);
+            } else {
+                self.toggle_app_hidden(app);
+            }
+            return;
+        }
         match index {
             0 => {
                 self.open_files();
@@ -1064,13 +1559,23 @@ impl DesktopState {
             return None;
         }
         match key {
-            DesktopKey::Escape => self.ctx_open = false,
-            DesktopKey::Down | DesktopKey::Tab => self.ctx_focus = (self.ctx_focus + 1) % 4,
-            DesktopKey::Up => self.ctx_focus = (self.ctx_focus + 3) % 4,
-            DesktopKey::Activate => {
+            DesktopKey::Escape => {
+                self.ctx_open = false;
+                self.ctx_files = 0;
+            }
+            DesktopKey::Down | DesktopKey::Tab => {
+                let rows = context_rows(self);
+                self.ctx_focus = if self.ctx_focus >= rows { 0 } else { (self.ctx_focus + 1) % rows }
+            }
+            DesktopKey::Up => {
+                let rows = context_rows(self);
+                self.ctx_focus = if self.ctx_focus >= rows { rows - 1 } else { (self.ctx_focus + rows - 1) % rows }
+            }
+            DesktopKey::Activate if self.ctx_focus < context_rows(self) => {
                 let index = self.ctx_focus;
                 self.context_activate(index);
             }
+            DesktopKey::Activate => return Some(DesktopAction::Idle),
             _ => return None,
         }
         Some(DesktopAction::Redraw)
@@ -1080,14 +1585,18 @@ impl DesktopState {
         if !self.ctx_open {
             return None;
         }
-        let panel = context_panel(self.ctx_origin);
-        for index in 0..4 {
-            if context_row(panel, index).contains(point) {
+        let panel = menu_panel(self);
+        for index in 0..context_rows(self) {
+            if menu_row(self, panel, index).contains(point) {
                 self.context_activate(index);
                 return Some(DesktopAction::Redraw);
             }
         }
+        if self.ctx_files != 0 && panel.contains(point) {
+            return Some(DesktopAction::Idle);
+        }
         self.ctx_open = false;
+        self.ctx_files = 0;
         Some(DesktopAction::Redraw)
     }
 }
@@ -1102,7 +1611,11 @@ pub(super) fn draw_context(
     if !state.ctx_open {
         return;
     }
-    let full = context_panel(state.ctx_origin);
+    if state.ctx_files != 0 {
+        draw_files_menu(painter, layout, font, state, now);
+        return;
+    }
+    let full = context_panel(state.ctx_origin, context_rows(state));
     let pop = ease_out_back_milli(progress_of(now, state.ctx_at_ns, 300_000_000)).max(0);
     let width = (full.width * pop / 1000).max(12);
     let height = (full.height * pop / 1000).max(12);
@@ -1115,9 +1628,11 @@ pub(super) fn draw_context(
     if pop < 800 {
         return;
     }
-    for (index, label) in CONTEXT_LABELS.iter().enumerate() {
+    for index in 0..context_rows(state) {
+        let label = context_label(state, index);
         let row = context_row(full, index);
-        let focused = state.ctx_focus == index;
+        let keyed = state.ctx_focus == index;
+        let focused = keyed || hover_amount(10, index) > 500;
         let delay = index as u64 * 40_000_000;
         let arrive = ease_out_milli(progress_of(
             now.saturating_sub(delay),
@@ -1135,7 +1650,7 @@ pub(super) fn draw_context(
                 Rgba::new(252, 252, 252, 255)
             },
         );
-        if focused {
+        if keyed {
             painter.stroke_rounded_rect(
                 layout.rect(shown.expand(2)),
                 layout.radii(CornerRadii::all(row.height / 2 + 2)),
@@ -1152,6 +1667,39 @@ pub(super) fn draw_context(
             if index == 3 { 8 } else { 11 },
             Color::rgb(24, 26, 28),
         );
+    }
+}
+
+fn draw_files_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state: &DesktopState, now: u64) {
+    let panel = menu_panel(state);
+    let pop = ease_out_milli(progress_of(now, state.ctx_at_ns, 220_000_000)) as i32;
+    if pop < 30 {
+        return;
+    }
+    let layout = grow_from(layout, Point::new(panel.x, panel.y), pop.clamp(0, 1_000));
+    let mut style = FrostStyle::CLEAR;
+    style.blur_radius = 14;
+    style.tint = Rgba::new(44, 44, 46, 200);
+    style.border = Rgba::new(255, 255, 255, 70);
+    style.border_width = 1;
+    style.inner_highlight = Rgba::new(255, 255, 255, 24);
+    style.noise_alpha = 3;
+    let _ = frost(painter, layout, panel, CornerRadii::all(19), style, 0x9c72_0001);
+    let white = Color::rgb(255, 255, 255);
+    for index in 0..context_rows(state) {
+        let row = menu_row(state, panel, index);
+        let lit = if index == state.ctx_focus { 1_000 } else { hover_amount(10, index) };
+        if lit > 0 {
+            painter.fill_rounded_rect(
+                layout.rect(row),
+                layout.radii(CornerRadii::all(row.height / 2)),
+                Rgba::new(69, 155, 248, (lit * 255 / 1_000) as u8),
+            );
+        }
+        text(painter, layout, font, Point::new(row.x + 7, row.y + 3), context_label(state, index), 10, white);
+        if state.ctx_files == 1 && index == FILES_ITEM_MENU.len() - 1 {
+            text(painter, layout, font, Point::new(row.right() - 12, row.y + 3), ">", 10, white);
+        }
     }
 }
 

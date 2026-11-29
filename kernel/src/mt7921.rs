@@ -303,6 +303,14 @@ struct Wifi {
     aid: u16,
     keys: bool,
     lost: bool,
+    /// When the firmware reported beacon loss (0 = none pending), and how
+    /// many probes went to the access point since.
+    loss_at: u64,
+    loss_probes: u8,
+    /// Last time anything arrived from the access point.
+    heard_ms: u64,
+    /// The firmware holds a station record for the access point.
+    peer: bool,
     tx_busy: [bool; TX_DATA_COUNT as usize],
     mgmt: [u8; 64],
     mgmt_len: usize,
@@ -343,6 +351,10 @@ impl Wifi {
         aid: 0,
         keys: false,
         lost: false,
+        loss_at: 0,
+        loss_probes: 0,
+        heard_ms: 0,
+        peer: false,
         tx_busy: [false; TX_DATA_COUNT as usize],
         mgmt: [0; 64],
         mgmt_len: 0,
@@ -826,9 +838,11 @@ impl Wifi {
                     SCAN_PROBE[1].load(core::sync::atomic::Ordering::Relaxed)
                 );
             }
-            0x13 if self.link == Link::Connected => {
-                note!("beacon loss");
-                self.lost = true;
+            0x13 if self.link == Link::Connected && self.loss_at == 0 => {
+                note!("beacon loss reported; asking the access point");
+                self.loss_at = now_ms().max(1);
+                self.loss_probes = 1;
+                self.probe_ap();
             }
             _ => {}
         }
@@ -898,6 +912,9 @@ impl Wifi {
         let rssi = rcpi as i16 / 2 - 110;
         let channel = ((rxd3 >> 8) & 0xff) as u8;
         if rxd2 & (1 << 13) != 0 {
+            if self.link == Link::Connected {
+                self.heard_ms = now_ms();
+            }
             if body.len() >= 14 {
                 let ethertype = u16::from_be_bytes([body[12], body[13]]);
                 self.deliver(&body[..6], &body[6..12], ethertype, &body[14..], decrypted);
@@ -912,6 +929,9 @@ impl Wifi {
         let kind = (fc >> 2) & 3;
         let subtype = fc >> 4;
         let from_bss = self.link != Link::Idle && body[10..16] == self.bss.bssid;
+        if from_bss {
+            self.heard_ms = now_ms();
+        }
         match kind {
             0 => match subtype {
                 8 | 5 => {
@@ -1534,7 +1554,7 @@ impl Wifi {
         let sent = self.mcu_send(CE_START_HW_SCAN, &request).is_some();
         if sent {
             self.scanning = true;
-            self.scan_deadline = now_ms() + 12_000;
+            self.scan_deadline = now_ms() + 20_000;
         }
         sent
     }
@@ -1769,6 +1789,21 @@ impl Wifi {
         self.tx_push(TX_DATA_RING, base, 64)
     }
 
+    /// A probe request sent straight to the access point: a live one answers.
+    fn probe_ap(&mut self) {
+        let mut body = [0u8; 2 + 32 + 2 + 8];
+        let ssid_len = self.bss.ssid_len.min(32);
+        body[1] = ssid_len as u8;
+        body[2..2 + ssid_len].copy_from_slice(&self.bss.ssid[..ssid_len]);
+        let mut at = 2 + ssid_len;
+        let rates_len = self.bss.rates_len.min(8);
+        body[at] = 1;
+        body[at + 1] = rates_len as u8;
+        body[at + 2..at + 2 + rates_len].copy_from_slice(&self.bss.rates[..rates_len]);
+        at += 2 + rates_len;
+        let _ = self.send_mgmt(4, &body[..at]);
+    }
+
     fn send_mgmt(&mut self, subtype: u8, body: &[u8]) -> bool {
         let mut frame = [0u8; 256];
         if body.len() + 24 > frame.len() {
@@ -1841,6 +1876,8 @@ impl Wifi {
         self.aid = 0;
         self.keys = false;
         self.lost = false;
+        self.loss_at = 0;
+        self.heard_ms = 0;
         self.mgmt_len = 0;
         self.eapol_len = 0;
         self.supplicant = None;
@@ -1877,6 +1914,8 @@ impl Wifi {
             network.channel,
             network.rssi
         );
+        self.forget_peer();
+        self.peer = true;
         if !self.sta_record(AP_WCID, 0, true) {
             return Err("The card refused the network");
         }
@@ -2033,6 +2072,15 @@ impl Wifi {
             self.roc(false);
             return Err("The card refused the network");
         }
+        // Beacon interval and DTIM for the firmware's beacon watch, as
+        // Linux sends once associated (UNI_BSS_INFO_BCNFT).
+        let mut bcnft = [0u8; 12];
+        put16(&mut bcnft, 4, 4);
+        put16(&mut bcnft, 6, 8);
+        put16(&mut bcnft, 8, network.interval.max(1));
+        bcnft[10] = network.dtim.max(1);
+        let watched = self.mcu_ok("beacon watch", UNI_BSS_INFO, &bcnft);
+        note!("beacon watch interval={} dtim={} ok={}", network.interval, network.dtim, watched);
         if let Some(pmk) = pmk {
             let mut snonce = [0u8; 32];
             if !crate::random::fill(&mut snonce) {
@@ -2130,11 +2178,42 @@ impl Wifi {
         }
     }
 
-    fn leave(&mut self) {
+    /// Drops the access point's station record and marks the BSS unjoined,
+    /// as Linux does on disconnect: the firmware refuses a new station
+    /// record for a peer it still holds (status 0x10003).
+    fn forget_peer(&mut self) {
+        if !core::mem::take(&mut self.peer) {
+            return;
+        }
+        let mut request = [0u8; 40];
+        request[1] = AP_WCID;
+        put16(&mut request, 2, 2);
+        request[4] = 1;
+        put16(&mut request, 8, 0);
+        put16(&mut request, 10, 20);
+        put32(&mut request, 12, 0x10002);
+        put16(&mut request, 18, self.aid);
+        request[20..26].copy_from_slice(&self.bss.bssid);
+        put16(&mut request, 26, 1);
+        put16(&mut request, 28, 13);
+        put16(&mut request, 30, 12);
+        request[32] = AP_WCID;
+        request[33] = 1;
+        let removed = self.mcu_ok("station removed", UNI_STA_REC, &request);
+        let mut basic = [0u8; 36];
+        self.bss_basic(&mut basic, false, false);
+        let unjoined = self.mcu_ok("bss left", UNI_BSS_INFO, &basic);
+        note!("peer forgotten: station={} bss={}", removed, unjoined);
+    }
+
+    fn leave(&mut self, why: &str) {
         if self.link == Link::Connected || self.link == Link::Connecting {
+            note!("leaving: {}", why);
             let _ = self.send_mgmt(12, &[3, 0]);
         }
+        self.forget_peer();
         self.link = Link::Idle;
+        self.loss_at = 0;
         self.keys = false;
         self.queue_count = 0;
         CONNECTED.store(false, Ordering::Release);
@@ -2361,10 +2440,24 @@ pub fn poll() {
         if wifi.link == Link::Connected && wifi.eapol_len != 0 {
             wifi.rekey();
         }
+        if wifi.loss_at != 0 && wifi.link == Link::Connected {
+            let now = now_ms();
+            if wifi.heard_ms > wifi.loss_at {
+                note!("access point still answering; beacon loss ignored");
+                wifi.loss_at = 0;
+            } else if now > wifi.loss_at + 5000 {
+                note!("access point silent for 5 s");
+                wifi.loss_at = 0;
+                wifi.lost = true;
+            } else if now > wifi.loss_at + 2500 && wifi.loss_probes < 2 {
+                wifi.loss_probes = 2;
+                wifi.probe_ap();
+            }
+        }
         let lost = wifi.lost && wifi.link == Link::Connected;
         if lost {
             wifi.lost = false;
-            wifi.leave();
+            wifi.leave("connection lost");
             wifi.message = "Connection lost";
         }
         lost
@@ -2435,11 +2528,12 @@ pub fn connect(network: &Network, passphrase: &str) -> Result<(), &'static str> 
     };
     let result = {
         let mut wifi = WIFI.lock();
-        wifi.leave();
+        wifi.leave("joining another network");
         wifi.link = Link::Connecting;
         wifi.message = "Connecting...";
         let result = wifi.join(*network, pmk);
         if result.is_err() {
+            wifi.forget_peer();
             wifi.link = Link::Idle;
         }
         wifi.message = match result {
@@ -2464,7 +2558,7 @@ pub fn connect(network: &Network, passphrase: &str) -> Result<(), &'static str> 
 
 pub fn disconnect() {
     if present() {
-        WIFI.lock().leave();
+        WIFI.lock().leave("asked to disconnect");
         crate::nic::wifi_lost();
     }
 }

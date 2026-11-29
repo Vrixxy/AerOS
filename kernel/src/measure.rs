@@ -260,6 +260,9 @@ static BACKGROUND_STARTED: core::sync::atomic::AtomicBool =
 fn background_job(_: u64) {
     let digest = boot_image_digest();
     *BACKGROUND.lock() = Some(digest);
+    if let Some(image) = digest {
+        crate::heal::run(&image);
+    }
 }
 
 /// Records the initramfs now and starts hashing the boot image on processor

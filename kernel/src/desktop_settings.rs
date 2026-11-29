@@ -1,15 +1,17 @@
 use super::*;
 
-pub(super) const PAGES: [&str; 8] = [
-    "Network", "Display", "Sound", "Keyboard", "Time", "Power", "Account", "About",
+pub(super) const PAGES: [&str; 9] = [
+    "Network", "Bluetooth", "Display", "Sound", "Keyboard", "Time", "Power", "Account", "About",
 ];
 const PAGE_NETWORK: u8 = 0;
-const PAGE_DISPLAY: u8 = 1;
-const PAGE_SOUND: u8 = 2;
-const PAGE_KEYBOARD: u8 = 3;
-const PAGE_TIME: u8 = 4;
-const PAGE_POWER: u8 = 5;
-const PAGE_ACCOUNT: u8 = 6;
+const PAGE_BLUETOOTH: u8 = 1;
+const PAGE_DISPLAY: u8 = 2;
+const PAGE_SOUND: u8 = 3;
+const PAGE_KEYBOARD: u8 = 4;
+const PAGE_TIME: u8 = 5;
+const PAGE_POWER: u8 = 6;
+const PAGE_ACCOUNT: u8 = 7;
+pub(super) const PAGE_ABOUT: u8 = 8;
 
 const ROW: i32 = 28;
 const ROW_GAP: i32 = 4;
@@ -17,7 +19,6 @@ const INK: Color = Color::rgb(245, 245, 245);
 const INK_SOFT: Color = Color::rgb(165, 165, 165);
 const ACCENT: Rgba = Rgba::new(46, 120, 232, 255);
 const OUTLINE: Rgba = Rgba::new(235, 235, 235, 255);
-const PILL: Rgba = Rgba::new(222, 222, 222, 255);
 const ON: Rgba = Rgba::new(16, 170, 16, 255);
 
 // Sizes from the Figma Settings frame (1237 px wide), scaled to the 752-unit
@@ -27,20 +28,35 @@ const INFO_BOX: Rect = Rect::new(0, 0, 179, 108);
 const SLIDER_ROW: Rect = Rect::new(0, 0, 239, 43);
 const STACK_GAP: i32 = 12;
 
+/// A rectangle from the Settings design (2000 x 1214 px) inside the window.
+fn design(base: Rect, x: i32, y: i32, width: i32, height: i32) -> Rect {
+    let (sx, sy) = (base.width * 1000 / 2000, base.height * 1000 / 1214);
+    Rect::new(
+        base.x + x * sx / 1000,
+        base.y + y * sy / 1000,
+        (width * sx / 1000).max(1),
+        (height * sy / 1000).max(1),
+    )
+}
+
+/// The pages the sidebar lists, in order (Bluetooth is a card on the overview).
+const SIDEBAR: [u8; 8] = [
+    PAGE_NETWORK, PAGE_DISPLAY, PAGE_SOUND, PAGE_KEYBOARD, PAGE_TIME, PAGE_POWER, PAGE_ACCOUNT, PAGE_ABOUT,
+];
+
 fn sidebar(base: Rect) -> Rect {
-    Rect::new(base.x + 15, base.y + 23, 102, 286)
+    design(base, 0, 0, 498, 1214)
 }
 
 pub(super) fn sidebar_row(base: Rect, index: usize) -> Rect {
-    Rect::new(base.x + 25, base.y + 30 + index as i32 * 3526 / 100, 82, 24)
+    match SIDEBAR.iter().position(|&page| page as usize == index) {
+        Some(slot) => design(base, 50, 124 + slot as i32 * 124, 420, 106),
+        None => Rect::new(0, 0, 0, 0),
+    }
 }
 
 fn pane(base: Rect) -> Rect {
-    Rect::new(base.x + 144, base.y + 61, 390, (base.height - 75).max(100))
-}
-
-fn scrollbar(base: Rect) -> Rect {
-    Rect::new(base.right() - 17, base.y + 66, 17, 99)
+    Rect::new(base.x + 162, base.y + 61, 390, (base.height - 75).max(100))
 }
 
 fn toggle_rect(pane: Rect, y: i32) -> Rect {
@@ -177,6 +193,128 @@ fn screen_limit_button(pane: Rect) -> Rect {
 
 const SCREEN_LIMIT_STEPS: [u64; 6] = [0, 60, 120, 180, 240, 360];
 
+/// Settings > About: what Trash and temporary files take up, and the button
+/// that clears them.
+fn cleanup_row(pane: Rect) -> Rect {
+    Rect::new(pane.x, pane.y + 265, SLIDER_ROW.width, SETTING_ROW.height)
+}
+
+fn cleanup_button(pane: Rect) -> Rect {
+    Rect::new(pane.x + SLIDER_ROW.width + 12, pane.y + 265, 120, SETTING_ROW.height)
+}
+
+/// The folders the cleaner empties: (path, folders inside go too).
+fn cleanup_folders() -> [(&'static str, bool); 2] {
+    [(trash_directory(), true), ("/tmp", false)]
+}
+
+/// (bytes, items) the cleaner would free; refreshed every few seconds.
+static CLEANABLE: crate::sync::TicketLock<(u64, u64, usize)> = crate::sync::TicketLock::new((0, 0, 0));
+
+fn cleanable(now: u64) -> (u64, usize) {
+    let mut cache = CLEANABLE.lock();
+    if cache.0 == 0 || now.saturating_sub(cache.0) > 3_000_000_000 {
+        let mut bytes = 0;
+        let mut items = 0;
+        let mut rows = [DirEntryRow::EMPTY; 64];
+        for (folder, folders) in cleanup_folders() {
+            let (count, _) = list_directory(folder, &mut rows);
+            for row in &rows[..count] {
+                if row.name_str() != ".origins" && (folders || (!row.is_dir && !row.name_str().starts_with('.'))) {
+                    bytes += row.size;
+                    items += 1;
+                }
+            }
+        }
+        *cache = (now.max(1), bytes, items);
+    }
+    (cache.1, cache.2)
+}
+
+fn forget_cleanable() {
+    CLEANABLE.lock().0 = 0;
+}
+
+/// Empties Trash and the temporary folder. Returns (bytes, items) freed.
+pub(super) fn clean_up_storage() -> (u64, usize) {
+    let mut freed = 0;
+    let mut removed = 0;
+    let mut rows = [DirEntryRow::EMPTY; 64];
+    for (folder, folders) in cleanup_folders() {
+        // A pass removes what one listing shows; repeat for big folders.
+        for _ in 0..8 {
+            let (count, more) = list_directory(folder, &mut rows);
+            let mut progress = false;
+            for row in &rows[..count] {
+                // Folders and hidden files in /tmp belong to running parts of the system.
+                if row.name_str() == ".origins" || (!folders && (row.is_dir || row.name_str().starts_with('.'))) {
+                    continue;
+                }
+                let mut path: shell::Text<256> = shell::Text::new();
+                let _ = shell::normalize_path(folder, row.name_str(), &mut path);
+                if vfs::remove(path.as_str(), row.is_dir).is_ok() {
+                    freed += row.size;
+                    removed += 1;
+                    progress = true;
+                }
+            }
+            if !more || !progress {
+                break;
+            }
+        }
+    }
+    let mut probe = [DirEntryRow::EMPTY; 2];
+    if list_directory(trash_directory(), &mut probe).0 <= 1 {
+        let _ = vfs::remove(trash_origins_path().as_str(), false);
+    }
+    crate::serial::format(format_args!("AEROS_CLEANUP items={removed} bytes={freed}\n"));
+    (freed, removed)
+}
+
+fn push_size(out: &mut ClockBuffer56, bytes: u64) {
+    if bytes >= 1024 * 1024 * 1024 {
+        let tenths = bytes * 10 / (1024 * 1024 * 1024);
+        let _ = write!(out, "{}.{} GB", tenths / 10, tenths % 10);
+    } else if bytes >= 1024 * 1024 {
+        let tenths = bytes * 10 / (1024 * 1024);
+        let _ = write!(out, "{}.{} MB", tenths / 10, tenths % 10);
+    } else {
+        let _ = write!(out, "{} KB", bytes.div_ceil(1024));
+    }
+}
+
+impl DesktopState {
+    fn toggle_self_heal(&mut self) {
+        let on = !crate::heal::enabled();
+        let freed = crate::heal::used_bytes().unwrap_or(0);
+        if !crate::heal::set_enabled(on) {
+            crate::notify::push(1, "Self-heal", "Couldn't change the setting. The boot partition may be read-only.");
+        } else if on {
+            crate::notify::push(1, "Self-heal on", "AerOS will save copies of its system files the next time it starts.");
+        } else {
+            let mut body = ClockBuffer56::new();
+            let _ = body.write_str("Copies deleted, ");
+            push_size(&mut body, freed);
+            let _ = body.write_str(" freed.");
+            crate::notify::push(1, "Self-heal off", body.as_str());
+        }
+    }
+
+    pub(super) fn clean_up_now(&mut self) {
+        let (bytes, items) = clean_up_storage();
+        forget_cleanable();
+        self.trash_reload();
+        let mut body = ClockBuffer56::new();
+        if items == 0 {
+            let _ = body.write_str("Nothing to clean up.");
+        } else {
+            let _ = write!(body, "Removed {items} item(s), freed ");
+            push_size(&mut body, bytes);
+        }
+        crate::notify::push(1, "Storage cleaned", body.as_str());
+    }
+}
+
 fn power_button(pane: Rect, index: usize) -> Rect {
     Rect::new(
         pane.x,
@@ -184,6 +322,31 @@ fn power_button(pane: Rect, index: usize) -> Rect {
         SETTING_ROW.width,
         SETTING_ROW.height,
     )
+}
+
+/// Settings > Account: the iPhone clipboard switch, its details and a
+/// button for a fresh pairing code, beside the account box.
+fn phone_toggle(pane: Rect) -> Rect {
+    Rect::new(pane.x + INFO_BOX.width + 12, pane.y, pane.width - INFO_BOX.width - 12, SETTING_ROW.height)
+}
+
+fn phone_info(pane: Rect) -> Rect {
+    let toggle = phone_toggle(pane);
+    Rect::new(toggle.x, toggle.y + below(SETTING_ROW.height), toggle.width, 64)
+}
+
+fn phone_code_button(pane: Rect) -> Rect {
+    let info = phone_info(pane);
+    Rect::new(info.x, info.bottom() + STACK_GAP, 110, SETTING_ROW.height)
+}
+
+/// Settings > Power: the self-heal switch under the power buttons.
+fn heal_toggle(pane: Rect) -> Rect {
+    power_button(pane, 4)
+}
+
+fn heal_status(pane: Rect) -> Rect {
+    Rect::new(pane.x + SETTING_ROW.width + 24, heal_toggle(pane).y, INFO_BOX.width, SETTING_ROW.height)
 }
 
 fn account_button(pane: Rect, index: usize) -> Rect {
@@ -228,6 +391,7 @@ impl DesktopState {
     }
 
     pub(super) fn settings_show_page(&mut self, page: u8) {
+        self.settings_home = false;
         self.settings_page = page % PAGES.len() as u8;
         self.settings_cursor = list_selected(self.settings_page);
         self.settings_scroll = 0;
@@ -247,15 +411,33 @@ impl DesktopState {
         let base = window_base_rect(DesktopApp::Settings);
         for index in 0..PAGES.len() {
             if sidebar_row(base, index).contains(point) {
-                self.settings_show_page(index as u8);
+                // The chosen page again goes back to the overview.
+                if !self.settings_home && self.settings_page == index as u8 {
+                    self.settings_home = true;
+                } else {
+                    self.settings_show_page(index as u8);
+                }
                 return Some(DesktopAction::Redraw);
             }
+        }
+        if self.settings_home {
+            return self.settings_home_click(base, point);
         }
         let pane = pane(base);
         let page = self.settings_page;
         let now = crate::time::monotonic_nanoseconds();
         match page {
             PAGE_NETWORK if crate::mt7921::present() => return self.wifi_click(pane, point),
+            PAGE_BLUETOOTH if wifi_refresh_button(pane).contains(point) => {
+                let _ = crate::btusb::scan();
+                return Some(DesktopAction::Redraw);
+            }
+            PAGE_BLUETOOTH => {
+                if let Some(device) = bluetooth_row_at(pane, point) {
+                    crate::btusb::connect(&device);
+                    return Some(DesktopAction::Redraw);
+                }
+            }
             PAGE_NETWORK if toggle_rect(pane, 0).contains(point) => {
                 self.wifi = !self.wifi;
                 if self.wifi {
@@ -325,6 +507,10 @@ impl DesktopState {
                 }
             }
             PAGE_POWER => {
+                if heal_toggle(pane).contains(point) {
+                    self.toggle_self_heal();
+                    return Some(DesktopAction::Redraw);
+                }
                 if screen_limit_button(pane).contains(point) {
                     let now = SCREEN_LIMIT_MINUTES.load(core::sync::atomic::Ordering::Relaxed);
                     let next = SCREEN_LIMIT_STEPS
@@ -349,7 +535,21 @@ impl DesktopState {
                     }
                 }
             }
+            PAGE_ABOUT => {
+                if cleanup_button(pane).contains(point) {
+                    self.clean_up_now();
+                    return Some(DesktopAction::Redraw);
+                }
+            }
             PAGE_ACCOUNT => {
+                if phone_toggle(pane).contains(point) {
+                    let _ = crate::phonelink::set_enabled(!crate::phonelink::enabled());
+                    return Some(DesktopAction::Redraw);
+                }
+                if crate::phonelink::enabled() && phone_code_button(pane).contains(point) {
+                    let _ = crate::phonelink::renew_code();
+                    return Some(DesktopAction::Redraw);
+                }
                 if account_button(pane, 0).contains(point) {
                     self.lock_session();
                     return Some(DesktopAction::Redraw);
@@ -361,13 +561,70 @@ impl DesktopState {
                     self.terminal_input_len = command.len();
                     return Some(DesktopAction::Redraw);
                 }
+                if account_button(pane, 2).contains(point) {
+                    self.set_app(DesktopApp::Terminal);
+                    self.terminal_passwd_stage = Some(PasswdStage::Current);
+                    self.terminal_passwd_duress = true;
+                    self.terminal_push_line("Duress PIN: signing in with it opens a decoy session with locked");
+                    self.terminal_push_line("folders, hidden items and hidden apps gone. Leave it empty to remove it.");
+                    self.terminal_push_line("Current password:");
+                    return Some(DesktopAction::Redraw);
+                }
             }
             _ => {}
         }
         None
     }
 
+    fn settings_home_click(&mut self, base: Rect, point: Point) -> Option<DesktopAction> {
+        if home_bluetooth_switch(base).expand(4).contains(point) {
+            self.bluetooth = !self.bluetooth;
+            return Some(DesktopAction::Redraw);
+        }
+        if home_sound_switch(base).expand(4).contains(point) {
+            self.toggle_mute_quietly();
+            return Some(DesktopAction::Redraw);
+        }
+        if home_wifi_switch(base).expand(4).contains(point) {
+            self.wifi = !self.wifi;
+            if self.wifi {
+                self.airplane = false;
+            }
+            return Some(DesktopAction::Redraw);
+        }
+        let track = home_volume_track(base);
+        if track.expand(6).contains(point) {
+            let raw = slider_percent(track, point.x);
+            self.set_volume_to(raw.clamp(0, 100) as u8);
+            return Some(DesktopAction::Redraw);
+        }
+        let page = if home_device_card(base).contains(point) {
+            PAGE_ABOUT
+        } else if home_bluetooth_card(base).contains(point) {
+            PAGE_BLUETOOTH
+        } else if home_sound_card(base).contains(point) {
+            PAGE_SOUND
+        } else if home_wifi_card(base).contains(point) {
+            PAGE_NETWORK
+        } else {
+            return None;
+        };
+        self.settings_show_page(page);
+        Some(DesktopAction::Redraw)
+    }
+
+    pub(super) fn settings_home_hover(&self, point: Point) -> Option<usize> {
+        if !self.settings_home {
+            return None;
+        }
+        let base = window_base_rect(DesktopApp::Settings);
+        [home_device_card(base), home_bluetooth_card(base), home_sound_card(base), home_wifi_card(base)]
+            .iter()
+            .position(|card| card.contains(point))
+    }
+
     pub(super) fn settings_key(&mut self, key: DesktopKey) -> Option<DesktopAction> {
+        self.settings_home = false;
         let page = self.settings_page;
         let now = crate::time::monotonic_nanoseconds();
         let base = window_base_rect(DesktopApp::Settings);
@@ -579,14 +836,16 @@ fn draw_page_icon(painter: &mut Painter<'_>, layout: Layout, page: usize, row: R
     let thin = layout.scale.logical(2).max(1) as u8;
     let art = match page {
         0 => Some(9),
-        1 => Some(15),
-        3 => Some(16),
-        4 => Some(17),
-        5 => Some(18),
-        6 => Some(19),
-        7 => Some(20),
+        1 => Some(10),
+        2 => Some(15),
+        4 => Some(16),
+        5 => Some(17),
+        6 => Some(18),
+        7 => Some(19),
+        8 => Some(20),
         _ => None,
     };
+    let page = page.saturating_sub(1);
     if let Some(index) = art {
         painter.draw_rgba_scaled(
             layout.rect(Rect::new(row.x + 4, row.y + (row.height - 16) / 2, 16, 16)),
@@ -640,6 +899,273 @@ fn draw_page_icon(painter: &mut Painter<'_>, layout: Layout, page: usize, row: R
     }
 }
 
+const CARD: Rgba = Rgba::opaque(29, 29, 29);
+const SWITCH_ON: Rgba = Rgba::new(47, 140, 245, 255);
+
+/// The sidebar: black at 81% over the window, which has soft light waves
+/// under it.
+fn draw_sidebar_backdrop(painter: &mut Painter<'_>, layout: Layout, base: Rect) {
+    let side = layout.rect(sidebar(base));
+    let corner = layout.scale.logical(30);
+    painter.fill_rounded_rect(side, CornerRadii::new(corner, 0, 0, corner), Rgba::new(0, 0, 0, 207));
+    if side.width <= 0 || side.height <= 0 {
+        return;
+    }
+    // Each wave: its height (in the 1214 px design) at the left and right edge.
+    const WAVES: [(i32, i32, u8); 4] = [(462, 375, 9), (900, 590, 7), (1190, 790, 9), (1300, 1150, 6)];
+    let height = side.height as i64;
+    let mut edges = [0i32; WAVES.len()];
+    for x in 0..side.width {
+        let t = x as i64 * 1000 / side.width as i64;
+        let ease = t * (2000 - t) / 1000;
+        for (edge, &(left, right, _)) in edges.iter_mut().zip(WAVES.iter()) {
+            let y = left as i64 + (right - left) as i64 * ease / 1000;
+            *edge = side.y + (y * height / 1214) as i32;
+        }
+        // Inside the window's rounded left corners.
+        let inset = if x < corner {
+            let dx = (corner - x) as i64;
+            corner - (corner as i64 * corner as i64 - dx * dx).max(0).isqrt() as i32
+        } else {
+            0
+        };
+        let (top, bottom) = (side.y + inset, side.bottom() - inset);
+        for band in 0..WAVES.len() {
+            let from = edges[band].max(top);
+            let to = edges.get(band + 1).copied().unwrap_or(bottom).min(bottom);
+            if to > from {
+                painter.fill_rounded_rect(
+                    Rect::new(side.x + x, from, 1, to - from),
+                    CornerRadii::all(0),
+                    Rgba::new(255, 255, 255, WAVES[band].2),
+                );
+            }
+        }
+    }
+}
+
+fn draw_sidebar_icon(painter: &mut Painter<'_>, layout: Layout, page: usize, icon: Rect) {
+    let art = match page {
+        PAGE_NETWORK_USIZE => 9,
+        2 => 15,
+        4 => 16,
+        5 => 17,
+        6 => 18,
+        7 => 19,
+        8 => 20,
+        3 => {
+            // A speaker with two sound waves, at the size of the other icons.
+            let box_ = layout.rect(icon);
+            let (w, h) = (box_.width, box_.height);
+            let at = |x: i32, y: i32, width: i32, height: i32| {
+                Rect::new(box_.x + w * x / 100, box_.y + h * y / 100, (w * width / 100).max(1), (h * height / 100).max(1))
+            };
+            let accent = Rgba::opaque(47, 140, 245);
+            painter.fill_rounded_rect(at(4, 34, 26, 32), CornerRadii::all(w / 20), accent);
+            for step in 0..8 {
+                let grow = step * 4;
+                painter.fill_rounded_rect(at(26 + step * 3, 34 - grow, 4, 32 + grow * 2), CornerRadii::all(0), accent);
+            }
+            let thin = (w / 14).max(1) as u8;
+            for (index, size) in [36, 60].iter().enumerate() {
+                let ring = at(40 + index as i32 * 4 - size / 2 + 18, 50 - size / 2, *size, *size);
+                let clip = painter.clip();
+                let right = Rect::new(box_.x + w * 62 / 100 + index as i32 * w / 10, box_.y, w, h);
+                if let Some(visible) = clip.intersect(right) {
+                    let _ = painter.set_clip(visible);
+                    painter.stroke_rounded_rect(ring, CornerRadii::all(ring.width / 2), thin, accent);
+                    let _ = painter.set_clip(clip);
+                }
+            }
+            return;
+        }
+        _ => {
+            let row = Rect::new(icon.x - 4, icon.y, icon.width, icon.height);
+            draw_page_icon(painter, layout, page, row);
+            return;
+        }
+    };
+    painter.draw_rgba_scaled(layout.rect(icon), desktop_icon(art), DESKTOP_ICON_SIZE, DESKTOP_ICON_SIZE);
+}
+const PAGE_NETWORK_USIZE: usize = PAGE_NETWORK as usize;
+
+/// The design's switch: blue track when on, a white knob.
+fn draw_switch(painter: &mut Painter<'_>, layout: Layout, bounds: Rect, on: bool, key: u32) {
+    let t = motion::tween_bool(motion::tween_key(1, 0x5e70_0000 ^ key), on, crate::time::monotonic_nanoseconds())
+        .clamp(0, 1_000);
+    let off = Rgba::opaque(72, 72, 72);
+    let mix = |a: u8, b: u8| lerp_i32(a as i32, b as i32, t) as u8;
+    let track = layout.rect(bounds);
+    painter.fill_rounded_rect(
+        track,
+        CornerRadii::all(track.height / 2),
+        Rgba::new(mix(off.red, SWITCH_ON.red), mix(off.green, SWITCH_ON.green), mix(off.blue, SWITCH_ON.blue), 255),
+    );
+    let pad = (track.height / 8).max(1);
+    let size = track.height - pad * 2;
+    let knob_x = track.x + pad + (track.width - size - pad * 2) * t / 1_000;
+    painter.fill_rounded_rect(
+        Rect::new(knob_x, track.y + pad, size, size),
+        CornerRadii::all(size / 2),
+        Rgba::opaque(255, 255, 255),
+    );
+}
+
+fn home_device_card(base: Rect) -> Rect {
+    design(base, 563, 503, 689, 165)
+}
+fn home_bluetooth_card(base: Rect) -> Rect {
+    design(base, 563, 690, 337, 418)
+}
+fn home_bluetooth_switch(base: Rect) -> Rect {
+    design(base, 797, 725, 71, 30)
+}
+fn home_sound_card(base: Rect) -> Rect {
+    design(base, 917, 688, 335, 418)
+}
+fn home_sound_switch(base: Rect) -> Rect {
+    design(base, 1145, 737, 70, 30)
+}
+fn home_volume_track(base: Rect) -> Rect {
+    design(base, 1006, 802, 167, 8)
+}
+fn home_wifi_card(base: Rect) -> Rect {
+    design(base, 1268, 503, 610, 605)
+}
+fn home_wifi_switch(base: Rect) -> Rect {
+    design(base, 1704, 573, 106, 43)
+}
+const HOME_ROWS: usize = 5;
+
+fn draw_card(painter: &mut Painter<'_>, layout: Layout, card: Rect, index: usize) {
+    painter.fill_rounded_rect(layout.rect(card), layout.radii(CornerRadii::all(22)), CARD);
+    hover_glow(painter, layout, 11, index, card, 22, 18);
+}
+
+/// The overview Settings opens on: who is signed in, this device, and quick
+/// Bluetooth, sound and Wi-Fi cards (each opens its page).
+fn draw_home(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state: &DesktopState, base: Rect) {
+    let now = crate::time::monotonic_nanoseconds();
+    let entering = motion::entrance(motion::tween_key(3, 1), state.window_open_at_ns as i32, now);
+    let layout = shift_layout_y(layout, (1_000 - entering) * 14 / 1_000);
+    let disc = design(base, 594, 147, 306, 0);
+    let avatar = Rect::new(disc.x, disc.y, disc.width, disc.width);
+    painter.stroke_rounded_rect(
+        layout.rect(avatar.expand(1)),
+        layout.radii(CornerRadii::all(avatar.width / 2 + 1)),
+        1,
+        Rgba::new(255, 255, 255, 46),
+    );
+    draw_profile_picture(painter, layout, avatar);
+    let name = design(base, 960, 222, 0, 0);
+    let name_text = state.username_str();
+    text(painter, layout, font, Point::new(name.x, name.y), if name_text.is_empty() { "AerOS" } else { name_text }, 13, INK);
+    let role = design(base, 960, 286, 0, 0);
+    text(painter, layout, font, Point::new(role.x, role.y), "Administrator", 8, Color::rgb(120, 120, 120));
+
+    let device = home_device_card(base);
+    draw_card(painter, layout, device, 0);
+    let icon = design(base, 627, 553, 68, 0);
+    painter.draw_rgba_scaled(
+        layout.rect(Rect::new(icon.x, device.y + (device.height - icon.width) / 2, icon.width, icon.width)),
+        desktop_icon(15),
+        DESKTOP_ICON_SIZE,
+        DESKTOP_ICON_SIZE,
+    );
+    let label = design(base, 747, 0, 480, 0);
+    text(painter, layout, font, Point::new(label.x, device.y + device.height / 2 - 8), "AerOS PC", 13, INK);
+
+    let bluetooth = home_bluetooth_card(base);
+    draw_card(painter, layout, bluetooth, 1);
+    let title = design(base, 619, 731, 0, 0);
+    text(painter, layout, font, Point::new(title.x, title.y), "Bluetooth", 7, INK);
+    draw_switch(painter, layout, home_bluetooth_switch(base), state.bluetooth, 1);
+    let mut devices = [crate::btusb::Device::EMPTY; 8];
+    let count = if crate::btusb::present() { crate::btusb::devices(&mut devices) } else { 0 };
+    let mut shown = 0;
+    for device in devices[..count].iter().filter(|device| device.name_len > 0).take(HOME_ROWS) {
+        let row = design(base, 619, 790 + shown as i32 * 58, 250, 30);
+        painter.draw_rgba_scaled(
+            layout.rect(Rect::new(row.x, row.y, row.height, row.height)),
+            desktop_icon(10),
+            DESKTOP_ICON_SIZE,
+            DESKTOP_ICON_SIZE,
+        );
+        let name = core::str::from_utf8(&device.name[..device.name_len.min(32)]).unwrap_or("Device");
+        let at = design(base, 672, 0, 0, 0);
+        text(painter, layout, font, Point::new(at.x, row.y + 1), name, 5, INK);
+        shown += 1;
+    }
+    if shown == 0 {
+        let at = design(base, 619, 800, 0, 0);
+        let note = if !crate::btusb::present() {
+            "No Bluetooth adapter"
+        } else if state.bluetooth {
+            "No devices nearby yet"
+        } else {
+            "Bluetooth is off"
+        };
+        text(painter, layout, font, Point::new(at.x, at.y), note, 5, INK_SOFT);
+    }
+
+    let sound = home_sound_card(base);
+    draw_card(painter, layout, sound, 2);
+    let title = design(base, 960, 731, 0, 0);
+    text(painter, layout, font, Point::new(title.x, title.y), "Sound", 7, INK);
+    draw_switch(painter, layout, home_sound_switch(base), !state.muted, 2);
+    let check = design(base, 960, 782, 30, 30);
+    painter.fill_rounded_rect(layout.rect(check), layout.radii(CornerRadii::all(2)), Rgba::opaque(222, 222, 222));
+    let caption = design(base, 1008, 778, 0, 0);
+    text(painter, layout, font, Point::new(caption.x, caption.y), "System", 4, INK);
+    let track = home_volume_track(base);
+    painter.fill_rounded_rect(layout.rect(track), layout.radii(CornerRadii::all(track.height / 2)), Rgba::opaque(255, 255, 255));
+    let level = if state.muted { 0 } else { state.volume.min(100) as i32 };
+    let filled = track.width * level / 100;
+    painter.fill_rounded_rect(
+        layout.rect(Rect::new(track.x, track.y, filled.max(track.height), track.height)),
+        layout.radii(CornerRadii::all(track.height / 2)),
+        Rgba::opaque(110, 110, 110),
+    );
+    let knob = design(base, 0, 0, 22, 0).width;
+    painter.fill_rounded_rect(
+        layout.rect(Rect::new(track.x + filled - knob / 2, track.y + track.height / 2 - knob / 2, knob, knob)),
+        layout.radii(CornerRadii::all(knob / 2)),
+        Rgba::opaque(110, 110, 110),
+    );
+
+    let wifi = home_wifi_card(base);
+    draw_card(painter, layout, wifi, 3);
+    let title = design(base, 1345, 566, 0, 0);
+    text(painter, layout, font, Point::new(title.x, title.y), "WiFi", 13, INK);
+    let wifi_on = state.wifi && !state.airplane;
+    draw_switch(painter, layout, home_wifi_switch(base), wifi_on, 3);
+    let mut networks = [crate::mt7921::Network::EMPTY; 6];
+    let count = if crate::mt7921::present() && wifi_on { crate::mt7921::networks(&mut networks) } else { 0 };
+    for (slot, network) in networks[..count].iter().enumerate() {
+        let row = design(base, 1352, 688 + slot as i32 * 62, 400, 38);
+        painter.draw_rgba_scaled(
+            layout.rect(Rect::new(row.x, row.y, row.height, row.height)),
+            desktop_icon(9),
+            DESKTOP_ICON_SIZE,
+            DESKTOP_ICON_SIZE,
+        );
+        let name = core::str::from_utf8(&network.ssid[..network.ssid_len.min(32)]).unwrap_or("Network");
+        let at = design(base, 1452, 0, 0, 0);
+        text(painter, layout, font, Point::new(at.x, row.y + 2), if name.is_empty() { "Hidden network" } else { name }, 6, INK);
+    }
+    if count == 0 {
+        let at = design(base, 1352, 700, 0, 0);
+        let note = if !crate::mt7921::present() {
+            "No Wi-Fi adapter"
+        } else if wifi_on {
+            "Looking for networks"
+        } else {
+            "Wi-Fi is off"
+        };
+        text(painter, layout, font, Point::new(at.x, at.y), note, 6, INK_SOFT);
+    }
+}
+
 pub(super) fn draw_settings(
     painter: &mut Painter<'_>,
     layout: Layout,
@@ -647,47 +1173,45 @@ pub(super) fn draw_settings(
     state: &DesktopState,
 ) {
     let base = window_base_rect(DesktopApp::Settings);
-    painter.fill_rounded_rect(
-        layout.rect(sidebar(base)),
-        layout.radii(CornerRadii::all(16)),
-        Rgba::new(58, 58, 58, 255),
-    );
+    draw_sidebar_backdrop(painter, layout, base);
     let page = state.settings_page;
     let now = crate::time::monotonic_nanoseconds();
-    for index in 0..PAGES.len() {
-        let row = sidebar_row(base, index);
-        painter.fill_rounded_rect(layout.rect(row), layout.radii(CornerRadii::all(row.height / 2)), PILL);
-    }
-    // The white selection glides to the chosen page.
-    let chosen = layout.rect(sidebar_row(base, page as usize % PAGES.len()));
-    let glide_y = motion::tween(motion::tween_key(2, 0), chosen.y, motion::QUICK, now);
-    painter.fill_rounded_rect(
-        Rect::new(chosen.x, glide_y, chosen.width, chosen.height),
-        layout.radii(CornerRadii::all(sidebar_row(base, 0).height / 2)),
-        Rgba::new(255, 255, 255, 255),
-    );
-    for (index, label) in PAGES.iter().enumerate() {
-        let row = sidebar_row(base, index);
-        if index as u8 != page {
-            hover_glow(painter, layout, 1, index, row, row.height / 2, 110);
+    if !state.settings_home {
+        // A faint wash glides to the chosen page.
+        let chosen = layout.rect(sidebar_row(base, page as usize));
+        if chosen.width > 0 {
+            let glide_y = motion::tween(motion::tween_key(2, 0), chosen.y, motion::QUICK, now);
+            painter.fill_rounded_rect(
+                Rect::new(chosen.x, glide_y, chosen.width, chosen.height),
+                layout.radii(CornerRadii::all(14)),
+                Rgba::new(255, 255, 255, 22),
+            );
         }
-        draw_page_icon(painter, layout, index, row);
+    }
+    for &index in SIDEBAR.iter() {
+        let index = index as usize;
+        let row = sidebar_row(base, index);
+        if state.settings_home || index as u8 != page {
+            hover_glow(painter, layout, 1, index, row, 14, 40);
+        }
+        let icon = design(base, 82, 0, 66, 66);
+        let icon = Rect::new(icon.x, row.y + (row.height - icon.width) / 2, icon.width, icon.width);
+        draw_sidebar_icon(painter, layout, index, icon);
+        let label = design(base, 200, 0, 280, 10);
         centered_text(
             painter,
             layout,
             font,
-            Rect::new(row.x + 12, row.y, row.width - 12, row.height),
-            label,
-            12,
-            Color::rgb(10, 10, 10),
+            Rect::new(label.x, row.y, label.width, row.height),
+            PAGES[index],
+            16,
+            INK,
         );
     }
-    let bar = scrollbar(base);
-    painter.fill_rounded_rect(
-        layout.rect(bar),
-        layout.radii(CornerRadii::all(bar.width / 2)),
-        Rgba::new(235, 235, 235, 255),
-    );
+    if state.settings_home {
+        draw_home(painter, layout, font, state, base);
+        return;
+    }
     let pane = pane(base);
     let entering = motion::entrance(motion::tween_key(3, 0), page as i32 ^ state.window_open_at_ns as i32, now);
     let layout = shift_layout_y(layout, (1_000 - entering) * 14 / 1_000);
@@ -702,6 +1226,7 @@ pub(super) fn draw_settings(
     );
     match page {
         PAGE_NETWORK if crate::mt7921::present() => draw_wifi(painter, layout, font, state, pane),
+        PAGE_BLUETOOTH => draw_bluetooth(painter, layout, font, pane),
         PAGE_NETWORK => {
             draw_toggle_row(
                 painter,
@@ -928,6 +1453,22 @@ pub(super) fn draw_settings(
                 }
             }
             centered_text(painter, layout, font, limit_button, limit_label.as_str(), 12, INK);
+            let heal_on = crate::heal::enabled();
+            draw_toggle_row(painter, layout, font, heal_toggle(pane), "Self-heal", heal_on);
+            let mut copies = ClockBuffer56::new();
+            match (heal_on, crate::heal::used_bytes()) {
+                (false, _) => {
+                    let _ = copies.write_str("Off");
+                }
+                _ if crate::heal::busy() => {
+                    let _ = copies.write_str("Saving...");
+                }
+                (true, Some(bytes)) if bytes > 0 => push_size(&mut copies, bytes),
+                (true, _) => {
+                    let _ = copies.write_str("At next start");
+                }
+            }
+            draw_info_box(painter, layout, font, heal_status(pane), &[("Copies", copies.as_str())]);
             for (index, label) in ["Lock", "Sleep", "Restart", "Shut down"].iter().enumerate() {
                 let button = power_button(pane, index);
                 painter.stroke_rounded_rect(
@@ -950,7 +1491,39 @@ pub(super) fn draw_settings(
                     ("Password", "Forgot it? Use the sign-in screen"),
                 ],
             );
-            for (index, label) in ["Lock now", "Change password"].iter().enumerate() {
+            let phone_on = crate::phonelink::enabled();
+            draw_toggle_row(painter, layout, font, phone_toggle(pane), "iPhone clipboard", phone_on);
+            if phone_on {
+                let mut address = ClockBuffer56::new();
+                if crate::net::is_ready() {
+                    let [a, b, c, d] = crate::net::local_address();
+                    let _ = write!(address, "{a}.{b}.{c}.{d}:{}", crate::phonelink::PORT);
+                } else {
+                    let _ = address.write_str("Join Wi-Fi first");
+                }
+                let code = crate::phonelink::code();
+                let status = crate::phonelink::status();
+                draw_info_box(
+                    painter,
+                    layout,
+                    font,
+                    phone_info(pane),
+                    &[
+                        ("Address", address.as_str()),
+                        ("Code", core::str::from_utf8(&code).unwrap_or("")),
+                        ("Status", if status.is_empty() { "Starting" } else { status }),
+                    ],
+                );
+                let button = phone_code_button(pane);
+                painter.stroke_rounded_rect(
+                    layout.rect(button),
+                    layout.radii(CornerRadii::all(button.height / 2)),
+                    1,
+                    OUTLINE,
+                );
+                centered_text(painter, layout, font, button, "New code", 12, INK);
+            }
+            for (index, label) in ["Lock now", "Change password", "Duress PIN"].iter().enumerate() {
                 let button = account_button(pane, index);
                 painter.stroke_rounded_rect(
                     layout.rect(button),
@@ -1008,6 +1581,19 @@ pub(super) fn draw_settings(
                 ],
             );
             draw_hardware(painter, layout, font, Rect::new(pane.x, pane.y + 135, pane.width, 120));
+            let (bytes, items) = cleanable(crate::time::monotonic_nanoseconds());
+            let mut waste = ClockBuffer56::new();
+            push_size(&mut waste, bytes);
+            let _ = write!(waste, " in {items} item(s)");
+            draw_info_box(painter, layout, font, cleanup_row(pane), &[("Trash and temp", waste.as_str())]);
+            let button = cleanup_button(pane);
+            painter.stroke_rounded_rect(
+                layout.rect(button),
+                layout.radii(CornerRadii::all(button.height / 2)),
+                1,
+                OUTLINE,
+            );
+            centered_text(painter, layout, font, button, "Clean up", 12, INK);
         }
     }
     if entering < 1_000 {
@@ -1083,6 +1669,7 @@ impl DesktopState {
     /// True when the screen should be redrawn.
     pub(super) fn wifi_tick(&mut self) -> bool {
         crate::mt7921::poll();
+        crate::btusb::poll();
         let wanted = self.wifi && !self.airplane;
         if wanted != self.wifi_applied {
             self.wifi_applied = wanted;
@@ -1115,7 +1702,12 @@ impl DesktopState {
         self.wifi_signature = signature;
         let visible = (self.app == DesktopApp::Settings && self.settings_page == PAGE_NETWORK)
             || self.overlay == Overlay::Quick;
-        changed && visible
+        let mut devices = [crate::btusb::Device::EMPTY; BT_ROWS];
+        let bt = (crate::btusb::devices(&mut devices) as u64 | (u64::from(crate::btusb::scanning()) << 32))
+            ^ crate::btusb::link_signature() << 40;
+        let bt_changed = BT_SIGNATURE.swap(bt, Ordering::Relaxed) != bt;
+        let bt_visible = self.app == DesktopApp::Settings && self.settings_page == PAGE_BLUETOOTH;
+        (changed && visible) || (bt_changed && bt_visible)
     }
 
     /// Joins a network this machine has joined before, without being asked:
@@ -1239,6 +1831,7 @@ impl DesktopState {
             airplane: self.airplane,
             battery_saver: self.battery_saver,
             adblock_off: self.adblock_off,
+            live_wallpaper: super::wallpaper::live_enabled(),
         }
     }
 
@@ -1259,6 +1852,7 @@ impl DesktopState {
         self.bluetooth = prefs.bluetooth;
         self.airplane = prefs.airplane;
         self.adblock_off = prefs.adblock_off;
+        super::wallpaper::set_live_enabled(prefs.live_wallpaper);
         if prefs.battery_saver {
             self.set_battery_saver(true);
         }
@@ -1340,7 +1934,7 @@ impl DesktopState {
         true
     }
 
-    fn wifi_pick(&mut self, network: crate::mt7921::Network) {
+    pub(super) fn wifi_pick(&mut self, network: crate::mt7921::Network) {
         let status = crate::mt7921::status();
         if wifi_joined(&status, &network) {
             crate::mt7921::disconnect();
@@ -1431,6 +2025,114 @@ impl DesktopState {
         }
         Some(DesktopAction::Redraw)
     }
+}
+
+const BT_ROWS: usize = 32;
+static BT_SIGNATURE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// How many named devices fit in the list (the rest are only counted).
+fn bluetooth_rows(pane: Rect, devices: &[crate::btusb::Device]) -> usize {
+    let named = devices.iter().filter(|device| device.name_len > 0).count();
+    let unnamed = devices.len() - named;
+    let room = ((pane.height - WIFI_LIST_TOP) / (ROW + ROW_GAP)).max(1) as usize - usize::from(unnamed > 0);
+    named.min(room)
+}
+
+fn bluetooth_row_at(pane: Rect, point: Point) -> Option<crate::btusb::Device> {
+    let mut devices = [crate::btusb::Device::EMPTY; BT_ROWS];
+    let count = crate::btusb::devices(&mut devices);
+    let shown = bluetooth_rows(pane, &devices[..count]);
+    (0..shown).find(|&slot| wifi_row(pane, slot).contains(point)).map(|slot| devices[slot])
+}
+
+/// Settings > Bluetooth: what the last scan heard, named devices first.
+/// Unnamed ones (earbuds in their case, trackers, beacons) are only counted.
+/// Clicking a keyboard or mouse pairs it.
+fn draw_bluetooth(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, pane: Rect) {
+    if !crate::btusb::present() {
+        text(painter, layout, font, Point::new(pane.x, pane.y + 10), "No Bluetooth adapter found.", 11, INK_SOFT);
+        return;
+    }
+    let scanning = crate::btusb::scanning();
+    draw_button(
+        painter,
+        layout,
+        font,
+        wifi_refresh_button(pane),
+        if scanning { "Looking..." } else { "Refresh" },
+        false,
+    );
+    let mut line = [0u8; 96];
+    let used = crate::btusb::link_line(&mut line);
+    let header = match core::str::from_utf8(&line[..used]) {
+        Ok(status) if !status.is_empty() => status,
+        _ => "Click a keyboard or mouse to pair it.",
+    };
+    text(painter, layout, font, Point::new(pane.x, pane.y + 12), header, 10, INK_SOFT);
+    let mut devices = [crate::btusb::Device::EMPTY; BT_ROWS];
+    let count = crate::btusb::devices(&mut devices);
+    let named = devices[..count].iter().filter(|device| device.name_len > 0).count();
+    let unnamed = count - named;
+    let arriving = motion::entrance(motion::tween_key(12, 1), count as i32, crate::time::monotonic_nanoseconds());
+    let shown_rows = bluetooth_rows(pane, &devices[..count]);
+    for (slot, device) in devices[..shown_rows].iter().enumerate() {
+        let shown = motion::stagger(arriving, slot);
+        if shown == 0 {
+            continue;
+        }
+        let mut row = wifi_row(pane, slot);
+        row.x += (1_000 - shown) * 16 / 1_000;
+        painter.stroke_rounded_rect(layout.rect(row), layout.radii(CornerRadii::all(row.height / 2)), 1, OUTLINE);
+        text(painter, layout, font, Point::new(row.x + 14, row.y + 8), device.name(), 11, INK);
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(row.right() - 200, row.y + 9),
+            crate::btusb::link_status(device.address).unwrap_or(if crate::btusb::paired(device.address) {
+                "Paired"
+            } else {
+                match device.kind {
+                    1 => "Keyboard",
+                    2 => "Mouse",
+                    3 => "Input device",
+                    _ if device.low_energy => "Bluetooth LE",
+                    _ => "Bluetooth",
+                }
+            }),
+            9,
+            INK_SOFT,
+        );
+        let bars = match device.rssi {
+            -65..=0 => 3,
+            -80..=-66 => 2,
+            _ => 1,
+        };
+        draw_signal(painter, layout, Point::new(row.right() - 30, row.y + 7), bars);
+    }
+    let below = shown_rows;
+    let mut note = ClockBuffer56::new();
+    let message = if count == 0 {
+        if scanning { "Looking for devices..." } else { "Nothing found. Try Refresh." }
+    } else if unnamed > 0 {
+        let _ = write!(
+            note,
+            "{} more without a name nearby",
+            unnamed,
+        );
+        note.as_str()
+    } else {
+        ""
+    };
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(pane.x + 4, wifi_row(pane, below).y + 8),
+        message,
+        10,
+        INK_SOFT,
+    );
 }
 
 fn draw_signal(painter: &mut Painter<'_>, layout: Layout, at: Point, bars: u8) {

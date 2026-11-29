@@ -75,6 +75,10 @@ pub struct Report {
     wait_vblank: Option<extern "sysv64" fn() -> i32>,
     gpu_glass_buffers: Option<extern "sysv64" fn(*mut *mut u32, *mut *mut u32) -> u32>,
     gpu_glass: Option<extern "sysv64" fn(*const GlassArgs) -> i32>,
+    gpu_frame: Option<extern "sysv64" fn(u32, *mut *mut u32, *mut u64) -> i32>,
+    gpu_present: Option<extern "sysv64" fn(u64, u32, u32, u32) -> i32>,
+    cursor_image: Option<extern "sysv64" fn(*const u32, u32) -> i32>,
+    cursor_move: Option<extern "sysv64" fn(i32, i32, i32) -> i32>,
 }
 
 /// One glass job for the GPU (kernel/linux/gpu/glass.c's `glass_args`):
@@ -115,6 +119,13 @@ pub struct GlassArgs {
     pub noise_alpha: i32,
     pub seed: u32,
     pub crystal: [i32; 4],
+    pub pointer: [i32; 3],
+    pub swell_reach: i32,
+    pub glow_reach: i32,
+    /// The frame's GPU address when the glass is drawn in place (0: into
+    /// the result buffer), and its stride in pixels.
+    pub frame: u64,
+    pub frame_stride: i32,
 }
 
 static GPU_GLASS_BUFFERS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -143,6 +154,100 @@ pub fn gpu_glass_buffers() -> Option<(&'static mut [u32], &'static mut [u32])> {
             core::slice::from_raw_parts_mut(result, pixels),
         )
     })
+}
+
+static GPU_FRAME_FN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static GPU_PRESENT_FN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The frame shared with the GPU: CPU address, GPU address.
+static GPU_FRAME_AT: crate::sync::TicketLock<(usize, u64)> = crate::sync::TicketLock::new((0, 0));
+
+/// A `pixels`-pixel frame the GPU can read and write, once the display is
+/// the Radeon's: its CPU and GPU addresses.
+pub fn gpu_frame(pixels: usize) -> Option<(*mut u32, u64)> {
+    let address = GPU_FRAME_FN.load(core::sync::atomic::Ordering::Acquire);
+    if address == 0 || pixels > u32::MAX as usize {
+        return None;
+    }
+    // SAFETY: the module's `aeros_gpu_frame`, set by `initialize`.
+    let frame: extern "sysv64" fn(u32, *mut *mut u32, *mut u64) -> i32 =
+        unsafe { core::mem::transmute(address) };
+    let (mut cpu, mut gpu) = (core::ptr::null_mut(), 0u64);
+    if frame(pixels as u32, &mut cpu, &mut gpu) != 0 || cpu.is_null() || gpu == 0 {
+        return None;
+    }
+    *GPU_FRAME_AT.lock() = (cpu as usize, gpu);
+    Some((cpu, gpu))
+}
+
+/// The GPU address of the shared frame when `cpu` is its start.
+pub fn gpu_frame_address(cpu: *const u32) -> Option<u64> {
+    let (start, gpu) = *GPU_FRAME_AT.lock();
+    (start != 0 && start == cpu as usize).then_some(gpu)
+}
+
+/// The GPU copies a finished frame to the screen; false (and AerOS copies
+/// frames itself from then on) when it can't.
+pub fn gpu_present(source: u64, stride: usize, width: usize, height: usize) -> bool {
+    let address = GPU_PRESENT_FN.load(core::sync::atomic::Ordering::Acquire);
+    if address == 0 {
+        return false;
+    }
+    // SAFETY: the module's `aeros_gpu_present`, set by `initialize`.
+    let present: extern "sysv64" fn(u64, u32, u32, u32) -> i32 = unsafe { core::mem::transmute(address) };
+    if present(source, stride as u32, width as u32, height as u32) == 0 {
+        return true;
+    }
+    GPU_PRESENT_FN.store(0, core::sync::atomic::Ordering::Release);
+    false
+}
+
+static CURSOR_IMAGE_FN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CURSOR_MOVE_FN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Puts a `size`x`size` premultiplied ARGB pointer on the display's cursor
+/// plane; false when there is none (or more than one screen is lit).
+pub fn cursor_image(argb: &[u32], size: usize) -> bool {
+    let address = CURSOR_IMAGE_FN.load(core::sync::atomic::Ordering::Acquire);
+    if address == 0 || argb.len() < size * size {
+        return false;
+    }
+    // SAFETY: the module's `aeros_display_cursor_image`, set by `initialize`.
+    let image: extern "sysv64" fn(*const u32, u32) -> i32 = unsafe { core::mem::transmute(address) };
+    let result = image(argb.as_ptr(), size as u32);
+    if result != 0 {
+        log_line(format_args!("display: no hardware cursor ({result})"));
+    }
+    result == 0
+}
+
+/// Moves the cursor plane's top-left corner; false (and no more cursor
+/// plane) when the commit fails.
+pub fn cursor_move(x: i32, y: i32, visible: bool) -> bool {
+    let address = CURSOR_MOVE_FN.load(core::sync::atomic::Ordering::Acquire);
+    if address == 0 {
+        return false;
+    }
+    // SAFETY: the module's `aeros_display_cursor_move`, set by `initialize`.
+    let set: extern "sysv64" fn(i32, i32, i32) -> i32 = unsafe { core::mem::transmute(address) };
+    if set(x, y, visible as i32) == 0 {
+        return true;
+    }
+    CURSOR_MOVE_FN.store(0, core::sync::atomic::Ordering::Release);
+    false
+}
+
+static TAKEN_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Where the screen the desktop took over from the display driver lives.
+pub fn display_address() -> Option<u64> {
+    let address = TAKEN_AT.load(core::sync::atomic::Ordering::Acquire);
+    (address != 0).then_some(address)
+}
+
+/// Draws glass on the CPU from now on.
+pub fn disable_gpu_glass() {
+    GPU_GLASS_BUFFERS.store(0, core::sync::atomic::Ordering::Release);
+    GPU_GLASS.store(0, core::sync::atomic::Ordering::Release);
 }
 
 /// Runs a glass job on the GPU; false (and the GPU path off) on failure.
@@ -677,6 +782,7 @@ pub fn take_display(
     current: crate::framebuffer::FrameBufferInfo,
 ) -> Option<crate::framebuffer::FrameBufferInfo> {
     let (address, _, height, pitch) = DISPLAY.lock().take()?;
+    TAKEN_AT.store(address, core::sync::atomic::Ordering::Release);
     Some(crate::framebuffer::FrameBufferInfo {
         address: address as usize as *mut u32,
         size: pitch as usize * height as usize,
@@ -958,6 +1064,18 @@ pub fn initialize(
     {
         GPU_GLASS_BUFFERS.store(buffers as usize, core::sync::atomic::Ordering::Release);
         GPU_GLASS.store(run as usize, core::sync::atomic::Ordering::Release);
+    }
+    if result == 0
+        && let (Some(frame), Some(present)) = (report.gpu_frame, report.gpu_present)
+    {
+        GPU_FRAME_FN.store(frame as usize, core::sync::atomic::Ordering::Release);
+        GPU_PRESENT_FN.store(present as usize, core::sync::atomic::Ordering::Release);
+    }
+    if result == 0
+        && let (Some(image), Some(set)) = (report.cursor_image, report.cursor_move)
+    {
+        CURSOR_IMAGE_FN.store(image as usize, core::sync::atomic::Ordering::Release);
+        CURSOR_MOVE_FN.store(set as usize, core::sync::atomic::Ordering::Release);
     }
     SAVE_EACH_LINE.store(false, Relaxed);
     save_log();

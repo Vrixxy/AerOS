@@ -6,6 +6,25 @@ impl DesktopState {
     /// Keyboard control of the Files grid; `None` leaves the key to the
     /// generic desktop handling.
     pub(super) fn files_key(&mut self, key: DesktopKey) -> Option<DesktopAction> {
+        if self.files_path_editing {
+            match key {
+                DesktopKey::Character(ch) => {
+                    if core::mem::take(&mut self.files_path_fresh) {
+                        self.files_path_input.clear();
+                    }
+                    let mut bytes = [0u8; 4];
+                    let _ = self.files_path_input.push_str_checked(ch.encode_utf8(&mut bytes));
+                }
+                DesktopKey::Backspace => {
+                    self.files_path_fresh = false;
+                    let _ = self.files_path_input.backspace();
+                }
+                DesktopKey::Escape => self.files_path_editing = false,
+                DesktopKey::Activate => self.files_path_go(),
+                _ => return None,
+            }
+            return Some(DesktopAction::Redraw);
+        }
         if self.files_searching {
             match key {
                 DesktopKey::Character(ch) => {
@@ -73,6 +92,188 @@ impl DesktopState {
         }
     }
 
+    /// Goes to the folder typed into the path bar ("~" is the home folder).
+    fn files_path_go(&mut self) {
+        let typed = self.files_path_input;
+        let mut target: shell::Text<256> = shell::Text::new();
+        let mut rest = typed.as_str().trim();
+        if let Some(after) = rest.strip_prefix('~') {
+            let _ = target.push_str_checked(files_place_path(FilesPlace::Home));
+            rest = after;
+        } else if !rest.starts_with('/') {
+            let _ = target.push_str_checked(self.files_path.as_str());
+            let _ = target.push_str_checked("/");
+        }
+        let _ = target.push_str_checked(rest);
+        while target.as_str().len() > 1 && target.as_str().ends_with('/') {
+            let _ = target.backspace();
+        }
+        self.files_status.clear();
+        match vfs::metadata(target.as_str()) {
+            Ok(found) if found.mode & 0o170000 == 0o040000 => {
+                self.files_path_editing = false;
+                self.files_path = target;
+                self.files_selected = usize::MAX;
+                self.files_query.clear();
+                self.files_reload();
+            }
+            _ => {
+                let _ = self.files_status.push_str_checked("No folder there. Check the path.");
+            }
+        }
+    }
+
+    /// Typing the password for a locked folder; Enter checks it (with the
+    /// sign-in backoff), Escape goes back out.
+    pub(super) fn files_unlock_key(&mut self, key: DesktopKey) -> DesktopAction {
+        match key {
+            DesktopKey::Escape => {
+                crate::auth::wipe(&mut self.files_password);
+                self.files_password_len = 0;
+                self.files_status.clear();
+                self.files_mode = FilesMode::Browsing;
+                let path = self.files_path;
+                let end = crate::settings::locked_folder(path.as_str()).unwrap_or(path.as_str().len());
+                let parent = path.as_str()[..end].rfind('/').map_or("/", |cut| &path.as_str()[..cut.max(1)]);
+                self.files_path.clear();
+                let _ = self.files_path.push_str_checked(parent);
+                self.files_reload();
+            }
+            DesktopKey::Backspace => {
+                self.files_password_len = self.files_password_len.saturating_sub(1);
+                self.files_password[self.files_password_len] = 0;
+            }
+            DesktopKey::Character(ch) if ch.is_ascii() && !ch.is_ascii_control() => {
+                if self.files_password_len < self.files_password.len() {
+                    self.files_password[self.files_password_len] = ch as u8;
+                    self.files_password_len += 1;
+                }
+            }
+            DesktopKey::Activate => {
+                let now = crate::time::monotonic_nanoseconds();
+                let attempt_len = self.files_password_len;
+                let correct = !self.lockout.is_locked(now)
+                    && attempt_len > 0
+                    && self
+                        .credential
+                        .is_some_and(|credential| credential.verify(&self.files_password[..attempt_len]));
+                crate::auth::wipe(&mut self.files_password);
+                self.files_password_len = 0;
+                self.files_status.clear();
+                if correct {
+                    self.lockout.record_success();
+                    let path = self.files_path;
+                    let end = crate::settings::locked_folder(path.as_str()).unwrap_or(path.as_str().len());
+                    self.files_unlocked.clear();
+                    let _ = self.files_unlocked.push_str_checked(&path.as_str()[..end]);
+                    self.files_reload();
+                } else if self.lockout.is_locked(now) {
+                    let mut line: shell::Text<80> = shell::Text::new();
+                    let _ = write!(line, "Too many tries. Wait {}s", self.lockout.seconds_left(now));
+                    self.files_status = line;
+                } else if attempt_len > 0 {
+                    self.lockout.record_failure(now);
+                    self.files_set_status("Wrong password. Try again");
+                }
+            }
+            _ => return DesktopAction::Idle,
+        }
+        DesktopAction::Redraw
+    }
+
+    /// Locks the open folder behind the account password, or unlocks it.
+    pub(super) fn files_toggle_folder_lock(&mut self) {
+        let path = self.files_path;
+        let trimmed = path.as_str().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed == files_place_path(FilesPlace::Home).trim_end_matches('/') {
+            self.files_set_status("This folder can't be locked");
+            return;
+        }
+        let locked_here = crate::settings::locked_folder(trimmed) == Some(trimmed.len());
+        if !crate::settings::set_folder_locked(trimmed, !locked_here) {
+            self.files_set_status("Could not save the lock");
+            return;
+        }
+        if locked_here {
+            self.files_set_status("Lock removed");
+        } else {
+            self.files_unlocked.clear();
+            let _ = self.files_unlocked.push_str_checked(trimmed);
+            self.files_set_status("Locked. It asks for your password next time");
+        }
+    }
+
+    pub(super) fn files_toggle_show_hidden(&mut self) {
+        let shown = !SHOW_HIDDEN.load(Ordering::Relaxed);
+        SHOW_HIDDEN.store(shown, Ordering::Relaxed);
+        self.files_reload();
+        self.files_set_status(if shown {
+            "Showing hidden items (Ctrl+H hides them)"
+        } else {
+            "Hidden items are hidden (Ctrl+H shows them)"
+        });
+    }
+
+    /// Name and size (or "folder") of the selected item, in the status line.
+    pub(super) fn files_properties(&mut self) {
+        let Some(row) = self.files_entries.get(self.files_selected).copied() else {
+            return;
+        };
+        let path = self.files_child_path(row.name_str());
+        let mut line: shell::Text<80> = shell::Text::new();
+        let name = row.name_str();
+        let _ = line.push_str_checked(name.get(..name.len().min(40)).unwrap_or(name));
+        let mut detail = ClockBuffer56::new();
+        match vfs::metadata(path.as_str()) {
+            Ok(_) if row.is_dir => {
+                let _ = detail.write_str(": folder");
+            }
+            Ok(found) if found.size < 1024 => {
+                let _ = write!(detail, ": {} bytes", found.size);
+            }
+            Ok(found) if found.size < 1024 * 1024 => {
+                let _ = write!(detail, ": {} KB", found.size.div_ceil(1024));
+            }
+            Ok(found) => {
+                let tenths = found.size * 10 / (1024 * 1024);
+                let _ = write!(detail, ": {}.{} MB", tenths / 10, tenths % 10);
+            }
+            Err(_) => {
+                let _ = detail.write_str(": can't be read");
+            }
+        }
+        let _ = line.push_str_checked(detail.as_str());
+        self.files_status = line;
+    }
+
+    /// Shield scans the selected item; anything harmful goes to quarantine.
+    pub(super) fn files_scan_selected(&mut self) {
+        let Some(row) = self.files_entries.get(self.files_selected).copied() else {
+            return;
+        };
+        let path = self.files_child_path(row.name_str());
+        let mut report = crate::antivirus::Report::new();
+        crate::antivirus::scan_path(path.as_str(), true, &mut report);
+        let mut line: shell::Text<80> = shell::Text::new();
+        if report.threats == 0 {
+            let plural = if report.files == 1 { "" } else { "s" };
+            let _ = write!(line, "Shield: no threats ({} file{plural} checked)", report.files);
+        } else {
+            let _ = write!(line, "Shield moved {} threat(s) to quarantine", report.threats);
+        }
+        self.files_status = line;
+        self.files_reload();
+    }
+
+    pub(super) fn files_copy_path(&mut self) {
+        let Some(row) = self.files_entries.get(self.files_selected).copied() else {
+            return;
+        };
+        let path = self.files_child_path(row.name_str());
+        crate::clipboard::get().push(path.as_str().as_bytes());
+        self.files_set_status("Path copied");
+    }
+
     /// Hides the selected item (a dot in front of its name) or unhides it.
     pub(super) fn files_toggle_hidden_selected(&mut self) {
         let Some(row) = self.files_entries.get(self.files_selected).copied() else {
@@ -117,7 +318,7 @@ impl DesktopState {
         } else if self.bg_pick_file && wallpaper::is_picture(row.name_str()) {
             let path = self.files_child_path(row.name_str());
             self.background_from_file(path.as_str());
-        } else {
+        } else if !self.files_offer_usb_write(row.name_str()) {
             self.files_open_text(row.name_str());
         }
         DesktopAction::Redraw

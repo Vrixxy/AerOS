@@ -66,6 +66,11 @@ pub fn set_brightness(percent: u8) {
     BRIGHTNESS.store(percent, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// True while brightness is applied to pixels as they are copied out.
+pub fn software_dimming() -> bool {
+    BRIGHTNESS.load(core::sync::atomic::Ordering::Relaxed) < 100
+}
+
 /// Applies the brightness again, after a display driver took the screen.
 pub fn reapply_brightness() {
     set_brightness(BRIGHTNESS_WANTED.load(core::sync::atomic::Ordering::Relaxed) as u8);
@@ -581,6 +586,75 @@ impl FrameBuffer {
             let c1 = (((value >> 8) & 0xff) * inverse + source[1]) / 255;
             let c2 = (((value >> 16) & 0xff) * inverse + source[2]) / 255;
             *pixel = c0 | (c1 << 8) | (c2 << 16);
+        }
+    }
+
+    /// Row `y` from `x` as 0x00RRGGBB into `out` (black outside the screen).
+    pub fn read_xrgb_row(&self, x: i32, y: i32, out: &mut [u32]) {
+        let n = out.len();
+        let inside = x >= 0 && y >= 0 && (y as usize) < self.height && x as usize + n <= self.width;
+        let start = (y.max(0) as usize).saturating_mul(self.stride).saturating_add(x.max(0) as usize);
+        if !inside || start.saturating_add(n) > self.pixels || matches!(self.format, PixelFormat::Bitmask { .. }) {
+            for (index, value) in out.iter_mut().enumerate() {
+                *value = self
+                    .color_at(x + index as i32, y)
+                    .map_or(0, |c| (c.red as u32) << 16 | (c.green as u32) << 8 | c.blue as u32);
+            }
+            return;
+        }
+        // SAFETY: the run lies inside the frame (checked above).
+        let row = unsafe { core::slice::from_raw_parts(self.address.add(start), n) };
+        if matches!(self.format, PixelFormat::Bgr) {
+            for (value, pixel) in out.iter_mut().zip(row) {
+                *value = pixel & 0x00ff_ffff;
+            }
+        } else {
+            for (value, pixel) in out.iter_mut().zip(row) {
+                *value = (pixel & 0xff) << 16 | (pixel & 0xff00) | (pixel >> 16 & 0xff);
+            }
+        }
+    }
+
+    /// Writes a run of 0xAARRGGBB from `x` on row `y`, the top byte being
+    /// coverage: 255 replaces, 0 skips, anything else blends.
+    pub fn put_coverage_row(&mut self, x: i32, y: i32, values: &[u32]) {
+        let n = values.len();
+        let inside = x >= 0 && y >= 0 && (y as usize) < self.height && x as usize + n <= self.width;
+        let start = (y.max(0) as usize).saturating_mul(self.stride).saturating_add(x.max(0) as usize);
+        if !inside || start.saturating_add(n) > self.pixels || matches!(self.format, PixelFormat::Bitmask { .. }) {
+            for (index, value) in values.iter().enumerate() {
+                let coverage = (value >> 24) as u8;
+                let color = Color::rgb((value >> 16) as u8, (value >> 8) as u8, *value as u8);
+                match coverage {
+                    0 => {}
+                    255 => self.pixel(x + index as i32, y, color),
+                    _ => self.blend(x + index as i32, y, color, coverage),
+                }
+            }
+            return;
+        }
+        let swap = !matches!(self.format, PixelFormat::Bgr);
+        // SAFETY: the run lies inside the frame (checked above).
+        let row = unsafe { core::slice::from_raw_parts_mut(self.address.add(start), n) };
+        for (pixel, value) in row.iter_mut().zip(values) {
+            let coverage = value >> 24;
+            if coverage == 0 {
+                continue;
+            }
+            let mut color = value & 0x00ff_ffff;
+            if swap {
+                color = (color & 0xff) << 16 | (color & 0xff00) | (color >> 16 & 0xff);
+            }
+            if coverage == 255 {
+                *pixel = color;
+                continue;
+            }
+            let inverse = 255 - coverage;
+            let current = *pixel;
+            let c0 = ((current & 0xff) * inverse + (color & 0xff) * coverage) / 255;
+            let c1 = ((current >> 8 & 0xff) * inverse + (color >> 8 & 0xff) * coverage) / 255;
+            let c2 = ((current >> 16 & 0xff) * inverse + (color >> 16 & 0xff) * coverage) / 255;
+            *pixel = c0 | c1 << 8 | c2 << 16;
         }
     }
 

@@ -41,6 +41,11 @@ const MENU_ROW_SPANS: [(i32, i32); 9] = [
     (165, 12),
 ];
 
+/// The menu row under the pointer, if any.
+pub(super) fn menu_hover(point: Point) -> Option<usize> {
+    (0..MENU_ROWS.len()).find(|&index| menu_row(index).contains(point))
+}
+
 fn menu_row(index: usize) -> Rect {
     let (top, height) = MENU_ROW_SPANS[index.min(MENU_ROW_SPANS.len() - 1)];
     Rect::new(35, top, 82, height)
@@ -101,7 +106,7 @@ impl DesktopState {
         self.close_popups();
         self.menu_open = true;
         self.menu_at_ns = now;
-        self.menu_focus = 0;
+        self.menu_focus = usize::MAX;
         self.motion_until_ns = self.motion_until_ns.max(now + OPEN_NS + 60_000_000);
         DesktopAction::Redraw
     }
@@ -182,12 +187,17 @@ impl DesktopState {
         let count = MENU_ROWS.len();
         match key {
             DesktopKey::Escape | DesktopKey::Menu => self.menu_open = false,
-            DesktopKey::Down | DesktopKey::Tab => self.menu_focus = (self.menu_focus + 1) % count,
-            DesktopKey::Up => self.menu_focus = (self.menu_focus + count - 1) % count,
-            DesktopKey::Activate => {
+            DesktopKey::Down | DesktopKey::Tab => {
+                self.menu_focus = if self.menu_focus >= count { 0 } else { (self.menu_focus + 1) % count }
+            }
+            DesktopKey::Up => {
+                self.menu_focus = if self.menu_focus >= count { count - 1 } else { (self.menu_focus + count - 1) % count }
+            }
+            DesktopKey::Activate if self.menu_focus < count => {
                 let index = self.menu_focus;
                 self.menu_activate(index);
             }
+            DesktopKey::Activate => return Some(DesktopAction::Idle),
             _ => return Some(DesktopAction::Idle),
         }
         Some(DesktopAction::Redraw)
@@ -354,25 +364,13 @@ pub(super) fn draw_menu(
                 Rgba::new(255, 255, 255, 110),
             );
         }
-        if index == 0 {
+        // Blue follows the pointer (or the keyboard), as designed.
+        let lit = if focused { 1_000 } else { hover_amount(9, index) };
+        if lit > 0 {
             painter.fill_rounded_rect(
                 layout.rect(row),
                 layout.radii(CornerRadii::all(row.height / 2)),
-                Rgba::new(10, 153, 255, 255),
-            );
-        } else if focused {
-            painter.fill_rounded_rect(
-                layout.rect(row),
-                layout.radii(CornerRadii::all(row.height / 2)),
-                Rgba::new(255, 255, 255, 46),
-            );
-        }
-        if focused {
-            painter.stroke_rounded_rect(
-                layout.rect(row.expand(1)),
-                layout.radii(CornerRadii::all(row.height / 2 + 1)),
-                2,
-                Rgba::new(255, 255, 255, 220),
+                Rgba::new(69, 155, 248, (lit * 255 / 1_000) as u8),
             );
         }
         let size = 9;

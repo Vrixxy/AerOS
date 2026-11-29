@@ -167,6 +167,9 @@ pub fn poll() {
             let Some(length) = crate::nic::try_receive(&mut packet) else {
                 break;
             };
+            if crate::net::handle_link_frame(&packet[..length]) {
+                continue;
+            }
             let parsed = match crate::net::parse_tcp(&packet[..length]) {
                 Some(parsed) => Some(crate::ipv6::Parsed::Tcp(parsed)),
                 None => match crate::net::parse_udp(&packet[..length]) {

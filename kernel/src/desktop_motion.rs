@@ -14,6 +14,17 @@ pub(super) const SNAPPY: Spring = Spring {
     stiffness: 380,
     damping: 30,
 };
+/// The design's quick-settings spring (stiffness 100, damping 15, mass 1).
+pub(super) const QUICK_SETTINGS: Spring = Spring {
+    stiffness: 100,
+    damping: 15,
+};
+/// The design's Spotlight and dock spring (stiffness 100, damping 7,
+/// mass 0.01): fast and without a bounce.
+pub(super) const POP: Spring = Spring {
+    stiffness: 10_000,
+    damping: 700,
+};
 /// Settles without bouncing, for things going away.
 pub(super) const SETTLE: Spring = Spring {
     stiffness: 300,
