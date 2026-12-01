@@ -36,6 +36,10 @@ const ENTRY: usize = 1 + 8 + 32;
 const HEADER: usize = 4 + 32 + 1;
 const CHUNK: usize = 64 * 1024;
 const CHUNKS_PER_TICK: usize = 8;
+/// The desktop loop calls this every frame, so it stops early on a slow disk.
+const TICK_BUDGET_NS: u64 = 6_000_000;
+/// Where the last tick found free space, so the next one starts there.
+static FREE_HINT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct Item {
@@ -374,14 +378,20 @@ pub fn tick() {
         return;
     };
     let fs = volume.get();
+    fs.set_free_hint(FREE_HINT.load(Ordering::Relaxed));
     let mut buffer = BUFFER.lock();
     let mut outcome = None;
+    let started = crate::time::monotonic_nanoseconds();
     for _ in 0..CHUNKS_PER_TICK {
         if job.at >= job.count || !step(fs, job, &mut buffer[..]) {
             outcome = Some(finish(fs, job));
             break;
         }
+        if crate::time::monotonic_nanoseconds().saturating_sub(started) > TICK_BUDGET_NS {
+            break;
+        }
     }
+    FREE_HINT.store(fs.free_hint(), Ordering::Relaxed);
     drop(buffer);
     drop(volume);
     if let Some(disk) = crate::blockdev::boot_disk() {

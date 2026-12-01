@@ -2,8 +2,9 @@
 //! iOS Shortcut talks to. `POST /clip` puts the request body on AerOS's
 //! clipboard and `GET /clip` returns what is on it. Every request carries
 //! the pairing code from Settings > Account (`?code=` or an `X-Code`
-//! header). Off until turned on there, and nothing is served while AerOS is
-//! locked.
+//! header). `POST /file` (AirDrop-style sharing) streams the body into
+//! /home/Pictures (pictures) or /home/Downloads, named by an `X-Name` header.
+//! Off until turned on there, and nothing is served while AerOS is locked.
 
 use crate::sync::TicketLock;
 use crate::tcpnet;
@@ -17,12 +18,24 @@ const SLOTS: usize = 2;
 const TIMEOUT_NS: u64 = 8_000_000_000;
 const MAX_FAILURES: u32 = 5;
 const BLOCK_NS: u64 = 60_000_000_000;
+const FILE_MAX: usize = 512 << 20;
+/// Per desktop frame, so a big file doesn't stall the screen.
+const UPLOAD_BUDGET_NS: u64 = 6_000_000;
+
+#[derive(Clone, Copy)]
+struct Upload {
+    descriptor: u32,
+    remaining: usize,
+    size: usize,
+    path: crate::shell::Text<128>,
+}
 
 #[derive(Clone, Copy)]
 struct Pending {
     socket: usize,
     len: usize,
     started: u64,
+    upload: Option<Upload>,
 }
 
 struct Link {
@@ -182,7 +195,7 @@ pub fn tick(signed_in: bool) {
         if link.pending[slot].is_none()
             && let Some(socket) = tcpnet::with_tcp(|tcp, _, _| tcp.accept(listener))
         {
-            link.pending[slot] = Some(Pending { socket, len: 0, started: now });
+            link.pending[slot] = Some(Pending { socket, len: 0, started: now, upload: None });
         }
     }
     let mut buffers = BUFFERS.lock();
@@ -191,12 +204,39 @@ pub fn tick(signed_in: bool) {
             continue;
         };
         let buffer = &mut buffers[slot];
+        if let Some(upload) = request.upload.as_mut() {
+            let finished = receive_file(&mut link, request.socket, upload, buffer, &mut request.started);
+            if finished {
+                tcpnet::with_tcp(|tcp, sink, now| tcp.close(request.socket, now, sink));
+            } else {
+                link.pending[slot] = Some(request);
+            }
+            continue;
+        }
         let (read, hung_up) = tcpnet::with_tcp(|tcp, sink, _| {
             let read = tcp.read(request.socket, &mut buffer[request.len..], sink);
             (read, tcp.hung_up(request.socket))
         });
         if let Ok(count) = read {
             request.len += count;
+        }
+        if let Some(head) = buffer[..request.len].windows(4).position(|window| window == b"\r\n\r\n")
+            && buffer[..head].starts_with(b"POST /file")
+        {
+            match start_file(&mut link, request.socket, &buffer[..request.len], head, signed_in, now) {
+                Some(mut upload) => {
+                    request.started = now;
+                    let finished = receive_file(&mut link, request.socket, &mut upload, buffer, &mut request.started);
+                    if finished {
+                        tcpnet::with_tcp(|tcp, sink, now| tcp.close(request.socket, now, sink));
+                    } else {
+                        request.upload = Some(upload);
+                        link.pending[slot] = Some(request);
+                    }
+                }
+                None => tcpnet::with_tcp(|tcp, sink, now| tcp.close(request.socket, now, sink)),
+            }
+            continue;
         }
         let finished = match framing(&buffer[..request.len]) {
             Some((head, body)) => {
@@ -244,30 +284,10 @@ fn answer(link: &mut Link, socket: usize, data: &[u8], head: usize, body: usize,
         None => (target, &b""[..]),
     };
     if path != b"/clip" {
-        reply(socket, 404, "Not found", b"AerOS answers at /clip.");
+        reply(socket, 404, "Not found", b"AerOS answers at /clip and /file.");
         return;
     }
-    if now < link.blocked_until {
-        reply(socket, 429, "Too many tries", b"Wrong code too many times. Wait a minute.");
-        return;
-    }
-    let given = header(&data[..head], b"x-code").or_else(|| {
-        query.split(|&byte| byte == b'&').find_map(|pair| pair.strip_prefix(b"code="))
-    });
-    if !given.is_some_and(|given| crate::auth::constant_time_eq(given, &link.code)) {
-        link.failures += 1;
-        if link.failures >= MAX_FAILURES {
-            link.failures = 0;
-            link.blocked_until = now + BLOCK_NS;
-        }
-        link.status = "Wrong code tried";
-        crate::audit::record("PHONE", format_args!("wrong code"));
-        reply(socket, 403, "Wrong code", b"Check the code in AerOS Settings > Account.");
-        return;
-    }
-    link.failures = 0;
-    if !signed_in {
-        reply(socket, 423, "Locked", b"Unlock AerOS first.");
+    if !allowed(link, socket, &data[..head], query, signed_in, now) {
         return;
     }
     match method {
@@ -306,6 +326,179 @@ fn answer(link: &mut Link, socket: usize, data: &[u8], head: usize, body: usize,
         }
         _ => reply(socket, 405, "Use GET or POST", b"Use GET or POST."),
     }
+}
+
+/// The code and lock checks every request goes through; false once refused.
+fn allowed(link: &mut Link, socket: usize, head: &[u8], query: &[u8], signed_in: bool, now: u64) -> bool {
+    if now < link.blocked_until {
+        reply(socket, 429, "Too many tries", b"Wrong code too many times. Wait a minute.");
+        return false;
+    }
+    let given = header(head, b"x-code").or_else(|| {
+        query.split(|&byte| byte == b'&').find_map(|pair| pair.strip_prefix(b"code="))
+    });
+    if !given.is_some_and(|given| crate::auth::constant_time_eq(given, &link.code)) {
+        link.failures += 1;
+        if link.failures >= MAX_FAILURES {
+            link.failures = 0;
+            link.blocked_until = now + BLOCK_NS;
+        }
+        link.status = "Wrong code tried";
+        crate::audit::record("PHONE", format_args!("wrong code"));
+        reply(socket, 403, "Wrong code", b"Check the code in AerOS Settings > Account.");
+        return false;
+    }
+    link.failures = 0;
+    if !signed_in {
+        reply(socket, 423, "Locked", b"Unlock AerOS first.");
+        return false;
+    }
+    true
+}
+
+fn is_picture(name: &str) -> bool {
+    let lower = |suffix: &str| {
+        name.len() > suffix.len() && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    };
+    [".jpg", ".jpeg", ".png", ".heic", ".heif", ".gif", ".bmp", ".webp"].iter().any(|suffix| lower(suffix))
+}
+
+/// The extension a nameless file most likely has, from its first bytes.
+fn guess_extension(start: &[u8]) -> &'static str {
+    if start.starts_with(&[0xff, 0xd8, 0xff]) {
+        ".jpg"
+    } else if start.starts_with(b"\x89PNG") {
+        ".png"
+    } else if start.starts_with(b"%PDF") {
+        ".pdf"
+    } else if start.len() >= 12 && &start[4..8] == b"ftyp" {
+        match &start[8..12] {
+            b"heic" | b"heix" | b"mif1" => ".heic",
+            b"qt  " => ".mov",
+            _ => ".mp4",
+        }
+    } else {
+        ""
+    }
+}
+
+/// Opens the file a `POST /file` goes into; None once it has answered.
+fn start_file(link: &mut Link, socket: usize, data: &[u8], head: usize, signed_in: bool, now: u64) -> Option<Upload> {
+    let line_end = data[..head].iter().position(|&byte| byte == b'\r').unwrap_or(head);
+    let target = data[..line_end].split(|&byte| byte == b' ').nth(1).unwrap_or(b"");
+    let query = target.iter().position(|&byte| byte == b'?').map_or(&b""[..], |at| &target[at + 1..]);
+    if !allowed(link, socket, &data[..head], query, signed_in, now) {
+        return None;
+    }
+    let Some(size) = header(&data[..head], b"content-length")
+        .and_then(|value| core::str::from_utf8(value).ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+    else {
+        reply(socket, 411, "Length needed", b"Send the file with a Content-Length.");
+        return None;
+    };
+    if size == 0 || size > FILE_MAX {
+        reply(socket, 413, "Too big", b"AerOS takes files up to 512 MB.");
+        return None;
+    }
+    let mut name: crate::shell::Text<80> = crate::shell::Text::new();
+    if let Some(given) = header(&data[..head], b"x-name") {
+        for &byte in given.iter().take(64) {
+            let keep = byte.is_ascii_alphanumeric() || b" -_.()".contains(&byte);
+            let _ = name.push_str_checked(if keep { core::str::from_utf8(core::slice::from_ref(&byte)).unwrap_or("_") } else { "_" });
+        }
+    }
+    let trimmed = name.as_str().trim_matches(|ch: char| ch == '.' || ch == ' ');
+    let mut base: crate::shell::Text<80> = crate::shell::Text::new();
+    let _ = base.push_str_checked(if trimmed.is_empty() { "From iPhone" } else { trimmed });
+    if !base.as_str().contains('.') {
+        let _ = base.push_str_checked(guess_extension(&data[head + 4..]));
+    }
+    let folder = if is_picture(base.as_str()) { "/home/Pictures" } else { "/home/Downloads" };
+    let _ = vfs::create_directory(folder, 0o755);
+    let (stem, extension) = match base.as_str().rfind('.') {
+        Some(at) if at > 0 => (&base.as_str()[..at], &base.as_str()[at..]),
+        _ => (base.as_str(), ""),
+    };
+    for attempt in 1..100 {
+        let mut path: crate::shell::Text<128> = crate::shell::Text::new();
+        let _ = core::fmt::Write::write_fmt(&mut path, format_args!("{folder}/{stem}"));
+        if attempt > 1 {
+            let _ = core::fmt::Write::write_fmt(&mut path, format_args!(" ({attempt})"));
+        }
+        let _ = path.push_str_checked(extension);
+        if vfs::metadata(path.as_str()).is_ok() {
+            continue;
+        }
+        let Ok(descriptor) = vfs::open_file(path.as_str(), true, true, true, 0o644, true) else {
+            break;
+        };
+        link.status = "Receiving a file";
+        let mut upload = Upload { descriptor, remaining: size, size, path };
+        let early = &data[head + 4..];
+        let early = &early[..early.len().min(size)];
+        if !early.is_empty() && !matches!(vfs::write(descriptor, early, true), Ok(n) if n == early.len()) {
+            fail_file(&upload, socket);
+            return None;
+        }
+        upload.remaining -= early.len();
+        return Some(upload);
+    }
+    reply(socket, 507, "Can't save", b"AerOS could not create the file.");
+    None
+}
+
+fn fail_file(upload: &Upload, socket: usize) {
+    let _ = vfs::close(upload.descriptor);
+    let _ = vfs::remove(upload.path.as_str(), false);
+    reply(socket, 507, "Can't save", b"AerOS ran out of room for the file.");
+}
+
+/// Moves what has arrived into the file; true when the request is over.
+fn receive_file(link: &mut Link, socket: usize, upload: &mut Upload, buffer: &mut [u8], last_data: &mut u64) -> bool {
+    let started = crate::time::monotonic_nanoseconds();
+    while upload.remaining > 0 {
+        tcpnet::poll();
+        let want = upload.remaining.min(buffer.len());
+        let (read, hung_up) = tcpnet::with_tcp(|tcp, sink, _| (tcp.read(socket, &mut buffer[..want], sink), tcp.hung_up(socket)));
+        let now = crate::time::monotonic_nanoseconds();
+        match read {
+            Ok(count) if count > 0 => {
+                *last_data = now;
+                if !matches!(vfs::write(upload.descriptor, &buffer[..count], true), Ok(n) if n == count) {
+                    fail_file(upload, socket);
+                    return true;
+                }
+                upload.remaining -= count;
+            }
+            Ok(_) | Err(crate::tcp::EAGAIN) => {
+                if hung_up || now > *last_data + TIMEOUT_NS {
+                    break;
+                }
+                return false;
+            }
+            Err(_) => break,
+        }
+        if now.saturating_sub(started) > UPLOAD_BUDGET_NS {
+            return false;
+        }
+    }
+    if upload.remaining > 0 {
+        let _ = vfs::close(upload.descriptor);
+        let _ = vfs::remove(upload.path.as_str(), false);
+        link.status = "A file stopped half way";
+        return true;
+    }
+    let _ = vfs::close(upload.descriptor);
+    let name = upload.path.as_str().rsplit('/').next().unwrap_or("");
+    link.status = "Got a file";
+    crate::audit::record("PHONE", format_args!("received {} ({} bytes)", upload.path.as_str(), upload.size));
+    let title = if upload.path.as_str().starts_with("/home/Pictures") { "Photo from your phone" } else { "File from your phone" };
+    let mut body: crate::shell::Text<120> = crate::shell::Text::new();
+    let _ = core::fmt::Write::write_fmt(&mut body, format_args!("{name} is in {}.", if title.starts_with("Photo") { "Pictures" } else { "Downloads" }));
+    crate::notify::push(1, title, body.as_str());
+    reply(socket, 200, "OK", b"Sent to AerOS.");
+    true
 }
 
 fn reply(socket: usize, status: u16, reason: &str, body: &[u8]) {

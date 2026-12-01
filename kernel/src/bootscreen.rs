@@ -4,6 +4,7 @@
 use crate::font::RasterFont;
 use crate::framebuffer::{Color, FrameBuffer, FrameBufferInfo};
 use crate::sync::TicketLock;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 const TEXT_HEIGHT: i32 = 15;
 const LINE_HEIGHT: i32 = 19;
@@ -20,6 +21,11 @@ struct Screen {
 // SAFETY: the framebuffer pointer is only used under the lock.
 unsafe impl Send for Screen {}
 
+/// Off before a Linux display driver takes the screen: once it moves video
+/// memory, drawing into the firmware's framebuffer can stall the processor
+/// that holds the lock, and the desktop then waits on it forever.
+static DRAWING: AtomicBool = AtomicBool::new(false);
+
 static SCREEN: TicketLock<Screen> = TicketLock::new(Screen {
     info: None,
     font: None,
@@ -33,15 +39,22 @@ pub fn start(info: FrameBufferInfo, font: Option<RasterFont>) {
     unsafe { FrameBuffer::new(info) }.clear(Color::rgb(0, 0, 0));
     screen.info = Some(info);
     screen.font = font;
+    DRAWING.store(true, Ordering::Release);
     screen.y = MARGIN;
     screen.len = 0;
 }
 
 pub fn stop() {
-    SCREEN.lock().info = None;
+    DRAWING.store(false, Ordering::Release);
+    if let Some(mut screen) = SCREEN.try_lock() {
+        screen.info = None;
+    }
 }
 
 pub fn byte(value: u8) {
+    if !DRAWING.load(Ordering::Acquire) {
+        return;
+    }
     let Some(mut screen) = SCREEN.try_lock() else {
         return;
     };

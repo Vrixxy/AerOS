@@ -1,0 +1,4 @@
+#!/bin/sh
+# Zig's lld as ld.lld (gcc -fuse-ld=lld -B<this dir>): Debian's ld.bfd 2.44
+# crashes (elflink.c assertion) linking RADV as a static PIE.
+exec "${ZIG:-$HOME/aeros-mesa/zig-x86_64-linux-0.17.0/zig}" ld.lld "$@"

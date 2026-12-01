@@ -522,6 +522,9 @@ static SCREEN: ScreenBuffers = ScreenBuffers {
     wallpaper_back: AtomicUsize::new(0),
     capacity: AtomicUsize::new(0),
 };
+/// The launcher's blurred backdrop lives in the window cache, which is free
+/// while no window is open; whichever was stored last owns it.
+static BACKDROP_KEY: AtomicU64 = AtomicU64::new(0);
 
 /// Allocates the screen buffers for `pixels` (stride x height). Until this
 /// succeeds the desktop draws straight to the framebuffer.
@@ -6168,6 +6171,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         #[cfg(feature = "screen-log")]
         crate::DESKTOP_HEARTBEAT.fetch_add(1, core::sync::atomic::Ordering::Release);
         crate::keymap::sync_guest();
+        crate::nic::sync_guest();
         let motion_animating_now = {
             let now = crate::time::monotonic_nanoseconds();
             now < state.motion_until_ns || motion::tweens_moving(now)
@@ -9193,6 +9197,20 @@ fn draw_app_switcher(
     // done per 3x3 block (about 9x cheaper): the full-quality blur of a
     // panel this size made the slide choppy.
     let screen = painter.screen();
+    // The backdrop is only the wallpaper blurred: kept, so hovering or
+    // typing redraws just the tiles over it.
+    let cache = unsafe { &mut *WINDOW_CACHE.0.get() };
+    let keep = state.app == DesktopApp::None
+        && !state.seamless.enabled
+        && now_ns.saturating_sub(state.app_close_at_ns) >= WINDOW_MORPH_NS
+        && frame_pixels(screen) <= cache.len();
+    let backdrop_key = dock_cache_key(layout, screen) ^ 0xbac4_d000;
+    if keep
+        && BACKDROP_KEY.load(Ordering::Acquire) == backdrop_key
+        && painter.write_region(screen, &cache[..frame_pixels(screen)])
+    {
+        return draw_app_switcher_tiles(painter, layout, font, state, now_ns, opening, panel_opened_at_ns, true);
+    }
     let surface = painter
         .frosted_rounded_rect_stepped(
             screen,
@@ -9215,6 +9233,26 @@ fn draw_app_switcher(
             if cheap { 4 * hidpi_step(layout) } else { 2.max(hidpi_step(layout)) },
         )
         .captured;
+    if keep && surface {
+        WINDOW_CACHE_KEY.store(0, Ordering::Release);
+        if painter.read_region(screen, &mut cache[..frame_pixels(screen)]) {
+            BACKDROP_KEY.store(backdrop_key, Ordering::Release);
+        }
+    }
+    draw_app_switcher_tiles(painter, layout, font, state, now_ns, opening, panel_opened_at_ns, surface)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_app_switcher_tiles(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    state: &DesktopState,
+    now_ns: u64,
+    opening: bool,
+    panel_opened_at_ns: u64,
+    surface: bool,
+) -> bool {
     let controls = true;
     let page = launcher_slot_of(state.app_focus) / LAUNCHER_PAGE;
     let mut shown = [0; LAUNCHER_PAGE];
@@ -9973,6 +10011,7 @@ fn draw_window(
             && cache_len <= cache.len()
             && painter.read_region(region, &mut cache[..cache_len])
         {
+            BACKDROP_KEY.store(0, Ordering::Release);
             WINDOW_CACHE_KEY.store(key, Ordering::Release);
         }
         captured

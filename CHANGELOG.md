@@ -145,6 +145,64 @@ All notable changes to AerOS. Versions are not tagged yet; everything below is u
   reading. That is what still switched GPU glass and present off after 10 to
   118 ms. The Radeon also now runs the compute power profile (as Linux's own
   compute driver does), since it sat at 200 to 600 MHz.
+- GPU glass on the laptop no longer fails (the clock fix held: no job gave
+  up all session), but jobs were slow: the GPU idled at 200-400 MHz between
+  the desktop's short bursts (the dock's glass took 50 ms a frame), and even
+  at 1800 MHz a big panel took 56 ms, waiting on system memory. The Radeon
+  now runs at its top clock whenever GFX is on (it still powers off after
+  100 ms idle), and in-place glass blurs in two scratch buffers in video
+  memory. Every 300 jobs the log gives the average and worst time and the
+  clock.
+- The app launcher no longer lags: its full-screen blurred backdrop took
+  about 65 ms on the GPU and was redrawn for every hovered tile, keystroke
+  and opening frame. The backdrop is now kept while the wallpaper stays the
+  same (in the window cache, which is free while no window is open), so
+  those frames only redraw the tiles.
+- GPU jobs now stamp the GPU clock after each step, and a job slower than
+  20 ms logs each step's time ("gpu: steps took ... us"), so the slow
+  full-screen glass (53-66 ms behind the launcher and app switcher) can be
+  pinned to its capture, blur, glass or present step. Glass far from the
+  pointer also skips two 64-bit divisions per pixel (same result).
+- First 3D on the Radeon: kernel/linux/gpu/mesh.c projects and lights a
+  triangle mesh (`transform`, one thread per triangle) and fills each pixel
+  with its nearest triangle (`raster`, one thread per pixel, so no depth
+  buffer). `aeros_gpu_mesh` runs both in one job; at boot a lit, rotated
+  cube is drawn at 256x256 and checked ("gpu 3d: cube drawn ..." in
+  LINUX.LOG; a Python model of the same maths expects 26253 pixels in three
+  shades).
+- Send to AerOS (AirDrop-style): an iPhone Shortcut in the Share Sheet
+  sends photos and files to `POST /file` on the phone link (same pairing
+  code and lock rules as the clipboard). The body streams straight to disk,
+  6 ms of work per frame, into /home/Pictures or /home/Downloads; names are
+  cleaned, a taken name gets " (2)", a nameless file gets its type from its
+  first bytes, and a notification says where it went. docs/IPHONE_CLIPBOARD.md
+  has the Shortcut steps.
+- Fixed the laptop sometimes starting to a black screen (fan on, nothing
+  drawn). Until the desktop starts, the boot log is mirrored onto the
+  firmware's screen. Once the Radeon driver had taken the display and moved
+  video memory, drawing a log line there could stall the processor doing it
+  while it held the boot screen's lock, and the desktop, which takes that
+  lock to turn the boot screen off, waited forever. Whether a line was being
+  drawn at that moment was luck, so the same kernel sometimes started and
+  sometimes did not. The boot screen now stops drawing before the Linux
+  drivers start, and turning it off never waits.
+- Faster FAT writes on a nearly full boot partition: mounts start from
+  FSInfo's next-free hint, self-heal keeps its hint between steps, the
+  root-file writer remembers where it last found space, and a heal step stops
+  after 6 ms.
+- Opening a picture in Files (a screenshot, say) no longer sends it to Notes
+  and says "file too large"; Files says there is no picture viewer yet.
+  Notes' 4 KB limit now says so too.
+- Linux windows get internet over Wi-Fi. AerOS and Linux share one card,
+  MAC and IP address, and both read the same receive queue, so on the laptop
+  (where AerOS is always busy with Wi-Fi, the iPhone link and the clock)
+  AerOS took Linux's replies. Frames are now split by port: Linux keeps its
+  connections in 32768-49151 (set on its command line), AerOS uses 49152 and
+  up, ARP, ping and DHCP replies go to both, and whichever side reads the
+  card queues the other's frames. Linux also got a made-up MAC when Wi-Fi
+  had not joined yet, and only asked for an address once at its start; it
+  now gets the Wi-Fi MAC, and each time the link comes up its agent renews
+  the lease or starts a DHCP client that keeps trying.
 - The sign-in profile picture is scaled once and kept, instead of resampled
   every frame (the lock screen had gone from 21 to 28 ms a frame).
 - New Settings design: the sidebar is black at 81% over soft waves, with big

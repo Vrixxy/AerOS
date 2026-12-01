@@ -464,6 +464,16 @@ impl Fs {
         Ok(Some(value))
     }
 
+    pub fn free_hint(&self) -> u32 {
+        self.free_hint
+    }
+
+    pub fn set_free_hint(&mut self, hint: u32) {
+        if (2..self.clusters + 2).contains(&hint) {
+            self.free_hint = hint;
+        }
+    }
+
     /// Allocates one free cluster, marks it as a chain end and returns it.
     fn alloc_cluster(&mut self) -> Result<u32, FsError> {
         let total = self.clusters;
@@ -1674,6 +1684,22 @@ impl Fs {
         });
         if fat_type == FatType::Fat32 && fs.get().root_cluster < 2 {
             return Err(FsError::Corrupt);
+        }
+        // A nearly full volume keeps its free clusters at the end; without
+        // FSInfo's hint the first allocation reads the whole FAT.
+        let info_sector = le16(&boot, 48) as u64;
+        let mut info = [0u8; SECTOR];
+        if fat_type == FatType::Fat32
+            && info_sector != 0
+            && info_sector < reserved as u64
+            && disk.read_run(start + info_sector, 1, &mut info)
+            && le32(&info, 0) == 0x4161_5252
+            && le32(&info, 484) == 0x6141_7272
+        {
+            let next = le32(&info, 492);
+            if (2..clusters + 2).contains(&next) {
+                fs.get().free_hint = next;
+            }
         }
         Ok(fs)
     }

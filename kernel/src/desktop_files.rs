@@ -318,6 +318,8 @@ impl DesktopState {
         } else if self.bg_pick_file && wallpaper::is_picture(row.name_str()) {
             let path = self.files_child_path(row.name_str());
             self.background_from_file(path.as_str());
+        } else if wallpaper::is_picture(row.name_str()) {
+            self.files_set_status("No picture viewer yet - Photos is coming. It can be a background.");
         } else if !self.files_offer_usb_write(row.name_str()) {
             self.files_open_text(row.name_str());
         }
@@ -362,6 +364,7 @@ impl DesktopState {
                 self.notes_clean = self.notes_fingerprint();
                 self.set_app(DesktopApp::Notes);
             }
+            Err(crate::vfs::VfsError::FileTooLarge) => self.files_set_status("too big for Notes (it opens text files up to 4 KB)"),
             Err(failure) => self.files_set_status(shell::vfs_error(failure)),
         }
     }

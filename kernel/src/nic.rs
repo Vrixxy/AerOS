@@ -152,18 +152,153 @@ pub fn transmit(packet: &[u8]) -> bool {
 /// arrived yet" (`None`), so none of their own bounded-retry loops need to
 /// know this filtering exists.
 pub fn try_receive(destination: &mut [u8]) -> Option<usize> {
-    let _rings = RINGS.lock();
-    let length = match PRIMARY.load(Ordering::Acquire) {
+    receive_for(Side::Host, destination)
+}
+
+/// The Linux guest's receive. It shares the card, its MAC and its IPv4
+/// address with AerOS, so frames are split by destination port: the guest
+/// keeps its connections below `GUEST_PORTS_END` (set on its command line)
+/// and AerOS uses 49152 and up. Whoever reads the card queues the other's.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn guest_try_receive(destination: &mut [u8]) -> Option<usize> {
+    GUEST_ACTIVE.store(true, Ordering::Release);
+    receive_for(Side::Guest, destination)
+}
+
+pub const GUEST_PORTS: (u16, u16) = (32_768, 49_151);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Host,
+    Guest,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    One(Side),
+    Both,
+}
+
+static GUEST_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+const QUEUED: usize = 48;
+const FRAME: usize = 1600;
+
+struct Queue {
+    frames: [[u8; FRAME]; QUEUED],
+    lengths: [u16; QUEUED],
+    head: usize,
+    count: usize,
+}
+
+impl Queue {
+    const fn new() -> Self {
+        Self { frames: [[0; FRAME]; QUEUED], lengths: [0; QUEUED], head: 0, count: 0 }
+    }
+
+    fn push(&mut self, frame: &[u8]) {
+        if self.count == QUEUED {
+            self.head = (self.head + 1) % QUEUED;
+            self.count -= 1;
+        }
+        let slot = (self.head + self.count) % QUEUED;
+        let length = frame.len().min(FRAME);
+        self.frames[slot][..length].copy_from_slice(&frame[..length]);
+        self.lengths[slot] = length as u16;
+        self.count += 1;
+    }
+
+    fn pop(&mut self, destination: &mut [u8]) -> Option<usize> {
+        if self.count == 0 {
+            return None;
+        }
+        let slot = self.head;
+        self.head = (self.head + 1) % QUEUED;
+        self.count -= 1;
+        let length = (self.lengths[slot] as usize).min(destination.len());
+        destination[..length].copy_from_slice(&self.frames[slot][..length]);
+        Some(length)
+    }
+}
+
+/// Frames read by one side for the other, under `RINGS`.
+struct Queues {
+    host: Queue,
+    guest: Queue,
+}
+
+struct QueueCell(core::cell::UnsafeCell<Queues>);
+// SAFETY: only touched while `RINGS` is held.
+unsafe impl Sync for QueueCell {}
+static QUEUES: QueueCell = QueueCell(core::cell::UnsafeCell::new(Queues { host: Queue::new(), guest: Queue::new() }));
+
+fn route(frame: &[u8]) -> Route {
+    if !GUEST_ACTIVE.load(Ordering::Acquire) || frame.len() < 14 {
+        return Route::One(Side::Host);
+    }
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        0x0806 => Route::Both,
+        0x0800 if frame.len() >= 34 => {
+            let header = ((frame[14] & 0x0f) as usize) * 4;
+            let fragment = u16::from_be_bytes([frame[20], frame[21]]) & 0x1fff;
+            match frame[23] {
+                1 => Route::Both,
+                6 | 17 if fragment == 0 && frame.len() >= 14 + header + 4 => {
+                    let port = u16::from_be_bytes([frame[14 + header + 2], frame[14 + header + 3]]);
+                    if frame[23] == 17 && port == 68 {
+                        Route::Both
+                    } else if (GUEST_PORTS.0..=GUEST_PORTS.1).contains(&port) {
+                        Route::One(Side::Guest)
+                    } else {
+                        Route::One(Side::Host)
+                    }
+                }
+                _ => Route::One(Side::Host),
+            }
+        }
+        _ => Route::One(Side::Host),
+    }
+}
+
+fn read_card(destination: &mut [u8]) -> Option<usize> {
+    match PRIMARY.load(Ordering::Acquire) {
         E1000 => e1000::try_receive(destination),
         RTL8139 => rtl8139::try_receive(destination),
         RTL8168 => rtl8168::try_receive(destination),
         VIRTIO => virtio_net::receive(destination),
         WIFI => mt7921::try_receive(destination),
         _ => None,
-    }?;
-    if crate::firewall::blocks(&destination[..length]) {
-        return None;
     }
+}
+
+fn receive_for(side: Side, destination: &mut [u8]) -> Option<usize> {
+    let _rings = RINGS.lock();
+    // SAFETY: `RINGS` is held.
+    let queues = unsafe { &mut *QUEUES.0.get() };
+    let (mine, theirs) = match side {
+        Side::Host => (&mut queues.host, &mut queues.guest),
+        Side::Guest => (&mut queues.guest, &mut queues.host),
+    };
+    let length = 'found: {
+        if let Some(length) = mine.pop(destination) {
+            break 'found length;
+        }
+        for _ in 0..16 {
+            let length = read_card(destination)?;
+            if crate::firewall::blocks(&destination[..length]) {
+                continue;
+            }
+            match route(&destination[..length]) {
+                Route::One(owner) if owner == side => break 'found length,
+                Route::One(_) => theirs.push(&destination[..length]),
+                Route::Both => {
+                    theirs.push(&destination[..length]);
+                    break 'found length;
+                }
+            }
+        }
+        return None;
+    };
     RX_PACKETS.fetch_add(1, Ordering::Relaxed);
     RX_BYTES.fetch_add(length as u64, Ordering::Relaxed);
     Some(length)
@@ -171,7 +306,7 @@ pub fn try_receive(destination: &mut [u8]) -> Option<usize> {
 
 /// Receive that waits (bounded) for a frame.
 pub fn receive(destination: &mut [u8]) -> Option<usize> {
-    if PRIMARY.load(Ordering::Acquire) == E1000 {
+    if PRIMARY.load(Ordering::Acquire) == E1000 && !GUEST_ACTIVE.load(Ordering::Acquire) {
         let length = {
             let _rings = RINGS.lock();
             e1000::receive(destination)?
@@ -199,13 +334,39 @@ pub fn mac_address() -> Option<[u8; 6]> {
         E1000 => e1000::mac_address(),
         RTL8139 => rtl8139::mac_address(),
         RTL8168 => rtl8168::mac_address(),
-        WIFI => mt7921::mac_address(),
-        _ => None,
+        // Not joined yet: the guest still needs the address it will send under.
+        _ => mt7921::mac_address().filter(|mac| *mac != [0; 6]),
+    }
+}
+
+static LINK_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static GUEST_DHCP_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// From the desktop loop: the guest asks for an address once at its boot,
+/// often before Wi-Fi has joined, so each time the link comes up its agent
+/// renews the lease or starts a client that keeps trying.
+pub fn sync_guest() {
+    #[cfg(feature = "linux-guest")]
+    {
+        let epoch = LINK_EPOCH.load(Ordering::Acquire);
+        if GUEST_DHCP_EPOCH.load(Ordering::Relaxed) == epoch
+            || PRIMARY.load(Ordering::Acquire) == NONE
+            || crate::svm::linux_windows().is_none_or(|windows| windows.count == 0)
+        {
+            return;
+        }
+        crate::svm::linux_command(
+            3,
+            [0; 4],
+            b"/bin/busybox killall -USR1 udhcpc 2>/dev/null || /bin/busybox udhcpc -b -i $(ls /sys/class/net | grep -v lo | head -1)\0",
+        );
+        GUEST_DHCP_EPOCH.store(epoch, Ordering::Relaxed);
     }
 }
 
 /// Wi-Fi joined a network: it carries the traffic unless a wired card already does.
 pub fn wifi_up() {
+    LINK_EPOCH.fetch_add(1, Ordering::AcqRel);
     let _ = PRIMARY.compare_exchange(NONE, WIFI, Ordering::AcqRel, Ordering::Acquire);
 }
 

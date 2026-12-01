@@ -155,6 +155,9 @@ static i64 isqrt(i64 v)
 /* (1 - d²/r²)² x 1024, soft_falloff in aerui.rs */
 static i64 soft_falloff(i64 distance2, i64 reach2)
 {
+	/* past the reach it is 0 anyway: skips a 64-bit division per pixel */
+	if (distance2 >= reach2)
+		return 0;
 	i64 near = 1024 - distance2 * 1024 / (reach2 > 0 ? reach2 : 1);
 	if (near < 0)
 		near = 0;

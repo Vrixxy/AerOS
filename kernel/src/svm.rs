@@ -673,10 +673,10 @@ mod linux {
     /// cross-CPU TSC synchronisation test.
     #[cfg(feature = "linux-smp")]
     const CMDLINE_TEXT: &[u8] =
-        b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 keep_bootcon nokaslr no5lvl noapic acpi=off no_timer_check nmi_watchdog=0 tsc=reliable reboot=t panic=-1 debug ignore_loglevel video=vesafb:vremap:80 root=/dev/vda ro rootwait\0";
+        b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 keep_bootcon nokaslr no5lvl noapic acpi=off no_timer_check nmi_watchdog=0 tsc=reliable reboot=t panic=-1 debug ignore_loglevel video=vesafb:vremap:80 sysctl.net.ipv4.ip_local_port_range=\"32768 49151\" root=/dev/vda ro rootwait\0";
     #[cfg(not(feature = "linux-smp"))]
     const CMDLINE_TEXT: &[u8] =
-        b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 keep_bootcon nokaslr no5lvl nolapic nosmp acpi=off no_timer_check nmi_watchdog=0 reboot=t panic=-1 debug ignore_loglevel video=vesafb:vremap:80 root=/dev/vda ro rootwait\0";
+        b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 keep_bootcon nokaslr no5lvl nolapic nosmp acpi=off no_timer_check nmi_watchdog=0 reboot=t panic=-1 debug ignore_loglevel video=vesafb:vremap:80 sysctl.net.ipv4.ip_local_port_range=\"32768 49151\" root=/dev/vda ro rootwait\0";
     const SMP: bool = cfg!(feature = "linux-smp");
 
     const EFER_NXE: u64 = 1 << 11;
@@ -3873,7 +3873,7 @@ mod linux {
                     break; // no receive buffer posted: leave the frame in the NIC
                 }
                 let mut frame = [0u8; 1600];
-                let Some(len) = crate::nic::try_receive(&mut frame) else {
+                let Some(len) = crate::nic::guest_try_receive(&mut frame) else {
                     break;
                 };
                 let slot = (self.net_last_avail[0] % NET_QUEUE_SIZE) as u64;

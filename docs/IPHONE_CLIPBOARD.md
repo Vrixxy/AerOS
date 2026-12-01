@@ -31,9 +31,36 @@ phone" notification.
    - Method: **GET**
 2. **Copy to Clipboard**
 
+## Shortcut: Send to AerOS (photos and files, like AirDrop)
+
+Pick photos or files on the iPhone, tap Share, then **Send to AerOS**.
+Pictures land in `/home/Pictures`, everything else in `/home/Downloads`,
+and AerOS shows a notification.
+
+1. New shortcut, name it **Send to AerOS**.
+2. Tap the (i) details button and turn on **Show in Share Sheet**. Set it to
+   receive **Images** and **Files** (and Media/PDFs if you like).
+3. **Repeat with Each** item in **Shortcut Input**, and inside it:
+   1. **If** *Repeat Item* > *File Extension* **is** `heic`
+      - **Convert** *Repeat Item* **to JPEG**
+      - **Set Variable** `Item` to *Converted Image*
+   2. **Otherwise**
+      - **Set Variable** `Item` to *Repeat Item*
+   3. **End If**
+   4. **Get Contents of URL**
+      - URL: `http://ADDRESS/file`
+      - Method: **POST**
+      - Headers: `X-Code` = `CODE`, and `X-Name` = *Item* > *Name*, a dot,
+        then *Item* > *File Extension* (for example `IMG_1234.jpg`)
+      - Request Body: **File**, set to *Item*
+4. **End Repeat**, then optionally **Show Notification** "Sent to AerOS".
+
+The HEIC step matters because AerOS reads JPEG and PNG, not Apple's HEIC.
+A name that is already taken gets " (2)" added. Files up to 512 MB.
+
 ## Good to know
 
-- Only text is sent, up to 16 KB.
+- Clipboard text is up to 16 KB; files up to 512 MB.
 - Nothing is served while AerOS is locked; the phone gets "Unlock AerOS
   first".
 - Five wrong codes in a row block requests for a minute.

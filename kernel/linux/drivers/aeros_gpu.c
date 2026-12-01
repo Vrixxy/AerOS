@@ -14,7 +14,9 @@
 #include "gc/gc_9_0_sh_mask.h"
 #include "aeros_gpu_kernels.h"
 
-#define CODE_OFFSET 1024
+#define CODE_OFFSET 2048
+/* GPU clock stamps after each step, in the glass args page. */
+#define STAMP_OFFSET 3584
 /* Pixels each blur thread walks: BLUR_SPAN in gpu/glass.c. */
 #define AEROS_BLUR_SPAN 64
 
@@ -22,6 +24,9 @@
 static struct amdgpu_device *glass_device;
 /* Present keeps going when only a glass job failed. */
 static struct amdgpu_device *present_device;
+
+static u64 glass_gpu[4];
+static void *glass_cpu[4];
 
 static void set_sh(struct amdgpu_ib *ib, u32 reg, u32 value)
 {
@@ -58,6 +63,19 @@ static int wait_fence(struct amdgpu_device *adev, struct amdgpu_ring *ring, stru
 		}
 		cpu_relax();
 	}
+	{
+		static u64 total_us, worst_us, jobs;
+		u64 took = jiffies_to_msecs(jiffies - start) * 1000ull;
+
+		total_us += took;
+		worst_us = max(worst_us, took);
+		if (++jobs == 300) {
+			amdgpu_dpm_read_sensor(adev, AMDGPU_PP_SENSOR_GFX_SCLK, &sclk, &size);
+			pr_info("gpu: 300 jobs, %llu ms on average, worst %llu ms, %u MHz now\n",
+				total_us / 300 / 1000, worst_us / 1000, sclk / 100);
+			total_us = worst_us = jobs = 0;
+		}
+	}
 	if ((r || time_after(jiffies, start + msecs_to_jiffies(30))) && logged < 40) {
 		logged++;
 		amdgpu_dpm_read_sensor(adev, AMDGPU_PP_SENSOR_GFX_SCLK, &sclk, &size);
@@ -66,6 +84,37 @@ static int wait_fence(struct amdgpu_device *adev, struct amdgpu_ring *ring, stru
 			sclk / 100);
 	}
 	return r;
+}
+
+/* Writes the GPU clock counter to stamp slot `slot` once earlier work is done. */
+static void emit_stamp(struct amdgpu_ib *ib, int slot)
+{
+	u64 at = glass_gpu[3] + STAMP_OFFSET + slot * 8;
+
+	ib->ptr[ib->length_dw++] = PACKET3(PACKET3_COPY_DATA, 4);
+	ib->ptr[ib->length_dw++] = 9 | (5 << 8) | (1 << 16) | (1 << 20);
+	ib->ptr[ib->length_dw++] = 0;
+	ib->ptr[ib->length_dw++] = 0;
+	ib->ptr[ib->length_dw++] = lower_32_bits(at);
+	ib->ptr[ib->length_dw++] = upper_32_bits(at);
+}
+
+/* For slow jobs: how long each step took, from the stamps. */
+static void log_steps(struct amdgpu_device *adev, const u64 *stamps, int count)
+{
+	static unsigned int logged;
+	u64 khz = (u64)amdgpu_asic_get_xclk(adev) * 10;
+	char line[160];
+	int used = 0;
+
+	if (!khz || logged >= 40 || stamps[count] <= stamps[0] ||
+	    (stamps[count] - stamps[0]) * 1000 / khz < 20000)
+		return;
+	logged++;
+	for (int i = 1; i <= count; i++)
+		used += scnprintf(line + used, sizeof(line) - used, " %llu",
+				  stamps[i] >= stamps[i - 1] ? (stamps[i] - stamps[i - 1]) * 1000 / khz : 0);
+	pr_info("gpu: steps took%s us\n", line);
 }
 
 /* Runs `count` dispatches in one command buffer, each step's writes flushed
@@ -82,6 +131,7 @@ static int run_steps(struct amdgpu_device *adev, const struct aeros_step *steps,
 	struct amdgpu_ib ib;
 	u32 offsets[8];
 	u32 code_bytes = 0, threads = 0;
+	u64 *stamps;
 	bool was_off;
 	int r;
 
@@ -116,6 +166,11 @@ static int run_steps(struct amdgpu_device *adev, const struct aeros_step *steps,
 	set_sh(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_1), 0);
 	set_sh(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_2), 0);
 	set_sh(&ib, SOC15_REG_OFFSET(GC, 0, mmCOMPUTE_USER_DATA_3), 0);
+	stamps = adev == glass_device && glass_cpu[3] ? (u64 *)((u8 *)glass_cpu[3] + STAMP_OFFSET) : NULL;
+	if (stamps) {
+		memset(stamps, 0, (count + 1) * sizeof(u64));
+		emit_stamp(&ib, 0);
+	}
 	for (int i = 0; i < count; i++) {
 		u64 program = (ib.gpu_addr + offsets[i]) >> 8;
 
@@ -144,6 +199,8 @@ static int run_steps(struct amdgpu_device *adev, const struct aeros_step *steps,
 		ib.ptr[ib.length_dw++] = REG_SET_FIELD(0, COMPUTE_DISPATCH_INITIATOR, COMPUTE_SHADER_EN, 1);
 		ib.ptr[ib.length_dw++] = PACKET3(PACKET3_EVENT_WRITE, 0);
 		ib.ptr[ib.length_dw++] = EVENT_TYPE(7) | EVENT_INDEX(4);
+		if (stamps)
+			emit_stamp(&ib, i + 1);
 	}
 	/* Keeps GFX powered for the job (it powers off after 100 ms idle). */
 	was_off = adev->gfx.gfx_off_state;
@@ -151,6 +208,8 @@ static int run_steps(struct amdgpu_device *adev, const struct aeros_step *steps,
 	r = amdgpu_ib_schedule(ring, 1, &ib, NULL, &fence);
 	if (!r)
 		r = wait_fence(adev, ring, fence, was_off, threads);
+	if (!r && stamps)
+		log_steps(adev, stamps, count);
 	amdgpu_gfx_off_ctrl(adev, true);
 	amdgpu_ib_free(adev, &ib, NULL);
 	dma_fence_put(fence);
@@ -165,6 +224,102 @@ int aeros_gpu_dispatch(struct amdgpu_device *adev, const u32 *code, unsigned int
 	struct aeros_step step = { code, words, rsrc1, rsrc2, args, groups_x, groups_y };
 
 	return run_steps(adev, &step, 1);
+}
+
+/* 3D meshes (kernel/linux/gpu/mesh.c's struct mesh_args); floats are kept as
+ * their bit patterns, AerOS's C side has no FPU use. */
+struct aeros_mesh_args {
+	u64 vertices, indices, tris, target;
+	u32 triangles, width, height, stride;
+	u32 color, background;
+	u32 mvp[16];
+	u32 normal[9];
+	u32 light[3];
+};
+
+/* Projects and lights the triangles into `tris` (12 floats each), then fills
+ * every pixel of the target with its nearest triangle. */
+int aeros_gpu_mesh(struct amdgpu_device *adev, const struct aeros_mesh_args *args, u64 args_gpu)
+{
+	struct aeros_step steps[2] = {
+		{ aeros_gpu_transform_code, ARRAY_SIZE(aeros_gpu_transform_code), AEROS_GPU_TRANSFORM_RSRC1,
+		  AEROS_GPU_TRANSFORM_RSRC2, args_gpu, DIV_ROUND_UP(args->triangles, 64), 1 },
+		{ aeros_gpu_raster_code, ARRAY_SIZE(aeros_gpu_raster_code), AEROS_GPU_RASTER_RSRC1,
+		  AEROS_GPU_RASTER_RSRC2, args_gpu, DIV_ROUND_UP(args->width * args->height, 64), 1 },
+	};
+
+	if (!args->triangles || !args->width || !args->height)
+		return -EINVAL;
+	mb();
+	return run_steps(adev, steps, 2);
+}
+
+/* A lit, rotated cube at 256x256 (numbers from a Python model of the same maths): about 26253
+ * pixels covered in three shades. */
+static void mesh_selftest(struct amdgpu_device *adev)
+{
+	static const u32 mvp[16] = { 0x3ffd2242, 0x00000000, 0x3fb13f08, 0x00000000, 0x3f15d0a2, 0x400c0887,
+				     0xbf55f53c, 0x00000000, 0x3f22a6b2, 0xbf043b89, 0xbf684a38, 0x4078e38e,
+				     0x3f051406, 0xbed8616c, 0xbf3e0e2e, 0x40a00000 };
+	static const u32 normal[9] = { 0x3f51b3f3, 0x00000000, 0x3f12d5e8, 0x3e7838b9, 0x3f6803ca,
+				       0xbeb13fa2, 0xbf051406, 0x3ed8616c, 0x3f3e0e2e };
+	static const u32 light[3] = { 0x3ecbc89b, 0x3f18d674, 0x3f324f88 };
+	static const u32 one = 0x3f800000, minus_one = 0xbf800000;
+	static const u8 corners[8][3] = { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 },
+					  { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 }, { 0, 1, 1 } };
+	static const u32 faces[36] = { 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 1, 5, 0, 5, 4,
+				       3, 7, 6, 3, 6, 2, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5 };
+	const u32 size = 256, target_at = 8192;
+	struct amdgpu_bo *bo = NULL;
+	struct aeros_mesh_args *args;
+	unsigned long start;
+	u32 shades[4] = { 0 }, covered = 0, kinds = 0, *pixels;
+	u64 gpu = 0;
+	u8 *cpu = NULL;
+	int r;
+
+	r = amdgpu_bo_create_kernel(adev, target_at + size * size * 4, PAGE_SIZE, AMDGPU_GEM_DOMAIN_GTT, &bo,
+				    &gpu, (void **)&cpu);
+	if (r) {
+		pr_err("gpu 3d: no buffer (%d)\n", r);
+		return;
+	}
+	memset(cpu, 0, target_at + size * size * 4);
+	for (int v = 0; v < 8; v++)
+		for (int c = 0; c < 3; c++)
+			((u32 *)cpu)[v * 3 + c] = corners[v][c] ? one : minus_one;
+	memcpy(cpu + 256, faces, sizeof(faces));
+	args = (void *)(cpu + 4096);
+	args->vertices = gpu;
+	args->indices = gpu + 256;
+	args->tris = gpu + 1024;
+	args->target = gpu + target_at;
+	args->triangles = 12;
+	args->width = args->height = args->stride = size;
+	args->color = 0x3a7bd5;
+	args->background = 0x000000;
+	memcpy(args->mvp, mvp, sizeof(mvp));
+	memcpy(args->normal, normal, sizeof(normal));
+	memcpy(args->light, light, sizeof(light));
+	start = jiffies;
+	r = aeros_gpu_mesh(adev, args, gpu + 4096);
+	mb();
+	pixels = (u32 *)(cpu + target_at);
+	for (u32 i = 0; !r && i < size * size; i++) {
+		u32 p = pixels[i];
+		int k;
+
+		if (!p)
+			continue;
+		covered++;
+		for (k = 0; k < (int)kinds && shades[k] != p; k++)
+			;
+		if (k == (int)kinds && kinds < ARRAY_SIZE(shades))
+			shades[kinds++] = p;
+	}
+	pr_info("gpu 3d: cube drawn (%d) in %u ms, %u pixels covered (expected 26253), %u shades (%06x %06x %06x)\n",
+		r, jiffies_to_msecs(jiffies - start), covered, kinds, shades[0], shades[1], shades[2]);
+	amdgpu_bo_free_kernel(&bo, &gpu, (void **)&cpu);
 }
 
 /* Proves the path on real hardware: 256 threads each write one value into a
@@ -197,10 +352,14 @@ void aeros_gpu_selftest(struct drm_device *ddev)
 	if (!r && good == 256) {
 		glass_device = adev;
 		present_device = adev;
-		/* As amdkfd does while compute runs: the default profile left
-		 * the clock at 200-600 MHz for the desktop's short jobs. */
+		/* The desktop's jobs are short bursts, so automatic clocking
+		 * stayed at 200-400 MHz: run at the top clock while GFX is
+		 * on (it still powers off after 100 ms idle). */
 		r = amdgpu_dpm_switch_power_profile(adev, PP_SMC_POWER_PROFILE_COMPUTE, true);
 		pr_info("gpu compute: compute power profile %s (%d)\n", r ? "refused" : "on", r);
+		r = amdgpu_dpm_force_performance_level(adev, AMD_DPM_FORCED_LEVEL_HIGH);
+		pr_info("gpu compute: top clock %s (%d)\n", r ? "refused" : "on", r);
+		mesh_selftest(adev);
 	}
 	amdgpu_bo_free_kernel(&bo, &gpu, (void **)&cpu);
 }
@@ -227,8 +386,11 @@ struct aeros_glass_args {
 #define GLASS_PIXELS (3200u * 2048u)
 
 static struct amdgpu_bo *glass_bo[4];
-static u64 glass_gpu[4];
-static void *glass_cpu[4];
+/* In-place glass blurs in video memory: the CPU never reads those buffers,
+ * and the GPU reaches VRAM much faster than snooped system memory. */
+static struct amdgpu_bo *scratch_bo[2];
+static u64 scratch_gpu[2];
+static bool scratch_tried;
 
 /* The source and result buffers' CPU addresses (allocated on first use);
  * returns how many pixels each holds, 0 when the GPU can't do glass. */
@@ -248,6 +410,17 @@ unsigned int aeros_gpu_glass_buffers(u32 **source, u32 **result)
 			return 0;
 		}
 	}
+	for (int i = 0; i < 2 && !scratch_tried; i++) {
+		if (amdgpu_bo_create_kernel(glass_device, GLASS_PIXELS * 4, PAGE_SIZE, AMDGPU_GEM_DOMAIN_VRAM,
+					    &scratch_bo[i], &scratch_gpu[i], NULL)) {
+			pr_info("gpu glass: no video memory for scratch, blurring in system memory\n");
+			scratch_gpu[0] = scratch_gpu[1] = 0;
+			scratch_tried = true;
+		} else if (i == 1) {
+			pr_info("gpu glass: scratch in video memory\n");
+			scratch_tried = true;
+		}
+	}
 	*source = glass_cpu[0];
 	*result = glass_cpu[2];
 	return GLASS_PIXELS;
@@ -259,16 +432,21 @@ int aeros_gpu_glass(const struct aeros_glass_args *job)
 	struct amdgpu_device *adev = glass_device;
 	struct aeros_step steps[6];
 	int count = 0, r;
+	u64 buffer[3] = { glass_gpu[0], glass_gpu[1], glass_gpu[2] };
 
 	if (!adev || !glass_bo[3])
 		return -ENODEV;
+	if (job->frame && scratch_gpu[1]) {
+		buffer[0] = scratch_gpu[0];
+		buffer[1] = scratch_gpu[1];
+	}
 	if (job->frame) {
 		/* In place: the background comes straight from the frame. */
 		struct aeros_glass_args *args = (void *)((u8 *)glass_cpu[3] + 5 * 256);
 		struct aeros_step *next = &steps[count++];
 
 		*args = *job;
-		args->out = glass_gpu[0];
+		args->out = buffer[0];
 		next->code = aeros_gpu_capture_code, next->words = ARRAY_SIZE(aeros_gpu_capture_code);
 		next->rsrc1 = AEROS_GPU_CAPTURE_RSRC1;
 		next->rsrc2 = AEROS_GPU_CAPTURE_RSRC2;
@@ -284,8 +462,8 @@ int aeros_gpu_glass(const struct aeros_glass_args *job)
 		struct aeros_step *next = &steps[count++];
 
 		*args = *job;
-		args->in = glass_gpu[plan[step][0]];
-		args->out = glass_gpu[plan[step][1]];
+		args->in = buffer[plan[step][0]];
+		args->out = buffer[plan[step][1]];
 		if (plan[step][2] == 0) {
 			next->code = aeros_gpu_hblur_code, next->words = ARRAY_SIZE(aeros_gpu_hblur_code);
 			next->rsrc1 = AEROS_GPU_HBLUR_RSRC1;

@@ -958,6 +958,8 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     let rtl8168_nic = rtl8168::initialize(&pci, &mut frames);
     let _ = mt7921::initialize(&pci, &mut frames);
     let _ = btusb::initialize(&mut frames);
+    #[cfg(all(feature = "linux-drivers", feature = "screen-log"))]
+    bootscreen::stop();
     #[cfg(feature = "linux-drivers")]
     let _ = linux::initialize(&acpi, &pci, &mut frames, boot.framebuffer);
     stage("drivers");

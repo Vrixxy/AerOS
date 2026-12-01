@@ -1253,6 +1253,10 @@ fn zero_cluster(volume: &Volume, cluster: u32) -> bool {
     true
 }
 
+/// Where the last allocation found space; the boot partition is nearly
+/// full by design, so scanning from the start would read the whole FAT.
+static NEXT_FREE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(2);
+
 fn allocate_cluster(volume: &Volume) -> Option<u32> {
     let entry_bytes: u64 = match volume.fat_bits {
         16 => 2,
@@ -1267,7 +1271,8 @@ fn allocate_cluster(volume: &Volume) -> Option<u32> {
     let mut sector = [0u8; 512];
     let mut loaded_lba = None;
     let max_cluster = volume.clusters as u32 + 2;
-    for cluster in 2..max_cluster {
+    let hint = NEXT_FREE.load(core::sync::atomic::Ordering::Relaxed).clamp(2, max_cluster);
+    for cluster in (hint..max_cluster).chain(2..hint) {
         let byte_offset = cluster as u64 * entry_bytes;
         let lba = volume.first_fat + byte_offset / SECTOR_BYTES;
         if loaded_lba != Some(lba) {
@@ -1284,6 +1289,7 @@ fn allocate_cluster(volume: &Volume) -> Option<u32> {
         };
         if value == 0 {
             if write_fat_entry(volume, cluster, eoc) {
+                NEXT_FREE.store(cluster + 1, core::sync::atomic::Ordering::Relaxed);
                 return Some(cluster);
             }
             return None;
