@@ -1046,7 +1046,7 @@ fn draw_card(painter: &mut Painter<'_>, layout: Layout, card: Rect, index: usize
 /// Bluetooth, sound and Wi-Fi cards (each opens its page).
 fn draw_home(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state: &DesktopState, base: Rect) {
     let now = crate::time::monotonic_nanoseconds();
-    let entering = motion::entrance(motion::tween_key(3, 1), state.window_open_at_ns as i32, now);
+    let entering = motion::entrance(motion::tween_key(3, 1), state.window_launch_at_ns as i32, now);
     let layout = shift_layout_y(layout, (1_000 - entering) * 14 / 1_000);
     let disc = design(base, 594, 147, 306, 0);
     let avatar = Rect::new(disc.x, disc.y, disc.width, disc.width);
@@ -1213,8 +1213,9 @@ pub(super) fn draw_settings(
         return;
     }
     let pane = pane(base);
-    let entering = motion::entrance(motion::tween_key(3, 0), page as i32 ^ state.window_open_at_ns as i32, now);
-    let layout = shift_layout_y(layout, (1_000 - entering) * 14 / 1_000);
+    let entering = motion::entrance(motion::tween_key(3, 0), state.window_launch_at_ns as i32, now);
+    let travel = motion::slide(motion::tween_key(3, 2), page as i32, now);
+    let layout = shift_layout_y(layout, (1_000 - entering) * 14 / 1_000 + travel * 18 / 1_000);
     text(
         painter,
         layout,

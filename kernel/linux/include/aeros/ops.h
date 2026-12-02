@@ -3,7 +3,7 @@
 #ifndef AEROS_OPS_H
 #define AEROS_OPS_H
 
-#define AEROS_OPS_VERSION 8
+#define AEROS_OPS_VERSION 9
 
 struct aeros_pci_info {
 	unsigned char bus, slot, function, revision;
@@ -46,6 +46,16 @@ struct aeros_ops {
 	 * (XRGB8888) once a display driver has set a mode: 0 when taken. */
 	void (*screen_size)(unsigned int *width, unsigned int *height);
 	int (*display)(void *pixels, unsigned int width, unsigned int height, unsigned int pitch);
+	/* A program's memory during an ioctl: checked copy, 0 when it worked. */
+	int (*user_copy)(void *to, const void *from, unsigned long n, int to_user);
+};
+
+/* One DRM minor (lib/drm_bridge.c aeros_drm_minors). */
+struct aeros_drm_minor {
+	unsigned int minor, type, pci, bus, devfn;
+	unsigned short vendor, device, subsystem_vendor, subsystem_device;
+	unsigned int revision;
+	char driver[32];
 };
 
 /* What the module reports back to AerOS. */
@@ -64,6 +74,11 @@ struct aeros_linux_report {
 			   unsigned int height);
 	int (*cursor_image)(const unsigned int *argb, unsigned int size);
 	int (*cursor_move)(int x, int y, int visible);
+	/* /dev/dri for programs (lib/drm_bridge.c). */
+	int (*drm_open)(unsigned int minor);
+	long (*drm_ioctl)(int handle, unsigned int cmd, unsigned long arg);
+	int (*drm_close)(int handle);
+	int (*drm_minors)(struct aeros_drm_minor *out, int max);
 };
 
 extern const struct aeros_ops *aeros;

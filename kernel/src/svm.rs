@@ -456,6 +456,12 @@ pub fn linux_memory_bytes() -> u64 {
     linux::memory_bytes()
 }
 
+/// Hands back the guest's boot-time reserve once the main allocator is in.
+#[cfg(feature = "linux-guest")]
+pub fn linux_release_early() {
+    linux::release_early();
+}
+
 #[cfg(feature = "linux-guest")]
 pub fn linux_feed_scancode(code: u8) {
     linux::feed_scancode(code);
@@ -620,6 +626,9 @@ pub fn linux_memory_bytes() -> u64 {
 }
 
 #[cfg(not(feature = "linux-guest"))]
+pub fn linux_release_early() {}
+
+#[cfg(not(feature = "linux-guest"))]
 pub fn linux_ready() -> bool {
     false
 }
@@ -665,7 +674,6 @@ mod linux {
     const STACK_TOP: u64 = 0x1_0000;
     const KERNEL_LOAD: u64 = 0x100_0000;
     const INITRD_LOAD: u64 = 0x600_0000;
-    const STAGING_BACKOFF: u64 = 0x100_0000;
 
     /// Two virtual CPUs (feature `linux-smp`): the local APIC is on, the
     /// legacy 8259 keeps routing device interrupts (`noapic`), the CPUs come
@@ -730,12 +738,14 @@ mod linux {
     // read blocked every vCPU for its whole duration (a big one for tens of
     // milliseconds), starving the guest's timers under heavy I/O.
     const BLK_SLOTS: usize = VIRTIO_QUEUE_SIZE as usize;
+    const BLK_PIECES: usize = 4;
 
     #[derive(Clone, Copy)]
     struct BlkJob {
         sector: u64,
-        dest_phys: u64,
-        len: u32,
+        /// The data's host runs (address, bytes), one per 2 MiB piece of
+        /// guest RAM it crosses; unused entries have 0 bytes.
+        pieces: [(u64, u32); BLK_PIECES],
         /// False for a request that failed validation: not sent to the disk.
         valid: bool,
         /// A write to the data area (else a read).
@@ -758,8 +768,7 @@ mod linux {
     static BLK_RING: BlkRing = BlkRing(core::cell::UnsafeCell::new(
         [BlkJob {
             sector: 0,
-            dest_phys: 0,
-            len: 0,
+            pieces: [(0, 0); BLK_PIECES],
             valid: false,
             write: false,
         }; BLK_SLOTS],
@@ -817,22 +826,21 @@ mod linux {
                 let mut ok = false;
                 if job.valid {
                     ok = true;
-                    let total = job.len / 512;
-                    let mut sent = 0u32;
-                    while sent < total {
-                        let batch = (total - sent).min(8192);
-                        let lba = job.sector + sent as u64;
-                        let phys = job.dest_phys + sent as u64 * 512;
-                        let done = if job.write {
-                            root_write(lba, batch, phys)
-                        } else {
-                            root_read(lba, batch, phys)
-                        };
-                        if !done {
-                            ok = false;
-                            break;
+                    let mut lba = job.sector;
+                    for &(base, bytes) in job.pieces.iter().take_while(|piece| piece.1 != 0) {
+                        let total = bytes / 512;
+                        let mut sent = 0u32;
+                        while ok && sent < total {
+                            let batch = (total - sent).min(8192);
+                            let phys = base + sent as u64 * 512;
+                            ok = if job.write {
+                                root_write(lba, batch, phys)
+                            } else {
+                                root_read(lba, batch, phys)
+                            };
+                            lba += batch as u64;
+                            sent += batch;
                         }
-                        sent += batch;
                     }
                 }
                 BLK_OK[index].store(ok, Release);
@@ -856,6 +864,48 @@ mod linux {
     // linear framebuffer, so the kernel's built-in vesafb/simplefb + fbcon
     // draw a real console there and the host just reads those bytes.
     const FB_BASE: u64 = 0x0900_0000;
+    const CHUNK_COUNT: usize = (GUEST_LIMIT / PAGE_2M) as usize;
+    /// The host memory behind each 2 MiB piece of guest RAM, 0 until the
+    /// guest first touches it: Linux is told it has all of its RAM, but only
+    /// the pieces it uses take memory from AerOS. Everything below the end
+    /// of the framebuffer region is one block, backed from the start.
+    static CHUNKS: [core::sync::atomic::AtomicU64; CHUNK_COUNT] =
+        [const { core::sync::atomic::AtomicU64::new(0) }; CHUNK_COUNT];
+    static RESIDENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    /// Memory kept back for AerOS when sizing the guest, since the guest's
+    /// pieces come out of what is free.
+    const HOST_MARGIN: u64 = 384 * MIB;
+    const EARLY_CHUNKS: usize = 256;
+    /// Pieces set aside when the guest is built, for what it touches before
+    /// the main allocator is installed; the rest go back then.
+    static EARLY: crate::sync::TicketLock<([u64; EARLY_CHUNKS], usize)> =
+        crate::sync::TicketLock::new(([0; EARLY_CHUNKS], 0));
+
+    pub fn release_early() {
+        let mut early = EARLY.lock();
+        let (list, count) = &mut *early;
+        let mut returned = 0;
+        for &host in &list[..*count] {
+            returned += crate::memory::primary_release(host, PAGE_2M / PAGE_SIZE) as usize;
+        }
+        crate::serial::format(format_args!(
+            "AEROS_VM_RAM early_left={} returned={}
+",
+            *count, returned
+        ));
+        *count = 0;
+    }
+
+    fn take_early() -> Option<u64> {
+        let mut early = EARLY.lock();
+        let (list, count) = &mut *early;
+        *count = count.checked_sub(1)?;
+        Some(list[*count])
+    }
+
+    fn low_bytes(ram_bytes: u64) -> u64 {
+        FB_BASE + fb_reserved(ram_bytes)
+    }
     /// 12 MiB holds the screen and the agent's mailboxes; with RAM to spare
     /// the region grows to 80 MiB so the agent has a pool (from 16 MiB in)
     /// for each window's own pixels.
@@ -889,6 +939,7 @@ mod linux {
         gpr: [u64; 14],
         cpuid_exits: u64,
         npf_maps: u64,
+        backing_failed: bool,
         pic: [u8; 2],
         pic_icw: u8,
         pic_base: u8,
@@ -1667,7 +1718,7 @@ mod linux {
 
     /// The guest's RAM as booted (0 before it is).
     pub fn memory_bytes() -> u64 {
-        guest().map_or(0, |machine| machine.ram_bytes)
+        guest().map_or(0, |_| RESIDENT.load(core::sync::atomic::Ordering::Relaxed))
     }
 
     pub fn feed_scancode(code: u8) {
@@ -1811,18 +1862,19 @@ mod linux {
             return false;
         };
 
-        let staging_needed = align_up(vmlinuz_bytes, PAGE_2M);
+        if INITRD_LOAD + align_up(initrd_bytes, PAGE_2M) > FB_BASE {
+            crate::serial::line("AEROS_VM_LINUX_KERNEL stage=initrd-too-big");
+            return false;
+        }
+        let budget = (frames.stats().free_pages * PAGE_SIZE).saturating_sub(HOST_MARGIN);
         let mut chosen = 0u64;
         let mut ram = 0u64;
         for candidate in RAM_CANDIDATES {
             let bytes = candidate * MIB;
-            let staging = bytes - STAGING_BACKOFF;
-            if INITRD_LOAD + align_up(initrd_bytes, PAGE_2M) > staging
-                || staging + staging_needed > bytes
-            {
+            if bytes > budget || low_bytes(bytes) > bytes {
                 continue;
             }
-            if let Some(frame) = frames.allocate_contiguous(bytes / PAGE_SIZE, 512) {
+            if let Some(frame) = frames.allocate_contiguous(low_bytes(bytes) / PAGE_SIZE, 512) {
                 chosen = bytes;
                 ram = frame.address();
                 break;
@@ -1899,22 +1951,43 @@ mod linux {
         zero_region(ram, 0x20_0000);
         zero_region(scratch, PAGE_2M);
 
-        let staging = chosen - STAGING_BACKOFF;
-        if fat::load_root_file(b"VMLINUZ    ", 0, ram + staging, vmlinuz_bytes)
-            != Some(vmlinuz_bytes)
+        let low = low_bytes(chosen);
+        for index in 0..(low / PAGE_2M) as usize {
+            CHUNKS[index].store(ram + index as u64 * PAGE_2M, core::sync::atomic::Ordering::Release);
+        }
+        RESIDENT.store(low, core::sync::atomic::Ordering::Relaxed);
         {
+            let mut early = EARLY.lock();
+            let (list, count) = &mut *early;
+            let wanted = ((chosen - low) / PAGE_2M).min(EARLY_CHUNKS as u64);
+            while (*count as u64) < wanted {
+                let Some(frame) = frames.allocate_contiguous(PAGE_2M / PAGE_SIZE, PAGE_2M / PAGE_SIZE)
+                else {
+                    break;
+                };
+                list[*count] = frame.address();
+                *count += 1;
+            }
+        }
+        let staging_pages = align_up(vmlinuz_bytes, PAGE_SIZE) / PAGE_SIZE;
+        let Some(staging) = frames.allocate_contiguous(staging_pages, 1).map(|f| f.address())
+        else {
+            crate::serial::line("AEROS_VM_LINUX_KERNEL stage=staging-alloc");
+            return false;
+        };
+        if fat::load_root_file(b"VMLINUZ    ", 0, staging, vmlinuz_bytes) != Some(vmlinuz_bytes) {
             crate::serial::line("AEROS_VM_LINUX_KERNEL stage=vmlinuz-read");
             return false;
         }
 
-        let boot_flag = read_u16(ram, staging + 0x1fe);
-        let hdrs = read_u32(ram, staging + 0x202);
+        let boot_flag = read_u16(staging, 0x1fe);
+        let hdrs = read_u32(staging, 0x202);
         if boot_flag != 0xaa55 || hdrs != u32::from_le_bytes(*b"HdrS") {
             crate::serial::line("AEROS_VM_LINUX_KERNEL stage=bad-bzimage-header");
             return false;
         }
         let setup_sects = {
-            let raw = read_u8(ram, staging + 0x1f1);
+            let raw = read_u8(staging, 0x1f1);
             if raw == 0 { 4u64 } else { raw as u64 }
         };
         let pm_offset = (setup_sects + 1) * 512;
@@ -1923,7 +1996,7 @@ mod linux {
             return false;
         }
         let pm_bytes = vmlinuz_bytes - pm_offset;
-        copy_guest(ram, staging + pm_offset, KERNEL_LOAD, pm_bytes);
+        copy_guest(0, staging + pm_offset, ram + KERNEL_LOAD, pm_bytes);
 
         if initrd_bytes > 0
             && fat::load_root_file(b"INITRD     ", 0, ram + INITRD_LOAD, initrd_bytes)
@@ -1936,10 +2009,11 @@ mod linux {
         build_gdt(ram);
         build_page_tables(ram);
         build_zero_page(ram, staging, chosen, initrd_bytes);
+        frames.release_contiguous(staging, staging_pages);
         for (index, byte) in CMDLINE_TEXT.iter().enumerate() {
             unsafe { write_u8(ram, CMDLINE + index as u64, *byte) };
         }
-        let npt_pd = build_linux_npt(npt, ram, chosen, scratch);
+        let npt_pd = build_linux_npt(npt, ram, low, chosen, scratch);
         build_vmcb(vmcb, npt, iopm, msrpm);
         // The other vCPUs share the BSP's control area (intercepts, nested
         // page table, permission maps) but each needs its own ASID: with one
@@ -1969,6 +2043,7 @@ mod linux {
             gpr: [0; 14],
             cpuid_exits: 0,
             npf_maps: 0,
+            backing_failed: false,
             pic: [0xff, 0xff],
             pic_icw: 0,
             pic_base: 0x30,
@@ -2093,7 +2168,7 @@ mod linux {
 
     include!("svm_apic.rs");
 
-    fn build_linux_npt(npt: u64, ram: u64, ram_bytes: u64, scratch: u64) -> [u64; 4] {
+    fn build_linux_npt(npt: u64, ram: u64, low: u64, ram_bytes: u64, scratch: u64) -> [u64; 4] {
         let flags = 0b111u64;
         let mut pd = [0u64; 4];
         unsafe {
@@ -2104,8 +2179,14 @@ mod linux {
                 write_u64(npt + PAGE_SIZE, pdpt_index * 8, table | flags);
                 for pd_index in 0..512u64 {
                     let gpa = pdpt_index * 0x4000_0000 + pd_index * PAGE_2M;
-                    let host = if gpa < ram_bytes { ram + gpa } else { scratch };
-                    write_u64(table, pd_index * 8, host | flags | (1 << 7));
+                    let entry = if gpa < low {
+                        (ram + gpa) | flags | (1 << 7)
+                    } else if gpa < ram_bytes {
+                        0
+                    } else {
+                        scratch | flags | (1 << 7)
+                    };
+                    write_u64(table, pd_index * 8, entry);
                 }
             }
         }
@@ -2141,7 +2222,7 @@ mod linux {
     fn build_zero_page(ram: u64, staging: u64, ram_bytes: u64, initrd_bytes: u64) {
         zero_region(ram + ZERO_PAGE, PAGE_SIZE);
         for offset in 0x1f1..0x270u64 {
-            let byte = read_u8(ram, staging + offset);
+            let byte = read_u8(staging, offset);
             unsafe { write_u8(ram, ZERO_PAGE + offset, byte) };
         }
         let loadflags = (read_u8(ram, ZERO_PAGE + 0x211) | 0x01) & !0xa0;
@@ -3177,10 +3258,14 @@ mod linux {
                 return;
             }
             let gpa = value & !0x3;
-            if gpa.checked_add(32).is_none_or(|end| end > self.ram_bytes) {
+            if gpa.checked_add(32).is_none_or(|end| end > self.ram_bytes)
+                || gpa % PAGE_2M + 32 > PAGE_2M
+            {
                 return;
             }
-            let base = self.ram + gpa;
+            let Some(base) = self.backing(gpa) else {
+                return;
+            };
             unsafe {
                 write_u32(base, 0, 0);
                 write_u32(base, 4, 0);
@@ -3197,10 +3282,14 @@ mod linux {
 
         fn wallclock_write(&mut self, value: u64) {
             let gpa = value & !0x3;
-            if gpa.checked_add(12).is_none_or(|end| end > self.ram_bytes) {
+            if gpa.checked_add(12).is_none_or(|end| end > self.ram_bytes)
+                || gpa % PAGE_2M + 12 > PAGE_2M
+            {
                 return;
             }
-            let base = self.ram + gpa;
+            let Some(base) = self.backing(gpa) else {
+                return;
+            };
             unsafe {
                 write_u32(base, 0, 0);
                 // Wall-clock seconds at guest boot: the host's real time, or TLS
@@ -3219,13 +3308,22 @@ mod linux {
         }
 
         fn map_fault(&mut self, gpa: u64) -> bool {
+            if gpa < self.ram_bytes {
+                // Backed now (or by another vCPU meanwhile); with nothing
+                // free to back it yet, the guest faults again and retries.
+                if self.backing(gpa).is_none() && !self.backing_failed {
+                    self.backing_failed = true;
+                    crate::serial::line("AEROS_VM_RAM backing=waiting");
+                }
+                return true;
+            }
             if gpa >= GUEST_LIMIT || self.npf_maps > 4096 {
                 return false;
             }
             let pdpt_index = (gpa >> 30) & 3;
             let pd_index = (gpa >> 21) & 0x1ff;
             let host = if gpa < self.ram_bytes {
-                self.ram + (gpa & !(PAGE_2M - 1))
+                CHUNKS[(gpa / PAGE_2M) as usize].load(core::sync::atomic::Ordering::Acquire)
             } else {
                 self.scratch
             };
@@ -3829,13 +3927,7 @@ mod linux {
                             remaining -= skip;
                         }
                         let copy = remaining.min(frame.len() - len);
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                (self.ram + addr + offset as u64) as *const u8,
-                                frame.as_mut_ptr().add(len),
-                                copy,
-                            );
-                        }
+                        self.read_guest(addr + offset as u64, &mut frame[len..len + copy]);
                         len += copy;
                     }
                     if flags & 1 == 0 {
@@ -3928,42 +4020,130 @@ mod linux {
                 .is_some_and(|end| end <= self.ram_bytes)
         }
 
+        /// The host address of guest RAM at `gpa`, backing its 2 MiB piece
+        /// with zeroed memory first if the guest never touched it.
+        fn backing(&self, gpa: u64) -> Option<u64> {
+            use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+            if gpa >= self.ram_bytes {
+                return None;
+            }
+            let index = (gpa / PAGE_2M) as usize;
+            let mut host = CHUNKS[index].load(Acquire);
+            if host == 0 {
+                let pages = PAGE_2M / PAGE_SIZE;
+                host = take_early().or_else(|| crate::memory::primary_allocate(pages, pages))?;
+                zero_region(host, PAGE_2M);
+                CHUNKS[index].store(host, Release);
+                let resident = RESIDENT.fetch_add(PAGE_2M, Relaxed) + PAGE_2M;
+                if resident % (128 * MIB) == 0 {
+                    crate::serial::format(format_args!(
+                        "AEROS_VM_RAM resident_mib={}
+",
+                        resident / MIB
+                    ));
+                }
+                unsafe {
+                    write_u64(
+                        self.npt_pd[((gpa >> 30) & 3) as usize],
+                        ((gpa >> 21) & 0x1ff) * 8,
+                        host | 0b111 | (1 << 7),
+                    );
+                }
+            }
+            Some(host + gpa % PAGE_2M)
+        }
+
+        /// Like `backing`, but `None` for a piece the guest never touched
+        /// (which reads as zeros).
+        fn resident(&self, gpa: u64) -> Option<u64> {
+            if gpa >= self.ram_bytes {
+                return None;
+            }
+            match CHUNKS[(gpa / PAGE_2M) as usize].load(core::sync::atomic::Ordering::Acquire) {
+                0 => None,
+                host => Some(host + gpa % PAGE_2M),
+            }
+        }
+
+        /// `len` bytes at `gpa` as host runs, one per 2 MiB piece crossed.
+        fn backing_runs(&self, gpa: u64, len: u64) -> Option<[(u64, u32); BLK_PIECES]> {
+            let mut runs = [(0u64, 0u32); BLK_PIECES];
+            let mut count = 0;
+            let mut done = 0u64;
+            while done < len {
+                let at = gpa.checked_add(done)?;
+                let piece = (PAGE_2M - at % PAGE_2M).min(len - done);
+                if count == BLK_PIECES {
+                    return None;
+                }
+                runs[count] = (self.backing(at)?, piece as u32);
+                count += 1;
+                done += piece;
+            }
+            Some(runs)
+        }
+
+        fn read_guest(&self, gpa: u64, out: &mut [u8]) {
+            let mut done = 0usize;
+            while done < out.len() {
+                let at = gpa + done as u64;
+                let piece = ((PAGE_2M - at % PAGE_2M) as usize).min(out.len() - done);
+                match self.resident(at) {
+                    Some(host) => unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            host as *const u8,
+                            out.as_mut_ptr().add(done),
+                            piece,
+                        );
+                    },
+                    None => out[done..done + piece].fill(0),
+                }
+                done += piece;
+            }
+        }
+
         fn gread_u16(&self, gpa: u64) -> u16 {
             if !self.in_ram(gpa, 2) {
                 return 0;
             }
-            read_u16(self.ram, gpa)
+            self.resident(gpa).map_or(0, |host| read_u16(host, 0))
         }
 
         fn gread_u32(&self, gpa: u64) -> u32 {
             if !self.in_ram(gpa, 4) {
                 return 0;
             }
-            read_u32(self.ram, gpa)
+            self.resident(gpa).map_or(0, |host| read_u32(host, 0))
         }
 
         fn gread_u64(&self, gpa: u64) -> u64 {
             if !self.in_ram(gpa, 8) {
                 return 0;
             }
-            unsafe { read_u64(self.ram, gpa) }
+            self.resident(gpa).map_or(0, |host| unsafe { read_u64(host, 0) })
         }
 
         fn gwrite_u8(&mut self, gpa: u64, value: u8) {
             if self.in_ram(gpa, 1) {
-                unsafe { write_u8(self.ram, gpa, value) };
+                if let Some(host) = self.backing(gpa) {
+                    unsafe { write_u8(host, 0, value) };
+                }
             }
         }
 
         fn gwrite_u16(&mut self, gpa: u64, value: u16) {
             if self.in_ram(gpa, 2) {
-                unsafe { write_u16(self.ram, gpa, value) };
+                if let Some(host) = self.backing(gpa) {
+                    unsafe { write_u16(host, 0, value) };
+                }
             }
         }
 
         fn gwrite_u32(&mut self, gpa: u64, value: u32) {
             if self.in_ram(gpa, 4) {
-                unsafe { write_u32(self.ram, gpa, value) };
+                if let Some(host) = self.backing(gpa) {
+                    unsafe { write_u32(host, 0, value) };
+                }
             }
         }
 
@@ -4129,7 +4309,6 @@ mod linux {
             let parsed = self.virtio_parse_request(desc_table, head as u64, num);
             let (job, meta) = match parsed {
                 Some((req_type, sector, data_addr, data_len, data_write, status_addr)) => {
-                    let dest_phys = self.ram + data_addr;
                     let in_range = data_len != 0
                         && (data_len as u64).is_multiple_of(512)
                         && sector
@@ -4139,7 +4318,12 @@ mod linux {
                         && data_addr
                             .checked_add(data_len as u64)
                             .is_some_and(|end| end <= self.ram_bytes)
-                        && dest_phys.is_multiple_of(512);
+                        && data_addr.is_multiple_of(512);
+                    let pieces = if in_range {
+                        self.backing_runs(data_addr, data_len as u64)
+                    } else {
+                        None
+                    };
                     let write = req_type == VIRTIO_BLK_T_OUT;
                     let allowed = if write {
                         !data_write && sector.saturating_mul(512) >= DATA_START.load(Relaxed)
@@ -4149,9 +4333,8 @@ mod linux {
                     (
                         BlkJob {
                             sector,
-                            dest_phys,
-                            len: data_len,
-                            valid: allowed && in_range,
+                            pieces: pieces.unwrap_or([(0, 0); BLK_PIECES]),
+                            valid: allowed && pieces.is_some(),
                             write,
                         },
                         BlkMeta {
@@ -4165,8 +4348,7 @@ mod linux {
                 None => (
                     BlkJob {
                         sector: 0,
-                        dest_phys: 0,
-                        len: 0,
+                        pieces: [(0, 0); BLK_PIECES],
                         valid: false,
                         write: false,
                     },
@@ -4281,23 +4463,33 @@ mod linux {
             if end > self.rootfs_bytes || gpa_end > self.ram_bytes {
                 return false;
             }
-            let dest_phys = self.ram + dest_gpa;
-            if !dest_phys.is_multiple_of(512) {
+            if !dest_gpa.is_multiple_of(512) {
                 return false;
             }
-            if self.root_direct {
-                let mut done = 0u32;
-                let total = len / 512;
-                while done < total {
-                    let batch = (total - done).min(8192);
-                    if !root_read(sector + done as u64, batch, dest_phys + done as u64 * 512) {
-                        return false;
+            let Some(pieces) = self.backing_runs(dest_gpa, len as u64) else {
+                return false;
+            };
+            let mut offset = 0u64;
+            for &(phys, bytes) in pieces.iter().take_while(|piece| piece.1 != 0) {
+                if self.root_direct {
+                    let total = bytes / 512;
+                    let mut done = 0u32;
+                    while done < total {
+                        let batch = (total - done).min(8192);
+                        let lba = sector + offset / 512 + done as u64;
+                        if !root_read(lba, batch, phys + done as u64 * 512) {
+                            return false;
+                        }
+                        done += batch;
                     }
-                    done += batch;
+                } else if fat::load_root_file(ROOTFS_NAME, skip + offset, phys, bytes as u64)
+                    != Some(bytes as u64)
+                {
+                    return false;
                 }
-                return true;
+                offset += bytes as u64;
             }
-            fat::load_root_file(ROOTFS_NAME, skip, dest_phys, len as u64) == Some(len as u64)
+            true
         }
 
         /// A write into the disk's data area (never the read-only root).
@@ -4322,18 +4514,24 @@ mod linux {
             if end > self.rootfs_bytes || gpa_end > self.ram_bytes {
                 return false;
             }
-            let src_phys = self.ram + src_gpa;
-            if !src_phys.is_multiple_of(512) {
+            if !src_gpa.is_multiple_of(512) {
                 return false;
             }
-            let total = len / 512;
-            let mut done = 0u32;
-            while done < total {
-                let batch = (total - done).min(8192);
-                if !root_write(sector + done as u64, batch, src_phys + done as u64 * 512) {
-                    return false;
+            let Some(pieces) = self.backing_runs(src_gpa, len as u64) else {
+                return false;
+            };
+            let mut lba = sector;
+            for &(phys, bytes) in pieces.iter().take_while(|piece| piece.1 != 0) {
+                let total = bytes / 512;
+                let mut done = 0u32;
+                while done < total {
+                    let batch = (total - done).min(8192);
+                    if !root_write(lba, batch, phys + done as u64 * 512) {
+                        return false;
+                    }
+                    lba += batch as u64;
+                    done += batch;
                 }
-                done += batch;
             }
             true
         }

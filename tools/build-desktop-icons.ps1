@@ -14,7 +14,7 @@ $output = Join-Path $root "assets/desktop-icons.bin"
 $size = 64
 
 # Order must match kernel/src/desktop.rs's icon(index) lookup.
-$names = @("apps", "terminal", "files-dock", "browser", "notes", "trash", "files-grid", "feather", "gear", "qs-wifi", "qs-bluetooth", "qs-power", "qs-battery", "qs-airplane", "set-6", "set-7", "set-8", "set-9", "set-10", "set-11", "set-12", "fx-home", "fx-recents", "fx-desktop", "fx-documents", "fx-folder", "fx-pc", "fx-drive")
+$names = @("apps", "terminal", "files-dock", "browser", "notes", "trash", "files-grid", "feather", "gear", "qs-wifi", "qs-bluetooth", "qs-power", "qs-battery", "qs-airplane", "set-6", "set-7", "set-8", "set-9", "set-10", "set-11", "set-12", "fx-home", "fx-recents", "fx-desktop", "fx-documents", "fx-folder", "fx-pc", "fx-drive", "trash-full", "store", "parcel", "passwords", "linux-tux")
 
 if ((Test-Path -LiteralPath $output) -and -not $Force) {
     $expected = $names.Count * $size * $size * 4
@@ -27,6 +27,8 @@ if ((Test-Path -LiteralPath $output) -and -not $Force) {
 $bytes = New-Object byte[] ($names.Count * $size * $size * 4)
 for ($index = 0; $index -lt $names.Count; $index++) {
     $png = Join-Path $srcDir "$($names[$index]).png"
+    # Art not added yet: a blank tile, and the kernel draws its own glyph.
+    if (-not (Test-Path -LiteralPath $png)) { continue }
     $source = [System.Drawing.Image]::FromFile($png)
     $scale = [Math]::Min($size / $source.Width, $size / $source.Height)
     $drawWidth = [Math]::Round($source.Width * $scale)

@@ -169,7 +169,7 @@ use core::panic::PanicInfo;
 
 extern crate alloc;
 
-/// Routes `alloc` (used by the avatar engine) to the kernel heap.
+/// Routes `alloc` to the kernel heap.
 struct KernelAllocator;
 
 unsafe impl core::alloc::GlobalAlloc for KernelAllocator {
@@ -4541,6 +4541,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     desktop::install_hardware_cursor(&mut frames);
 
     memory::install_primary(frames);
+    svm::linux_release_early();
     #[cfg(feature = "boot-test")]
     image::self_test();
     #[cfg(feature = "boot-test")]

@@ -668,6 +668,22 @@ pub fn install_primary(allocator: FrameAllocator) {
     *PRIMARY_FRAMES.lock() = Some(allocator);
 }
 
+pub fn primary_release(address: u64, pages: u64) -> bool {
+    PRIMARY_FRAMES
+        .lock()
+        .as_mut()
+        .is_some_and(|frames| frames.release_contiguous(address, pages))
+}
+
+/// Physical pages from the main allocator (`None` before it is installed).
+pub fn primary_allocate(pages: u64, alignment_pages: u64) -> Option<u64> {
+    PRIMARY_FRAMES
+        .lock()
+        .as_mut()?
+        .allocate_contiguous(pages, alignment_pages)
+        .map(|frame| frame.address())
+}
+
 /// A run of physical pages (identity-mapped) freed when dropped. Comes from
 /// the primary allocator when installed, else from the global demand pool.
 pub struct PageBuffer {

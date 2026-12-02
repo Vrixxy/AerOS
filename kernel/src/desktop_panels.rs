@@ -282,7 +282,7 @@ fn draw_power_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, 
         let lit = if focused { 1_000 } else { hover_amount(6, 20 + row) };
         if lit > 0 {
             painter.fill_rounded_rect(
-                layout.rect(bounds),
+                layout.rect(pressed_rect(bounds, 6, 20 + row)),
                 layout.radii(CornerRadii::all(bounds.height / 2)),
                 Rgba::new(69, 155, 248, (lit * 255 / 1_000) as u8),
             );

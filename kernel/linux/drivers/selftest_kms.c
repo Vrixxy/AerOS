@@ -25,6 +25,8 @@
 #include <drm/drm_modeset_helper_vtables.h>
 #include <drm/drm_modeset_lock.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_file.h>
+#include <drm/drm_ioctl.h>
 #include <linux/iosys-map.h>
 #include <aeros/ops.h>
 
@@ -299,7 +301,17 @@ static const struct drm_framebuffer_funcs fb_funcs = {
 	.destroy = drm_gem_fb_destroy,
 };
 
+/* Enough for the /dev/dri bridge test (tools/mesa/drmtest.c) to open the device. */
+static const struct file_operations fops = {
+	.owner = THIS_MODULE,
+	.fop_flags = FOP_UNSIGNED_OFFSET,
+	.open = drm_open,
+	.release = drm_release,
+	.unlocked_ioctl = drm_ioctl,
+};
+
 static const struct drm_driver driver = {
+	.fops = &fops,
 	.driver_features = DRIVER_GEM | DRIVER_MODESET | DRIVER_ATOMIC,
 	.dumb_create = dumb_create,
 	.name = "aeros-kms-test",

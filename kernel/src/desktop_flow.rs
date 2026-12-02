@@ -399,13 +399,7 @@ pub(super) fn draw_credentials(
     let shake = if state.setup_error.is_empty() {
         0
     } else {
-        let age = now.saturating_sub(state.setup_error_ns).min(420_000_000);
-        ((420_000_000 - age) / 30_000_000) as i32
-            * if (age / 45_000_000).is_multiple_of(2) {
-                1
-            } else {
-                -1
-            }
+        motion::shake(progress_of(now, state.setup_error_ns, 420_000_000))
     };
     centered_text(
         painter,

@@ -14,8 +14,6 @@ use crate::serial;
 use crate::shell;
 use crate::vfs;
 
-#[path = "desktop_avatar.rs"]
-mod avatarui;
 #[path = "desktop_files.rs"]
 mod files_ui;
 #[path = "desktop_flow.rs"]
@@ -66,6 +64,11 @@ const DESKTOP_ICON_SIZE: usize = 64;
 fn desktop_icon(index: usize) -> &'static [u8] {
     let bytes = DESKTOP_ICON_SIZE * DESKTOP_ICON_SIZE * 4;
     &DESKTOP_ICONS[index * bytes..(index + 1) * bytes]
+}
+
+/// A tile whose art has not been added yet (fully transparent).
+fn icon_blank(index: usize) -> bool {
+    desktop_icon(index).iter().skip(3).step_by(4).all(|&alpha| alpha == 0)
 }
 const MAX_URL: usize = 128;
 const MAX_PATH: usize = 96;
@@ -298,7 +301,22 @@ fn move_to_trash(path: &str, name: &str) -> Result<(), vfs::VfsError> {
     let _ = vfs::create_directory(trash_directory(), 0o777);
     let given = move_unique(path, trash_directory(), name)?;
     set_trash_origin(given.as_str(), Some(path));
+    TRASH_STATE.store(2, core::sync::atomic::Ordering::Relaxed);
     Ok(())
+}
+
+/// Whether the Trash holds anything (0 = not looked yet, 1 = empty, 2 = full),
+/// for the dock icon.
+static TRASH_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+fn trash_has_items() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    if TRASH_STATE.load(Relaxed) == 0 {
+        let mut probe = [DirEntryRow::EMPTY; 1];
+        let (count, overflow) = list_directory(trash_directory(), &mut probe);
+        TRASH_STATE.store(if count > 0 || overflow { 2 } else { 1 }, Relaxed);
+    }
+    TRASH_STATE.load(Relaxed) == 2
 }
 
 fn notes_directory() -> &'static str {
@@ -488,7 +506,7 @@ const DOCK_NAMES: [&str; 9] = [
 /// The `draw_icon` kind each dock slot shows.
 const DOCK_KINDS: [usize; 9] = [0, 1, 2, 3, 4, 5, 8, 9, 6];
 /// The launcher's built-in apps: name and `draw_icon` kind.
-const LAUNCHER_BUILTINS: [(&str, usize); 9] = [
+const LAUNCHER_BUILTINS: [(&str, usize); 8] = [
     ("Terminal", 1),
     ("Files", 7),
     ("Browser", 4),
@@ -497,7 +515,6 @@ const LAUNCHER_BUILTINS: [(&str, usize); 9] = [
     ("Store", 8),
     ("Trash", 6),
     ("Linux desktop", 9),
-    ("Avatar", 10),
 ];
 
 /// The four full-screen buffers (the composed desktop, its shadow copy, the
@@ -663,7 +680,6 @@ enum DesktopApp {
     Terminal,
     Linux,
     Store,
-    Avatar,
 }
 
 impl DesktopApp {
@@ -678,7 +694,6 @@ impl DesktopApp {
             Self::Trash => "trash",
             Self::Terminal => "terminal",
             Self::Store => "store",
-            Self::Avatar => "avatar",
         }
     }
 }
@@ -1493,6 +1508,10 @@ struct DesktopState {
     overlay_motion: motion::Motion,
     app_closing: DesktopApp,
     app_close_at_ns: u64,
+    /// Where a maximize or restore glides from (zero width: from the dock).
+    window_morph_from: Rect,
+    /// When the current app was launched (a maximize does not change it).
+    window_launch_at_ns: u64,
     files_path: shell::Text<256>,
     files_entries: [DirEntryRow; FILES_MAX_ENTRIES],
     files_entry_count: usize,
@@ -1738,6 +1757,8 @@ impl DesktopState {
             overlay_motion: motion::Motion::at(0),
             app_closing: DesktopApp::None,
             app_close_at_ns: 0,
+            window_morph_from: Rect::new(0, 0, 0, 0),
+            window_launch_at_ns: 0,
             files_path: shell::Text::new(),
             files_entries: [DirEntryRow::EMPTY; FILES_MAX_ENTRIES],
             files_entry_count: 0,
@@ -1776,8 +1797,9 @@ impl DesktopState {
         } else {
             self.app as u8 + 1
         };
-        MAXIMIZED_APP.store(next, Ordering::Relaxed);
         let now = crate::time::monotonic_nanoseconds();
+        self.window_morph_from = window_morph_layout_rect(self, now);
+        MAXIMIZED_APP.store(next, Ordering::Relaxed);
         self.window_open_at_ns = now;
         self.motion_until_ns = self.motion_until_ns.max(now.saturating_add(WINDOW_MORPH_NS));
     }
@@ -1794,7 +1816,9 @@ impl DesktopState {
         }
         if target != DesktopApp::None && self.app != target {
             let now = crate::time::monotonic_nanoseconds();
+            self.window_morph_from = Rect::new(0, 0, 0, 0);
             self.window_open_at_ns = now;
+            self.window_launch_at_ns = now;
             self.motion_until_ns = self.motion_until_ns.max(now.saturating_add(WINDOW_MORPH_NS));
         }
         if target == DesktopApp::None && self.app != DesktopApp::None {
@@ -2600,7 +2624,6 @@ impl DesktopState {
             5 => self.open_store(),
             6 => self.open_trash(),
             7 => self.open_linux_desktop(),
-            8 => self.open_avatar(),
             _ => {
                 if crate::store::get().launch(index - LAUNCHER_BUILTINS.len()) {
                     self.show_linux_apps();
@@ -2823,9 +2846,6 @@ impl DesktopState {
                     }
                 }
             }
-        }
-        if let Some(action) = self.avatar_click(point) {
-            return action;
         }
         if self.app == DesktopApp::Trash && self.overlay == Overlay::None {
             let base = window_base_rect(DesktopApp::Trash);
@@ -3566,6 +3586,10 @@ impl DesktopState {
         let (count, overflow) = list_directory(trash_directory(), &mut self.trash_entries);
         self.trash_entry_count = count;
         self.trash_overflow = overflow;
+        TRASH_STATE.store(
+            if count > 0 || overflow { 2 } else { 1 },
+            core::sync::atomic::Ordering::Relaxed,
+        );
         if self.trash_selected >= count {
             self.trash_selected = usize::MAX;
         }
@@ -4190,6 +4214,8 @@ impl DesktopState {
     }
 
     fn terminal_push_line(&mut self, text: &str) {
+        #[cfg(feature = "screen-log")]
+        serial::format(format_args!("AEROS_TERMINAL {text}\n"));
         let bytes = text.as_bytes();
         let take = bytes.len().min(SHELL_LINE_MAX);
         if self.terminal_line_count == SHELL_HISTORY_LINES {
@@ -6000,6 +6026,9 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 }
             }
         }
+        if pointer.left != pointer_down {
+            redraw |= track_press(pointer.left);
+        }
         pointer_down = pointer.left;
         let over_linux =
             seam_over || forward_pointer_to_linux(frame, &state, &pointer, &mut guest_ptr);
@@ -6020,9 +6049,6 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         } else if wheel != 0 && state.app == DesktopApp::Browser && state.overlay == Overlay::None {
             crate::web::get().scroll_by(wheel * 3, BROWSER_VISIBLE_LINES);
             redraw = true;
-        } else if wheel != 0 && state.app == DesktopApp::Avatar && state.overlay == Overlay::None {
-            let logical = Layout::new(frame).to_logical(Point::new(pointer.x, pointer.y));
-            redraw |= state.avatar_wheel(logical, -wheel);
         }
         if over_linux != guest_ptr.over {
             cursor.erase(frame);
@@ -8211,14 +8237,49 @@ fn hover_amount(kind: u32, index: usize) -> i32 {
     .clamp(0, 1_000)
 }
 
-/// A soft white wash over `bounds` (logical) as it is hovered.
+/// The element the pointer went down on (same ids as `HOVER_ID`), 0 when up.
+static PRESSED_ID: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Records the left button going down or up; true when that changes a press.
+fn track_press(down: bool) -> bool {
+    let id = if down { HOVER_ID.load(Ordering::Relaxed) } else { 0 };
+    PRESSED_ID.swap(id, Ordering::Relaxed) != id
+}
+
+/// How far element `kind`/`index` is pushed in, 0..=1000: in fast while the
+/// button is held, back out on a soft spring (a little past 0 on release).
+fn press_amount(kind: u32, index: usize) -> i32 {
+    let id = kind << 16 | index as u32 + 1;
+    let pressed = PRESSED_ID.load(Ordering::Relaxed) == id;
+    if !pressed && HOVER_ID.load(Ordering::Relaxed) != id && HOVER_PREV.load(Ordering::Relaxed) != id {
+        return 0;
+    }
+    motion::tween(
+        motion::tween_key(21, id),
+        if pressed { 1_000 } else { 0 },
+        if pressed { motion::PRESS_IN } else { motion::PRESS_OUT },
+        crate::time::monotonic_nanoseconds(),
+    )
+    .clamp(-150, 1_000)
+}
+
+/// `bounds` pulled in by a press (up to 2 px a side) and eased back out.
+fn pressed_rect(bounds: Rect, kind: u32, index: usize) -> Rect {
+    let inset = press_amount(kind, index) * 2 / 1_000;
+    Rect::new(bounds.x + inset, bounds.y + inset, bounds.width - inset * 2, bounds.height - inset * 2)
+}
+
+/// A soft white wash over `bounds` (logical) as it is hovered; pressing
+/// pushes it in and deepens it.
 fn hover_glow(painter: &mut Painter<'_>, layout: Layout, kind: u32, index: usize, bounds: Rect, radius: i32, alpha: i32) {
     let amount = hover_amount(kind, index);
-    if amount > 0 {
+    let press = press_amount(kind, index).max(0);
+    if amount > 0 || press > 0 {
+        let alpha = alpha * amount.max(press) / 1_000 + alpha * press / 2_000;
         painter.fill_rounded_rect(
-            layout.rect(bounds),
+            layout.rect(pressed_rect(bounds, kind, index)),
             layout.radii(CornerRadii::all(radius)),
-            Rgba::new(255, 255, 255, (alpha * amount / 1_000) as u8),
+            Rgba::new(255, 255, 255, alpha.min(255) as u8),
         );
     }
 }
@@ -8410,9 +8471,9 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         let card = layout.rect(LOGIN_CARD);
         Some(Rect::new(card.x, 0, card.width, frame.height() as i32))
     } else if opening {
-        Some(layout.rect(window_motion_bounds(state.app)))
+        Some(layout.rect(window_motion_bounds(state.app, state.window_morph_from)))
     } else if window_closing {
-        Some(layout.rect(window_motion_bounds(state.app_closing)))
+        Some(layout.rect(window_motion_bounds(state.app_closing, Rect::new(0, 0, 0, 0))))
     } else if sliding_overlay == Some(Overlay::Quick) {
         // The spring overshoots to 1.2x around the gear, so clear that much.
         let p = panels::QUICK_PANEL;
@@ -8862,9 +8923,13 @@ fn window_origin(app: DesktopApp, base: Rect) -> Rect {
 }
 
 /// Everything a window covers while it morphs to or from its origin.
-fn window_motion_bounds(app: DesktopApp) -> Rect {
+fn window_motion_bounds(app: DesktopApp, morph_from: Rect) -> Rect {
     let base = window_base_rect(app);
-    let from = window_origin(app, base);
+    let from = if morph_from.width > 0 {
+        morph_from
+    } else {
+        window_origin(app, base)
+    };
     let x = base.x.min(from.x) - 12;
     let y = base.y.min(from.y) - 12;
     Rect::new(
@@ -8889,13 +8954,20 @@ fn window_morph_layout(layout: Layout, state: &DesktopState, now_ns: u64, closin
         return layout;
     }
     let progress = progress_of(now_ns, at, WINDOW_MORPH_NS);
+    let resizing = !closing && state.window_morph_from.width > 0;
     let t = if closing {
         1000 - motion::spring_curve(progress, 1_000)
+    } else if resizing {
+        motion::spring_curve(progress, 880)
     } else {
         motion::spring_curve(progress, 720)
     };
     let base = window_base_rect(state.app);
-    let from = window_origin(app, base);
+    let from = if resizing {
+        state.window_morph_from
+    } else {
+        window_origin(app, base)
+    };
     let x = lerp_i32(from.x, base.x, t);
     let y = lerp_i32(from.y, base.y, t);
     let width = lerp_i32(from.width, base.width, t).max(4);
@@ -8907,6 +8979,28 @@ fn window_morph_layout(layout: Layout, state: &DesktopState, now_ns: u64, closin
             layout.offset.y + layout.scale.logical(y) - scale.logical(base.y),
         ),
     }
+}
+
+/// Where the open window is on screen at `now_ns`, mid-morph included, so a
+/// maximize pressed during a launch starts from where the window really is.
+fn window_morph_layout_rect(state: &DesktopState, now_ns: u64) -> Rect {
+    let base = window_base_rect(state.app);
+    let at = state.window_open_at_ns;
+    if at == 0 || now_ns.saturating_sub(at) >= WINDOW_MORPH_NS {
+        return base;
+    }
+    let progress = progress_of(now_ns, at, WINDOW_MORPH_NS);
+    let (from, t) = if state.window_morph_from.width > 0 {
+        (state.window_morph_from, motion::spring_curve(progress, 880))
+    } else {
+        (window_origin(state.app, base), motion::spring_curve(progress, 720))
+    };
+    Rect::new(
+        lerp_i32(from.x, base.x, t),
+        lerp_i32(from.y, base.y, t),
+        lerp_i32(from.width, base.width, t).max(4),
+        lerp_i32(from.height, base.height, t).max(4),
+    )
 }
 
 fn window_open_scale(base: Rect, opened_at_ns: u64, now_ns: u64) -> Rect {
@@ -9066,9 +9160,9 @@ fn draw_dock(
         };
         if opens != DesktopApp::None
             && state.app == opens
-            && now_ns.saturating_sub(state.window_open_at_ns) < 620_000_000
+            && now_ns.saturating_sub(state.window_launch_at_ns) < 620_000_000
         {
-            let p = progress_of(now_ns, state.window_open_at_ns, 620_000_000) as u64;
+            let p = progress_of(now_ns, state.window_launch_at_ns, 620_000_000) as u64;
             fall_offset -=
                 (wave_milli(p * 3 / 2 + 500).abs() * (1000 - p as i32) / 1000) * 14 / 1000;
         }
@@ -9360,11 +9454,13 @@ fn draw_icon(painter: &mut Painter<'_>, layout: Layout, kind: usize, bounds: Rec
         3 => Some(2),
         4 => Some(3),
         5 => Some(4),
-        6 => Some(5),
+        6 => Some(if trash_has_items() { 28 } else { 5 }),
         7 => Some(6),
+        8 => Some(29),
+        9 => Some(32),
         _ => None,
     };
-    if let Some(index) = icon_index {
+    if let Some(index) = icon_index.filter(|&index| !icon_blank(index)) {
         // Inset so the art sits inside its glass tile with breathing room,
         // like the drawn glyphs below, instead of filling it edge to edge.
         let margin = bounds.width * 3 / 20;
@@ -9411,19 +9507,6 @@ fn draw_icon(painter: &mut Painter<'_>, layout: Layout, kind: usize, bounds: Rec
                 part(-3, -6, 6, 3),
                 layout.radii(CornerRadii::all(1)),
                 Rgba::opaque(245, 170, 30),
-            );
-            return;
-        }
-        10 => {
-            painter.fill_rounded_rect(
-                part(-6, -12, 12, 12),
-                layout.radii(CornerRadii::all(6)),
-                ink,
-            );
-            painter.fill_rounded_rect(
-                part(-11, 3, 22, 10),
-                layout.radii(CornerRadii::new(10, 10, 3, 3)),
-                ink,
             );
             return;
         }
@@ -9475,7 +9558,7 @@ static SCREEN_LIMIT_MINUTES: core::sync::atomic::AtomicU64 = core::sync::atomic:
 static SCREEN_LIMIT_WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const SCREEN_ACTIVE_NS: u64 = 300_000_000_000;
 
-const SCREEN_TIME_APPS: [(DesktopApp, &str); 9] = [
+const SCREEN_TIME_APPS: [(DesktopApp, &str); 8] = [
     (DesktopApp::Browser, "Browser"),
     (DesktopApp::Settings, "Settings"),
     (DesktopApp::Files, "Files"),
@@ -9484,7 +9567,6 @@ const SCREEN_TIME_APPS: [(DesktopApp, &str); 9] = [
     (DesktopApp::Terminal, "Terminal"),
     (DesktopApp::Linux, "Linux"),
     (DesktopApp::Store, "Store"),
-    (DesktopApp::Avatar, "Avatar"),
 ];
 
 /// Counts `elapsed` towards the app in front, and reminds once when the
@@ -9810,7 +9892,6 @@ fn window_base_rect(app: DesktopApp) -> Rect {
         // 602x320 of content: the guest screen is scaled down to fit.
         DesktopApp::Linux => Rect::new(65, 10, 622, 364),
         DesktopApp::Store => Rect::new(80, 18, 592, 346),
-        DesktopApp::Avatar => Rect::new(106, 16, 540, 348),
         DesktopApp::Settings => Rect::new(91, 29, 570, 330),
         _ => Rect::new(113, 32, 531, 303),
     }
@@ -10063,7 +10144,6 @@ fn draw_window(
             DesktopApp::Terminal => "",
             DesktopApp::Linux => "Linux",
             DesktopApp::Store => "App Store",
-            DesktopApp::Avatar => "Avatar",
             DesktopApp::None => "AerOS",
         },
         13,
@@ -10084,10 +10164,6 @@ fn draw_window(
     let layout = shift_layout_y(layout, (1_000 - entering) * 9 / 1_000);
     if state.app == DesktopApp::Store {
         draw_store(painter, layout, ui_font, mono_font, state);
-        return captured;
-    }
-    if state.app == DesktopApp::Avatar {
-        avatarui::draw_avatar(painter, layout, ui_font, outer);
         return captured;
     }
     if state.app == DesktopApp::Settings {
@@ -11544,7 +11620,7 @@ fn draw_store(
             & 0xffff;
     let arriving = motion::entrance(
         motion::tween_key(8, 0),
-        view ^ _state.window_open_at_ns as i32,
+        view ^ _state.window_launch_at_ns as i32,
         crate::time::monotonic_nanoseconds(),
     );
     for slot in 0..GRID_COLUMNS * GRID_ROWS {
@@ -11560,7 +11636,7 @@ fn draw_store(
         let mut cell = store_cell_rect(base, column, row);
         cell.y += (1_000 - shown) * 14 / 1_000;
         let lift = hover_amount(5, slot);
-        cell.y -= lift * 3 / 1_000;
+        cell.y -= lift * 3 / 1_000 - press_amount(5, slot) * 3 / 1_000;
         if lift > 0 {
             painter.fill_rounded_rect(
                 layout.rect(cell),
@@ -12206,7 +12282,7 @@ fn draw_files(
         .as_str()
         .bytes()
         .fold(0x811c_9dc5u32, |hash, byte| (hash ^ byte as u32).wrapping_mul(0x0100_0193));
-    let arriving = motion::entrance(motion::tween_key(6, 0), folder as i32 ^ state.window_open_at_ns as i32, now);
+    let arriving = motion::entrance(motion::tween_key(6, 0), folder as i32 ^ state.window_launch_at_ns as i32, now);
     if state.files_selected < state.files_entry_count {
         let target = layout.rect(files_cell(parts.grid, state.files_selected));
         let x = motion::tween(motion::tween_key(7, 0), target.x, motion::QUICK, now);
@@ -12531,7 +12607,7 @@ fn draw_notes(
     let now = crate::time::monotonic_nanoseconds();
     let arriving = motion::entrance(
         motion::tween_key(10, 0),
-        state.notes_mode as i32 ^ state.window_open_at_ns as i32,
+        state.notes_mode as i32 ^ state.window_launch_at_ns as i32,
         now,
     );
     if state.notes_selected < state.notes_entry_count {
@@ -12695,7 +12771,7 @@ fn draw_trash(
     painter.set_clip(list_clip);
     let arriving = motion::entrance(
         motion::tween_key(13, 0),
-        state.trash_entry_count as i32 ^ state.window_open_at_ns as i32,
+        state.trash_entry_count as i32 ^ state.window_launch_at_ns as i32,
         crate::time::monotonic_nanoseconds(),
     );
     for index in 0..state.trash_entry_count {
@@ -15873,8 +15949,7 @@ fn draw_signin(
     let error_active = now_ns < state.login_error_until_ns;
     let error_started = state.login_error_until_ns.saturating_sub(LOGIN_ERROR_NS);
     let shake = if error_active && now_ns.saturating_sub(error_started) < 520_000_000 {
-        let p = progress_of(now_ns, error_started, 520_000_000) as i64;
-        (wave_milli((p * 4) as u64) as i64 * 13 * (1000 - p) / 1_000_000) as i32
+        motion::shake(progress_of(now_ns, error_started, 520_000_000))
     } else {
         0
     };

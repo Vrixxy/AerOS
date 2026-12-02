@@ -27,8 +27,25 @@ C++; MIT licence) is loaded by each app and talks to amdgpu through
    lld (`tools/mesa/ld.lld`, `-fuse-ld=lld -B<dir>`; Mesa is now configured
    with -mtls-dialect=gnu). The static vkprobe links (ET_DYN, no
    interpreter) but segfaults at start in WSL, while a static-PIE hello
-   world linked the same way runs: next is finding the crash (gdb is not
-   installed; the user must apt install it).
+   world linked the same way runs (gdb is not installed; the user must apt
+   install it). The glibc route is dropped. **musl works**: Zig 0.17.0
+   (`~/aeros-mesa/zig-x86_64-linux-0.17.0`) compiles Mesa as static musl
+   code with `tools/mesa/musl-cross.ini` (build dir `~/aeros-mesa/build-musl`,
+   same options plus `--force-fallback-for=libdrm,zlib,expat`; only the
+   unused libvulkan_radeon.so link fails, on the version script), and
+   `tools/mesa/build-vkprobe-musl.sh` links vkprobe as static-PIE
+   (`-static -fPIE -pie`; Zig's `-static-pie` makes ET_EXEC, which AerOS
+   would send to the guest). In WSL it prints `vkCreateInstance 0` and 0
+   devices, as expected without an amdgpu node.
+   Steps 2 and 3 work in the VM (2026-12-02):
+   `kernel/linux/lib/drm_bridge.c`, `report->drm_*` in ops.h (version 9),
+   `DEVICE_DRM` in syscall.rs, and procfs.rs's `refresh_drm`, which fills
+   `/dev/dri` and the `/sys/dev/char/226:N/device` files libdrm's
+   drmGetDevices2 reads. `/bin/drmtest` (tools/mesa/drmtest.c) opened
+   /dev/dri/card0 (the KMS self-test device), DRM_IOCTL_VERSION returned
+   "aeros-kms-test 1.0.0" through the real DRM core, and bad and nested bad
+   pointers gave EFAULT. Next: mmap of GEM buffers (step 4), fences, then
+   vkprobe against amdgpu on the laptop.
 2. **`/dev/dri/renderD128` in AerOS**: a new device kind in
    `kernel/src/syscall.rs` (next to `DEVICE_PTMX`, see `device_kind`,
    `install_device`), whose open creates a `drm_file` on amdgpu's render

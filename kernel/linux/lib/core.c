@@ -126,6 +126,10 @@ int aeros_gpu_present(unsigned long long source, unsigned int stride, unsigned i
 		      unsigned int height);
 int aeros_display_cursor_image(const unsigned int *argb, unsigned int size);
 int aeros_display_cursor_move(int x, int y, int visible);
+int aeros_drm_open(unsigned int minor);
+long aeros_drm_ioctl(int handle, unsigned int cmd, unsigned long arg);
+int aeros_drm_close(int handle);
+int aeros_drm_minors(struct aeros_drm_minor *out, int max);
 
 int aeros_linux_entry(const struct aeros_ops *ops, struct aeros_linux_report *report)
 {
@@ -142,6 +146,10 @@ int aeros_linux_entry(const struct aeros_ops *ops, struct aeros_linux_report *re
 	report->gpu_present = aeros_gpu_present;
 	report->cursor_image = aeros_display_cursor_image;
 	report->cursor_move = aeros_display_cursor_move;
+	report->drm_open = aeros_drm_open;
+	report->drm_ioctl = aeros_drm_ioctl;
+	report->drm_close = aeros_drm_close;
+	report->drm_minors = aeros_drm_minors;
 	aeros_amdgpu_enabled = ops->options() & 1;
 	/* The display core (which takes the screen over) only with AMDGPU.DC. */
 	amdgpu_dc = ops->options() & 2 ? -1 : 0;

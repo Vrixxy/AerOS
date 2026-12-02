@@ -25,10 +25,17 @@ pub static LD_SO: &[u8] = include_bytes!("../../assets/userspace/lib/ld-linux-x8
 pub static LIBC: &[u8] = include_bytes!("../../assets/userspace/lib/libc.so.6");
 /// A glibc test program using threads, signals, sockets, dlopen and more.
 pub static DYNTEST: &[u8] = include_bytes!("../../assets/userspace/dyntest");
+/// tools/mesa/drmtest.c: checks /dev/dri and its /sys files.
+pub static DRMTEST: &[u8] = include_bytes!("../../assets/userspace/drmtest");
 pub static RELEASE: &[u8] = b"AerOS 0.1.0 x86_64\n";
 
-pub fn entries() -> [InitramfsEntry; 19] {
+pub fn entries() -> [InitramfsEntry; 20] {
     [
+        InitramfsEntry {
+            path: "/bin/drmtest",
+            data: DRMTEST,
+            mode: 0o555,
+        },
         InitramfsEntry {
             path: "/bin/init",
             data: &INIT_ELF,

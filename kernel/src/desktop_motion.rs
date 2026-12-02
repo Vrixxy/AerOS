@@ -218,3 +218,56 @@ pub(super) fn stagger(progress: i32, index: usize) -> i32 {
 pub(super) fn hold(until_ns: u64) {
     TWEENS_UNTIL_NS.fetch_max(until_ns, core::sync::atomic::Ordering::Relaxed);
 }
+
+// The animation pack: one shared motion per kind of moment, so every app and
+// component reacts the same way. Opening things use `super::ease_out_back_milli`
+// (spring, small overshoot), closing things `super::ease_out_milli` (no bounce),
+// lists `entrance` + `stagger`, selections `tween`, hover `super::hover_amount`.
+
+/// Pressing in: fast and firm. Letting go springs back with a slight swell.
+pub(super) const PRESS_IN: Spring = Spring {
+    stiffness: 1_400,
+    damping: 70,
+};
+pub(super) const PRESS_OUT: Spring = Spring {
+    stiffness: 520,
+    damping: 24,
+};
+
+/// Sideways offset in px for "that was wrong" (a refused password, a bad
+/// entry) at `progress` (0..=1000) of the shake: three swings dying away.
+pub(super) fn shake(progress: u32) -> i32 {
+    let p = progress.min(1_000) as i64;
+    let decay = (1_000 - p) * (1_000 - p) / 1_000;
+    (super::wave_milli(p as u64 * 3 + 750) as i64 * 12 * decay / 1_000_000) as i32
+}
+
+/// Page switches: when `index` drawn under `key` changes, the new content
+/// comes in from the side it lies on (+1000 = from after, -1000 = from
+/// before) and settles at 0.
+pub(super) fn slide(key: u64, index: i32, now_ns: u64) -> i32 {
+    let mut table = TWEENS.lock();
+    let key = key ^ 0x4000_0000_0000_0000;
+    if let Some(entry) = table.iter_mut().find(|entry| entry.used_ns != 0 && entry.key == key) {
+        if entry.target != index {
+            let from = if index > entry.target { 1_000 } else { -1_000 };
+            entry.target = index;
+            entry.motion = Motion::at(from);
+            entry.motion.aim(0, QUICK, now_ns);
+        }
+        entry.used_ns = now_ns.max(1);
+        if !entry.motion.settled(now_ns) {
+            TWEENS_UNTIL_NS.fetch_max(now_ns + 400_000_000, core::sync::atomic::Ordering::Relaxed);
+        }
+        return entry.motion.value(now_ns).clamp(-1_100, 1_100);
+    }
+    if let Some(slot) = table.iter_mut().min_by_key(|entry| entry.used_ns) {
+        *slot = Tween {
+            key,
+            target: index,
+            motion: Motion::at(0),
+            used_ns: now_ns.max(1),
+        };
+    }
+    0
+}

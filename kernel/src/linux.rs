@@ -12,7 +12,7 @@ use crate::serial;
 
 static MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/aeros-linux.elf"));
 
-const OPS_VERSION: usize = 8;
+const OPS_VERSION: usize = 9;
 const MAX_DMA_BUFFERS: usize = 256;
 const LOG_BYTES: usize = 128 * 1024;
 const MAX_DEVICES: usize = 64;
@@ -43,6 +43,7 @@ struct LinuxOps {
     unmap_pages: extern "sysv64" fn(*mut u8),
     screen_size: extern "sysv64" fn(*mut u32, *mut u32),
     display: extern "sysv64" fn(*mut u8, u32, u32, u32) -> i32,
+    user_copy: extern "sysv64" fn(*mut u8, *const u8, usize, i32) -> i32,
 }
 
 #[repr(C)]
@@ -79,6 +80,49 @@ pub struct Report {
     gpu_present: Option<extern "sysv64" fn(u64, u32, u32, u32) -> i32>,
     cursor_image: Option<extern "sysv64" fn(*const u32, u32) -> i32>,
     cursor_move: Option<extern "sysv64" fn(i32, i32, i32) -> i32>,
+    drm_open: Option<extern "sysv64" fn(u32) -> i32>,
+    drm_ioctl: Option<extern "sysv64" fn(i32, u32, u64) -> i64>,
+    drm_close: Option<extern "sysv64" fn(i32) -> i32>,
+    drm_minors: Option<extern "sysv64" fn(*mut DrmMinor, i32) -> i32>,
+}
+
+/// One registered DRM minor (lib/drm_bridge.c `aeros_drm_minor`): type 0 is
+/// a primary node (cardN), 2 a render node (renderD128+N).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DrmMinor {
+    pub minor: u32,
+    pub kind: u32,
+    pub pci: u32,
+    pub bus: u32,
+    pub devfn: u32,
+    pub vendor: u16,
+    pub device: u16,
+    pub subsystem_vendor: u16,
+    pub subsystem_device: u16,
+    pub revision: u32,
+    pub driver: [u8; 32],
+}
+
+impl DrmMinor {
+    pub const EMPTY: Self = Self {
+        minor: 0,
+        kind: 0,
+        pci: 0,
+        bus: 0,
+        devfn: 0,
+        vendor: 0,
+        device: 0,
+        subsystem_vendor: 0,
+        subsystem_device: 0,
+        revision: 0,
+        driver: [0; 32],
+    };
+
+    pub fn driver_name(&self) -> &str {
+        let end = self.driver.iter().position(|&b| b == 0).unwrap_or(self.driver.len());
+        core::str::from_utf8(&self.driver[..end]).unwrap_or("")
+    }
 }
 
 /// One glass job for the GPU (kernel/linux/gpu/glass.c's `glass_args`):
@@ -141,7 +185,7 @@ pub fn gpu_glass_buffers() -> Option<(&'static mut [u32], &'static mut [u32])> {
     let buffers: extern "sysv64" fn(*mut *mut u32, *mut *mut u32) -> u32 =
         unsafe { core::mem::transmute(address) };
     let (mut source, mut result) = (core::ptr::null_mut(), core::ptr::null_mut());
-    let pixels = buffers(&mut source, &mut result) as usize;
+    let pixels = locked(|| buffers(&mut source, &mut result)) as usize;
     if pixels == 0 || source.is_null() || result.is_null() {
         GPU_GLASS_BUFFERS.store(0, core::sync::atomic::Ordering::Release);
         return None;
@@ -154,6 +198,100 @@ pub fn gpu_glass_buffers() -> Option<(&'static mut [u32], &'static mut [u32])> {
             core::slice::from_raw_parts_mut(result, pixels),
         )
     })
+}
+
+/// Held around every call into the module: its C code assumes one caller at
+/// a time (no locks of its own), and program ioctls arrive from any core.
+static ENTRY: crate::sync::TicketLock<()> = crate::sync::TicketLock::new(());
+
+fn locked<R>(call: impl FnOnce() -> R) -> R {
+    let _entry = ENTRY.lock();
+    call()
+}
+
+/// `/dev/dri` for programs: the module's open/ioctl/close.
+struct DrmFns([core::sync::atomic::AtomicUsize; 4]);
+
+impl DrmFns {
+    fn store(&self, open: usize, ioctl: usize, close: usize, minors: usize) {
+        for (slot, value) in self.0.iter().zip([open, ioctl, close, minors]) {
+            slot.store(value, core::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn get(&self, index: usize) -> usize {
+        self.0[index].load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
+static DRM_FNS: DrmFns = DrmFns([
+    core::sync::atomic::AtomicUsize::new(0),
+    core::sync::atomic::AtomicUsize::new(0),
+    core::sync::atomic::AtomicUsize::new(0),
+    core::sync::atomic::AtomicUsize::new(0),
+]);
+
+/// The registered DRM minors (up to `out.len()`); how many were written.
+pub fn drm_minors(out: &mut [DrmMinor]) -> usize {
+    let address = DRM_FNS.get(3);
+    if address == 0 {
+        return 0;
+    }
+    // SAFETY: the module's `aeros_drm_minors`, set by `initialize`.
+    let list: extern "sysv64" fn(*mut DrmMinor, i32) -> i32 = unsafe { core::mem::transmute(address) };
+    let count = locked(|| list(out.as_mut_ptr(), out.len() as i32));
+    (count.max(0) as usize).min(out.len())
+}
+
+/// Opens DRM minor `minor` (card N = N, renderD128+N = 128 + N) for a
+/// program: a handle, or a negative errno.
+pub fn drm_open(minor: u32) -> i32 {
+    let address = DRM_FNS.get(0);
+    if address == 0 {
+        return -19;
+    }
+    // SAFETY: the module's `aeros_drm_open`, set by `initialize`.
+    let open: extern "sysv64" fn(u32) -> i32 = unsafe { core::mem::transmute(address) };
+    locked(|| open(minor))
+}
+
+/// Runs a DRM ioctl for the calling program (its memory is the user side
+/// of every copy); the result or a negative errno.
+pub fn drm_ioctl(handle: i32, command: u32, argument: u64) -> i64 {
+    let address = DRM_FNS.get(1);
+    if address == 0 {
+        return -9;
+    }
+    // SAFETY: the module's `aeros_drm_ioctl`, set by `initialize`.
+    let ioctl: extern "sysv64" fn(i32, u32, u64) -> i64 = unsafe { core::mem::transmute(address) };
+    locked(|| ioctl(handle, command, argument))
+}
+
+pub fn drm_close(handle: i32) {
+    let address = DRM_FNS.get(2);
+    if address != 0 {
+        // SAFETY: the module's `aeros_drm_close`, set by `initialize`.
+        let close: extern "sysv64" fn(i32) -> i32 = unsafe { core::mem::transmute(address) };
+        locked(|| close(handle));
+    }
+}
+
+/// The module's copy_to_user/copy_from_user during a program's ioctl:
+/// checked against the calling process's window (SMAP-aware).
+extern "sysv64" fn user_copy(to: *mut u8, from: *const u8, length: usize, to_user: i32) -> i32 {
+    if length == 0 {
+        return 0;
+    }
+    let done = if to_user != 0 {
+        // SAFETY: `from` is the module's own buffer of `length` bytes.
+        let source = unsafe { core::slice::from_raw_parts(from, length) };
+        crate::arch::user::copy_to_user(to as u64, source)
+    } else {
+        // SAFETY: `to` is the module's own buffer of `length` bytes.
+        let destination = unsafe { core::slice::from_raw_parts_mut(to, length) };
+        crate::arch::user::copy_from_user(from as u64, destination)
+    };
+    if done { 0 } else { -14 }
 }
 
 static GPU_FRAME_FN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -172,7 +310,7 @@ pub fn gpu_frame(pixels: usize) -> Option<(*mut u32, u64)> {
     let frame: extern "sysv64" fn(u32, *mut *mut u32, *mut u64) -> i32 =
         unsafe { core::mem::transmute(address) };
     let (mut cpu, mut gpu) = (core::ptr::null_mut(), 0u64);
-    if frame(pixels as u32, &mut cpu, &mut gpu) != 0 || cpu.is_null() || gpu == 0 {
+    if locked(|| frame(pixels as u32, &mut cpu, &mut gpu)) != 0 || cpu.is_null() || gpu == 0 {
         return None;
     }
     *GPU_FRAME_AT.lock() = (cpu as usize, gpu);
@@ -194,7 +332,7 @@ pub fn gpu_present(source: u64, stride: usize, width: usize, height: usize) -> b
     }
     // SAFETY: the module's `aeros_gpu_present`, set by `initialize`.
     let present: extern "sysv64" fn(u64, u32, u32, u32) -> i32 = unsafe { core::mem::transmute(address) };
-    if present(source, stride as u32, width as u32, height as u32) == 0 {
+    if locked(|| present(source, stride as u32, width as u32, height as u32)) == 0 {
         return true;
     }
     GPU_PRESENT_FN.store(0, core::sync::atomic::Ordering::Release);
@@ -213,7 +351,7 @@ pub fn cursor_image(argb: &[u32], size: usize) -> bool {
     }
     // SAFETY: the module's `aeros_display_cursor_image`, set by `initialize`.
     let image: extern "sysv64" fn(*const u32, u32) -> i32 = unsafe { core::mem::transmute(address) };
-    let result = image(argb.as_ptr(), size as u32);
+    let result = locked(|| image(argb.as_ptr(), size as u32));
     if result != 0 {
         log_line(format_args!("display: no hardware cursor ({result})"));
     }
@@ -229,7 +367,7 @@ pub fn cursor_move(x: i32, y: i32, visible: bool) -> bool {
     }
     // SAFETY: the module's `aeros_display_cursor_move`, set by `initialize`.
     let set: extern "sysv64" fn(i32, i32, i32) -> i32 = unsafe { core::mem::transmute(address) };
-    if set(x, y, visible as i32) == 0 {
+    if locked(|| set(x, y, visible as i32)) == 0 {
         return true;
     }
     CURSOR_MOVE_FN.store(0, core::sync::atomic::Ordering::Release);
@@ -258,7 +396,7 @@ pub fn gpu_glass(args: &GlassArgs) -> bool {
     }
     // SAFETY: the module's `aeros_gpu_glass`, set by `initialize`.
     let run: extern "sysv64" fn(*const GlassArgs) -> i32 = unsafe { core::mem::transmute(address) };
-    if run(args) == 0 {
+    if locked(|| run(args)) == 0 {
         return true;
     }
     GPU_GLASS_BUFFERS.store(0, core::sync::atomic::Ordering::Release);
@@ -279,7 +417,7 @@ pub fn wait_vblank() -> bool {
     }
     // SAFETY: the module's `aeros_display_wait_vblank`, set by `initialize`.
     let wait: extern "sysv64" fn() -> i32 = unsafe { core::mem::transmute(address) };
-    match wait() {
+    match locked(|| wait()) {
         0 => {
             VBLANK_MISSES.store(0, Relaxed);
             true
@@ -302,7 +440,7 @@ pub fn set_backlight(percent: u32) -> bool {
     }
     // SAFETY: the module's `aeros_set_backlight`, set by `initialize`.
     let set: extern "sysv64" fn(u32) -> i32 = unsafe { core::mem::transmute(address) };
-    set(percent) == 0
+    locked(|| set(percent)) == 0
 }
 
 /// Runs the Linux side's due timers, queued work and interrupt handlers;
@@ -312,7 +450,7 @@ pub fn poll() {
     if address != 0 {
         // SAFETY: the module's `aeros_linux_poll`, set by `initialize`.
         let poll: extern "sysv64" fn() = unsafe { core::mem::transmute(address) };
-        poll();
+        locked(|| poll());
         let now = crate::time::monotonic_nanoseconds();
         if now.saturating_sub(SAVED_AT.load(Relaxed)) >= 2_000_000_000 {
             SAVED_AT.store(now, Relaxed);
@@ -818,6 +956,7 @@ static OPS: LinuxOps = LinuxOps {
     unmap_pages,
     screen_size,
     display,
+    user_copy,
 };
 
 /// A BAR's size, found the way the PCI spec says (write all ones, read the
@@ -1076,6 +1215,12 @@ pub fn initialize(
     {
         CURSOR_IMAGE_FN.store(image as usize, core::sync::atomic::Ordering::Release);
         CURSOR_MOVE_FN.store(set as usize, core::sync::atomic::Ordering::Release);
+    }
+    if result == 0
+        && let (Some(open), Some(ioctl), Some(close), Some(minors)) =
+            (report.drm_open, report.drm_ioctl, report.drm_close, report.drm_minors)
+    {
+        DRM_FNS.store(open as usize, ioctl as usize, close as usize, minors as usize);
     }
     SAVE_EACH_LINE.store(false, Relaxed);
     save_log();

@@ -4,6 +4,51 @@ All notable changes to AerOS. Versions are not tagged yet; everything below is u
 
 ## Unreleased
 
+### Icon pack (December 2026)
+
+- New app icons from the user's own designs (SVG sources in `assets/icons/svg`, rendered to `assets/icons/src` and packed by `tools/build-desktop-icons.ps1`): Terminal, Notes, Trash, and the Store (replacing its drawn bag), in the dock, app grid and Alt+Tab. The Trash icon switches to a full bin while the Trash holds anything. Parcel and Passwords art is packed for later use. Store and Linux now show icons in the Alt+Tab switcher. An icon whose PNG is missing packs as a blank tile and the kernel draws its own glyph instead, so the Linux app keeps its drawn penguin until `assets/icons/src/linux-tux.png` is added. The previous Terminal/Notes/Trash art is kept in `assets/icons/old`.
+
+### Linux guest memory on demand (December 2026)
+
+- The Debian guest no longer takes all of its RAM at startup. Linux is still told it has its full size (2 GiB on a big enough machine), but AerOS backs each 2 MiB piece only when Linux first touches it (nested page fault, or a disk/network transfer into it); only the boot area and the shared framebuffer region (224 MiB) are backed from the start. Until the main allocator is installed during boot, pieces come from a reserve set aside with the guest, and the unused part of it is handed back. The guest's size is now chosen from free memory (keeping 384 MiB for AerOS) instead of from the largest contiguous block. In the 3 GB test VM with a 1 GiB guest, memory in use after sign-in fell from 2.17 GB to 1.84 GB. Linux keeps freed memory as file cache and does not give pieces back yet. The Linux VM row in the system monitor and Settings now shows what the guest really holds.
+
+### Removed (December 2026)
+
+- The Avatar app is gone: its launcher tile, window, Alt+Tab entry and Screen Time row, and the kernel's dependency on the `avatar` crate (the crate folder is left in the workspace). The sign-in profile picture is unchanged.
+
+### Animation pack (December 2026)
+
+- One shared set of motions in `desktop_motion.rs` that every app and
+  component draws through, so the whole desktop reacts the same way:
+  - **press**: anything with hover feedback (Files cells, buttons and
+    sidebar, Settings rows, setup Back/Next, the corner menu, the power
+    menu, Store cards) pushes in while the button is held and springs back
+    with a slight swell when released.
+  - **shake**: one smooth, dying three-swing shake for every "that was
+    wrong" moment (refused password on the lock screen, setup errors; the
+    setup one used to jerk).
+  - **slide**: Settings pages come in from the direction you moved in the
+    sidebar instead of always rising from below.
+- Maximize and restore glide the window from where it is to its new frame
+  on a soft spring, instead of replaying the launch out of the dock;
+  pressed mid-launch, they start from wherever the window has got to.
+- The dock icon bounce and the content cascades (Files, Notes, Trash,
+  Store, Settings) play once per launch, not again on every maximize.
+
+### /dev/dri for Linux programs (December 2026)
+
+- AerOS-native Linux programs can open `/dev/dri/cardN` and
+  `/dev/dri/renderD128+N` when the Linux drivers are loaded: ioctls go
+  straight to the DRM driver (kernel/linux/lib/drm_bridge.c) under the
+  module lock, and the driver's copy_from_user/copy_to_user/get_user/
+  put_user use AerOS's checked user copies, so a bad pointer gives EFAULT.
+  `/sys/dev/char/226:N/device` carries the PCI files libdrm reads. First
+  step towards Mesa's Radeon Vulkan driver (docs/MESA_PLAN.md); `drmtest`
+  in Terminal checks it; GPU buffer
+  mmap and fences are not done yet.
+- Mesa 26.3.1 RADV builds as static musl code with Zig and links into a
+  static-PIE program (`tools/mesa/build-vkprobe-musl.sh`).
+
 ### Figma pass: indicators, Spotlight, quick-settings menus (November 2026)
 
 - Volume and brightness indicators redrawn to the design: a slim frosted

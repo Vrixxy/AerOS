@@ -8339,7 +8339,7 @@ fn linux_statx(arguments: [u64; 6]) -> u64 {
             return error(84);
         };
         // A terminal device path reports its device number (`stx_rdev`).
-        device = tty::device_number(path);
+        device = special_device_number(path);
         if let Some(number) = device {
             vfs::Metadata {
                 inode: number,
@@ -8771,6 +8771,11 @@ fn linux_ioctl(descriptor: u64, request: u64, address: u64) -> u64 {
             return error(14);
         }
         return 0;
+    }
+    #[cfg(feature = "linux-drivers")]
+    if process_fd.standard == DEVICE_DRM {
+        let result = crate::linux::drm_ioctl((process_fd.handle & 0xffff) as i32, request as u32, address);
+        return if result < 0 { error((-result) as u64) } else { result as u64 };
     }
     if let Some(result) = tty::ioctl(&process_fd, request, address) {
         return result;
@@ -10959,6 +10964,9 @@ fn linux_fstat(descriptor: u64, address: u64) -> u64 {
     match process_fd.standard {
         DEVICE_TTY => return write_device_stat(address, tty::slave_number(process_fd.handle)),
         DEVICE_PTMX => return write_device_stat(address, 0x502),
+        DEVICE_DRM => {
+            return write_device_stat(address, drm_device_number((process_fd.handle >> 16) as u64));
+        }
         _ => {}
     }
     let metadata = if process_fd.standard != 0 {
@@ -11041,7 +11049,7 @@ fn linux_newfstatat(directory: u64, path_address: u64, address: u64, flags: u64)
             return error(84);
         };
         // glibc's `ptsname` and `grantpt` check the slave is a pty device.
-        if let Some(number) = tty::device_number(path) {
+        if let Some(number) = special_device_number(path) {
             return write_device_stat(address, number);
         }
         let found = if flags & AT_SYMLINK_NOFOLLOW != 0 {
@@ -12440,6 +12448,25 @@ fn linux_openat(directory: u64, path_address: u64, flags: u64, mode: u64) -> u64
             None => error(28),
         };
     }
+    if let Some(minor) = drm_minor(path) {
+        #[cfg(feature = "linux-drivers")]
+        {
+            let handle = crate::linux::drm_open(minor);
+            if handle < 0 {
+                return error((-handle) as u64);
+            }
+            let descriptor = install_device(DEVICE_DRM, handle as u32 | minor << 16, cloexec);
+            if descriptor > u32::MAX as u64 {
+                crate::linux::drm_close(handle);
+            }
+            return descriptor;
+        }
+        #[cfg(not(feature = "linux-drivers"))]
+        {
+            let _ = minor;
+            return error(19);
+        }
+    }
     if let Some(number) = path.strip_prefix("/dev/pts/") {
         return match number.parse::<usize>().ok().filter(|&n| tty::open_slave(n)) {
             Some(terminal) => install_device(DEVICE_TTY, terminal as u32, cloexec),
@@ -12581,6 +12608,35 @@ const DEVICE_TTY: u8 = 7;
 /// The master side of a pseudo-terminal from `/dev/ptmx`: what it writes is
 /// typed into the terminal, what it reads is the terminal's output.
 const DEVICE_PTMX: u8 = 8;
+/// A DRM device from `/dev/dri` (`handle`: the Linux module's file handle,
+/// lib/drm_bridge.c, in the low 16 bits, the minor above): ioctls go to the
+/// Linux GPU driver.
+const DEVICE_DRM: u8 = 9;
+
+/// The DRM minor a `/dev/dri` path names: cardN = N, renderD128+N = 128+N.
+fn drm_minor(path: &str) -> Option<u32> {
+    let name = path.strip_prefix("/dev/dri/")?;
+    let minor = if let Some(number) = name.strip_prefix("renderD") {
+        number.parse::<u32>().ok().filter(|n| (128..192).contains(n))?
+    } else {
+        name.strip_prefix("card")?.parse::<u32>().ok().filter(|n| *n < 64)?
+    };
+    Some(minor)
+}
+
+/// The device number a path-based stat reports for a terminal or DRM node
+/// (their `/dev` entries are plain files underneath).
+fn special_device_number(path: &str) -> Option<u64> {
+    let terminal = tty::device_number(path);
+    #[cfg(feature = "linux-drivers")]
+    let terminal = terminal.or_else(|| drm_minor(path).map(|minor| drm_device_number(minor as u64)));
+    terminal
+}
+
+/// The st_rdev of DRM minor `minor` (major 226, Linux's encoding).
+fn drm_device_number(minor: u64) -> u64 {
+    (minor & 0xff) | (226 << 8) | ((minor & !0xff) << 12)
+}
 
 /// Installs a descriptor for device `kind` (`handle` says which one).
 fn install_device(kind: u8, handle: u32, close_on_exec: bool) -> u64 {
@@ -13477,7 +13533,7 @@ fn remove_process_fd(descriptor: u64) -> Option<(ProcessFd, bool)> {
         crate::scheduler::any_other_task_shares_fd(|candidate| {
             same_open_description(*candidate, process_fd)
         }) || fdpass::holds(|candidate| same_open_description(*candidate, process_fd));
-    let last_reference = matches!(process_fd.standard, 0 | DEVICE_PTMX)
+    let last_reference = matches!(process_fd.standard, 0 | DEVICE_PTMX | DEVICE_DRM)
         && !shared_in_this_process
         && !shared_elsewhere;
     Some((process_fd, last_reference))
@@ -13487,7 +13543,7 @@ fn same_open_description(left: ProcessFd, right: ProcessFd) -> bool {
     left.open
         && right.open
         && left.standard == right.standard
-        && matches!(left.standard, 0 | DEVICE_PTMX)
+        && matches!(left.standard, 0 | DEVICE_PTMX | DEVICE_DRM)
         && left.socket == right.socket
         && left.pipe == right.pipe
         && left.epoll == right.epoll
@@ -13517,6 +13573,11 @@ fn same_open_description(left: ProcessFd, right: ProcessFd) -> bool {
 fn release_process_fd(process_fd: ProcessFd) -> u64 {
     if process_fd.standard == DEVICE_PTMX {
         tty::close_master(process_fd.handle as usize);
+        return 0;
+    }
+    #[cfg(feature = "linux-drivers")]
+    if process_fd.standard == DEVICE_DRM {
+        crate::linux::drm_close((process_fd.handle & 0xffff) as i32);
         return 0;
     }
     if process_fd.standard != 0 {
@@ -13703,7 +13764,7 @@ fn duplicate_process_fd_exact(descriptor: u64, target: u64, close_on_exec: bool)
             close_on_exec,
             ..source
         };
-        let last_reference = matches!(previous.standard, 0 | DEVICE_PTMX)
+        let last_reference = matches!(previous.standard, 0 | DEVICE_PTMX | DEVICE_DRM)
             && !descriptors
                 .iter()
                 .any(|candidate| same_open_description(*candidate, previous));

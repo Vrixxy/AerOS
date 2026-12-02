@@ -198,6 +198,10 @@ fn resolve_dev(rest: &str) -> Mapped {
         mapped.length += count;
     }
     ensure_directory(BACKING_DEV);
+    #[cfg(feature = "linux-drivers")]
+    if rest.is_empty() || rest.starts_with("/dri") {
+        refresh_drm();
+    }
     for name in DEV_FILES {
         let mut path = Text::new();
         let _ = write!(path, "{BACKING_DEV}/{name}");
@@ -219,6 +223,141 @@ fn resolve_dev(rest: &str) -> Mapped {
         }
     }
     mapped
+}
+
+/// A short formatted path or value (Text is 4 KiB, too big for a dozen
+/// on the stack).
+#[cfg(feature = "linux-drivers")]
+struct Line {
+    bytes: [u8; 192],
+    length: usize,
+}
+
+#[cfg(feature = "linux-drivers")]
+impl Line {
+    fn new() -> Self {
+        Self { bytes: [0; 192], length: 0 }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.length]
+    }
+}
+
+#[cfg(feature = "linux-drivers")]
+impl Write for Line {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let count = text.len().min(self.bytes.len() - self.length);
+        self.bytes[self.length..self.length + count].copy_from_slice(&text.as_bytes()[..count]);
+        self.length += count;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "linux-drivers")]
+impl AsRef<str> for Line {
+    fn as_ref(&self) -> &str {
+        core::str::from_utf8(self.as_bytes()).unwrap_or("")
+    }
+}
+
+/// `/dev/dri/cardN`, `/dev/dri/renderD128+N` and the
+/// `/sys/dev/char/226:M/device` files libdrm reads to find a GPU
+/// (drmGetDevices2: `drm/`, the `subsystem` link, `uevent`, PCI ids).
+/// Opening the nodes is handled in the syscall layer.
+#[cfg(feature = "linux-drivers")]
+fn refresh_drm() {
+    let mut minors = [crate::linux::DrmMinor::EMPTY; 8];
+    let count = crate::linux::drm_minors(&mut minors);
+    let minors = &minors[..count];
+    let node_name = |minor: &crate::linux::DrmMinor, out: &mut Line| match minor.kind {
+        0 => {
+            let _ = write!(out, "card{}", minor.minor);
+            true
+        }
+        2 => {
+            let _ = write!(out, "renderD{}", minor.minor);
+            true
+        }
+        _ => false,
+    };
+    ensure_directory("/tmp/.dev/dri");
+    ensure_directory("/tmp/.sys/dev");
+    ensure_directory("/tmp/.sys/dev/char");
+    for minor in minors {
+        let mut name = Line::new();
+        if !node_name(minor, &mut name) {
+            continue;
+        }
+        let mut node = Line::new();
+        let _ = write!(node, "/dri/{}", name.as_ref());
+        write_file(BACKING_DEV, node.as_ref(), b"");
+        let mut device = Line::new();
+        let _ = write!(device, "{BACKING_SYS}/dev/char/226:{}", minor.minor);
+        ensure_directory(device.as_ref());
+        let _ = write!(device, "/device");
+        ensure_directory(device.as_ref());
+        let base = device.as_ref();
+        let mut drm = Line::new();
+        let _ = write!(drm, "{base}/drm");
+        ensure_directory(drm.as_ref());
+        for other in minors.iter().filter(|other| {
+            other.pci == minor.pci && other.bus == minor.bus && other.devfn == minor.devfn
+        }) {
+            let mut sibling = Line::new();
+            if node_name(other, &mut sibling) {
+                let mut path = Line::new();
+                let _ = write!(path, "{}/{}", drm.as_ref(), sibling.as_ref());
+                ensure_directory(path.as_ref());
+            }
+        }
+        if minor.pci == 0 {
+            continue;
+        }
+        let mut link = Line::new();
+        let _ = write!(link, "{base}/subsystem");
+        if vfs::symlink_metadata(link.as_ref()).is_err() {
+            let _ = vfs::symlink(link.as_ref(), "../../../../bus/pci");
+        }
+        let slot = minor.devfn >> 3;
+        let function = minor.devfn & 7;
+        let mut content = Line::new();
+        let _ = write!(
+            content,
+            "DRIVER={}
+PCI_ID={:04X}:{:04X}
+PCI_SUBSYS_ID={:04X}:{:04X}
+PCI_SLOT_NAME=0000:{:02x}:{:02x}.{}
+",
+            minor.driver_name(),
+            minor.vendor,
+            minor.device,
+            minor.subsystem_vendor,
+            minor.subsystem_device,
+            minor.bus,
+            slot,
+            function
+        );
+        let relative = &base[BACKING_SYS.len()..];
+        let mut file = Line::new();
+        let _ = write!(file, "{relative}/uevent");
+        write_file(BACKING_SYS, file.as_ref(), content.as_bytes());
+        for (attribute, value) in [
+            ("vendor", minor.vendor as u32),
+            ("device", minor.device as u32),
+            ("subsystem_vendor", minor.subsystem_vendor as u32),
+            ("subsystem_device", minor.subsystem_device as u32),
+            ("revision", minor.revision),
+        ] {
+            let mut file = Line::new();
+            let _ = write!(file, "{relative}/{attribute}");
+            let mut value_text = Line::new();
+            let width = if attribute == "revision" { 2 } else { 4 };
+            let _ = write!(value_text, "0x{value:0width$x}
+");
+            write_file(BACKING_SYS, file.as_ref(), value_text.as_bytes());
+        }
+    }
 }
 
 fn ensure_directory(path: &str) {
@@ -553,6 +692,10 @@ const SYSFS_FILES: [&str; 5] = [
 fn refresh_sys(relative: &str) {
     ensure_directory(BACKING_SYS);
     let prefix = relative.trim_matches('/');
+    #[cfg(feature = "linux-drivers")]
+    if prefix.is_empty() || prefix.starts_with("dev") {
+        refresh_drm();
+    }
     if SYSFS_FILES.contains(&prefix) {
         refresh_backed(BACKING_SYS, prefix);
         return;

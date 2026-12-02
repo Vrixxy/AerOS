@@ -368,7 +368,7 @@ pub(super) fn draw_menu(
         let lit = if focused { 1_000 } else { hover_amount(9, index) };
         if lit > 0 {
             painter.fill_rounded_rect(
-                layout.rect(row),
+                layout.rect(pressed_rect(row, 9, index)),
                 layout.radii(CornerRadii::all(row.height / 2)),
                 Rgba::new(69, 155, 248, (lit * 255 / 1_000) as u8),
             );

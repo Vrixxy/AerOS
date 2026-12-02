@@ -25,7 +25,6 @@ linux-drivers = []
 screen-log = []
 
 [dependencies]
-avatar-core = { path = "../avatar" }
 
 [[bin]]
 name = "aeros-kernel"
