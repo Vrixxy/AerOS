@@ -47,10 +47,11 @@ fn try_lock(file: u64, owner: u32, exclusive: bool) -> Result<(), u64> {
         mine.exclusive = exclusive;
         return Ok(());
     }
-    let Some(slot) = held.iter_mut().find(|lock| !lock.used) else {
+    // Unelevated programs leave some locks for the others (rule 22).
+    let Some(index) = super::shared_slot(&held[..], |lock| !lock.used, 8) else {
         return Err(37);
     };
-    *slot = Held {
+    held[index] = Held {
         used: true,
         file,
         owner,

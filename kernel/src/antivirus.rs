@@ -21,7 +21,7 @@ const TAIL: usize = 80;
 const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_DEPTH: usize = 10;
 const MAX_FINDINGS: usize = 16;
-const QUARANTINE_SLOTS: usize = 16;
+const QUARANTINE_SLOTS: usize = 64;
 const HEAD: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -565,14 +565,18 @@ fn parse_line(line: &str, db: &mut DynDb) -> bool {
             needles: [[0; MAX_DYN_NEEDLE_LEN]; MAX_DYN_NEEDLES],
         };
         for needle in needle_spec.split('|') {
-            if needle.is_empty() || entry.needle_count as usize >= MAX_DYN_NEEDLES {
+            let bytes = needle.as_bytes();
+            // A needle cut to fit would match more than the rule means
+            // (and could quarantine good files): refuse the rule instead.
+            if bytes.is_empty()
+                || bytes.len() > MAX_DYN_NEEDLE_LEN
+                || entry.needle_count as usize >= MAX_DYN_NEEDLES
+            {
                 return false;
             }
             let index = entry.needle_count as usize;
-            let bytes = needle.as_bytes();
-            let len = bytes.len().min(MAX_DYN_NEEDLE_LEN);
-            entry.needles[index][..len].copy_from_slice(&bytes[..len]);
-            entry.needle_lens[index] = len as u8;
+            entry.needles[index][..bytes.len()].copy_from_slice(bytes);
+            entry.needle_lens[index] = bytes.len() as u8;
             entry.needle_count += 1;
         }
         if entry.needle_count == 0 || db.pattern_count >= MAX_DYN_PATTERNS {
@@ -589,13 +593,26 @@ fn parse_line(line: &str, db: &mut DynDb) -> bool {
 /// loaded (repeated imports accumulate until the fixed capacity is reached,
 /// rather than replacing earlier ones). Split out from `import_signatures`
 /// so the self-test can exercise the parser without touching the VFS.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
 fn import_text(text: &str) -> ImportReport {
+    import_bytes(text.as_bytes())
+}
+
+/// As `import_text`, line by line: a line that isn't valid text is skipped
+/// on its own instead of losing the whole file.
+fn import_bytes(data: &[u8]) -> ImportReport {
     let mut report = ImportReport {
         added: 0,
         skipped: 0,
     };
+    // New signatures: files the sweep passed are worth another look.
+    forget_swept();
     let mut db = DYN_DB.lock();
-    for line in text.lines() {
+    for raw in data.split(|byte| *byte == b'\n') {
+        let Ok(line) = core::str::from_utf8(raw) else {
+            report.skipped += 1;
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -609,10 +626,16 @@ fn import_text(text: &str) -> ImportReport {
     report
 }
 
-/// Loads extra hashes and patterns from a signature file at `path`.
+/// Loads extra hashes and patterns from a signature file at `path`. A file
+/// over `IMPORT_MAX_BYTES` is refused whole (`FileTooLarge`): cut at the
+/// limit, its last rule could load as a shorter, broader pattern.
 pub fn import_signatures(path: &str) -> Result<ImportReport, vfs::VfsError> {
+    let mut buffer = alloc::vec::Vec::new();
+    if buffer.try_reserve_exact(IMPORT_MAX_BYTES + 1).is_err() {
+        return Err(vfs::VfsError::NoSpace);
+    }
+    buffer.resize(IMPORT_MAX_BYTES + 1, 0);
     let descriptor = vfs::open_file_raw(path)?;
-    let mut buffer = [0u8; IMPORT_MAX_BYTES];
     let mut total = 0usize;
     loop {
         match vfs::read(descriptor, &mut buffer[total..]) {
@@ -630,8 +653,10 @@ pub fn import_signatures(path: &str) -> Result<ImportReport, vfs::VfsError> {
         }
     }
     let _ = vfs::close(descriptor);
-    let text = core::str::from_utf8(&buffer[..total]).unwrap_or("");
-    Ok(import_text(text))
+    if total > IMPORT_MAX_BYTES {
+        return Err(vfs::VfsError::FileTooLarge);
+    }
+    Ok(import_bytes(&buffer[..total]))
 }
 
 /// Loaded once at boot if the signature file exists; never fails the boot
@@ -1000,6 +1025,7 @@ pub fn status() -> Status {
         execs_blocked: EXECS_BLOCKED.load(Ordering::Relaxed),
         quarantined: QUARANTINE
             .lock()
+            .1
             .iter()
             .filter(|entry| entry.is_some())
             .count(),
@@ -1135,8 +1161,59 @@ fn filename_heuristic(path: &str) -> Option<Detection> {
     None
 }
 
+/// Files the periodic sweep found clean, by path hash, with the size and
+/// time they had then: unchanged ones are not read again every 20 s.
+const SWEPT_SLOTS: usize = 256;
+/// (path hash, size, modified)
+type Swept = (u64, u64, u64);
+static SWEPT: TicketLock<([Swept; SWEPT_SLOTS], usize)> =
+    TicketLock::new(([(0, 0, 0); SWEPT_SLOTS], 0));
+static SWEEPING: AtomicBool = AtomicBool::new(false);
+
+fn forget_swept() {
+    let mut swept = SWEPT.lock();
+    swept.0 = [(0, 0, 0); SWEPT_SLOTS];
+    swept.1 = 0;
+}
+
+fn path_key(path: &str) -> u64 {
+    path.bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ byte as u64).wrapping_mul(0x100_0000_01b3)
+        })
+        .max(1)
+}
+
 fn scan_one(path: &str, report: &mut Report) {
-    match scan_file(path) {
+    let sweeping = SWEEPING.load(Ordering::Relaxed);
+    let stamp = if sweeping {
+        vfs::metadata(path)
+            .ok()
+            .map(|meta| (path_key(path), meta.size, meta.modified))
+    } else {
+        None
+    };
+    if let Some(stamp) = stamp
+        && SWEPT.lock().0.contains(&stamp)
+    {
+        return;
+    }
+    let result = scan_file(path);
+    let clean = matches!(result, Ok((None, _))) && filename_heuristic(path).is_none();
+    if let Some(stamp) = stamp
+        && clean
+    {
+        let mut swept = SWEPT.lock();
+        let next = swept.1;
+        swept.0[next % SWEPT_SLOTS] = stamp;
+        swept.1 = next.wrapping_add(1);
+    }
+    if clean {
+        report.files += 1;
+        FILES_SCANNED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    match result {
         Ok((found, _)) => {
             report.files += 1;
             FILES_SCANNED.fetch_add(1, Ordering::Relaxed);
@@ -1172,15 +1249,15 @@ pub struct QuarantineEntry {
     pub name: DetectionName,
 }
 
-static QUARANTINE: TicketLock<[Option<QuarantineEntry>; QUARANTINE_SLOTS]> =
-    TicketLock::new([None; QUARANTINE_SLOTS]);
+static QUARANTINE: TicketLock<(bool, [Option<QuarantineEntry>; QUARANTINE_SLOTS])> =
+    TicketLock::new((false, [None; QUARANTINE_SLOTS]));
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
-const ROOT_DIR: &str = "/data/QUAR";
-/// Quarantine lives on the persistent /data volume (the boot ESP) so a
-/// quarantined file survives a restart instead of vanishing with tmpfs;
-/// files coming from a filesystem that cannot rename across itself (FAT,
-/// or /tmp's tmpfs) are copied here and removed from their original spot.
+/// Quarantined files live on the home volume: it survives a restart and holds
+/// files of any size. Without one there is nowhere safe to keep a file, so it
+/// stays where it is and only reading it is refused (`on_open`).
+const ROOT_DIR: &str = "/home/.quarantine";
+
 fn is_quarantine_dir(path: &str) -> bool {
     path == ROOT_DIR
 }
@@ -1194,20 +1271,24 @@ fn is_excluded(path: &str) -> bool {
     is_quarantine_dir(path) || path == DEFAULT_SIGNATURE_PATH
 }
 
-fn quarantine_location(original: &str, id: u32, output: &mut Text<256>) {
-    let _ = original;
-    let _ = core::fmt::Write::write_fmt(output, format_args!("{ROOT_DIR}/Q{id:04}"));
+fn stored_path(id: u32) -> Text<256> {
+    let mut path: Text<256> = Text::new();
+    let _ = write!(path, "{ROOT_DIR}/Q{id:04}");
+    path
 }
 
-/// The quarantine store's at-rest encryption key: a 32-byte ChaCha20 key,
-/// generated once (via the hardware-seeded CSPRNG) and persisted at
-/// `QUARANTINE_KEY_PATH` so every boot decrypts what earlier boots
-/// encrypted. This is a machine key, not a user passphrase - it defends
-/// against casual secondary access to the raw quarantine files (a copied
-/// backup, a pulled disk image, another user on a shared volume), not
-/// against someone who can also read this same machine's persistent
-/// storage for the key file itself.
-const QUARANTINE_KEY_PATH: &str = "/data/QUAR/KEY.BIN";
+/// Beside each stored file: where it came from and what it was found to be.
+fn info_path(id: u32) -> Text<256> {
+    let mut path: Text<256> = Text::new();
+    let _ = write!(path, "{ROOT_DIR}/Q{id:04}.INF");
+    path
+}
+
+/// The quarantine store's at-rest key (ChaCha20), made once from the CSPRNG
+/// and kept in `/data` (secret to programs) so later boots can restore what
+/// earlier ones quarantined. A machine key: it keeps quarantined bytes inert
+/// and unreadable in a copied volume, not from someone holding this machine.
+const QUARANTINE_KEY_PATH: &str = "/data/QUARKEY.DAT";
 static QUARANTINE_KEY: TicketLock<Option<[u8; 32]>> = TicketLock::new(None);
 
 fn quarantine_key() -> Option<[u8; 32]> {
@@ -1224,10 +1305,8 @@ fn quarantine_key() -> Option<[u8; 32]> {
             return Some(key);
         }
     }
-    // No existing key: mint one. `exclusive` here means this never
-    // silently overwrites a key file that does exist but merely failed to
-    // read above - it fails instead, rather than risking orphaning every
-    // already-quarantined file under a fresh, unrelated key.
+    // Exclusive: never replace a key file that exists but failed to read,
+    // which would orphan everything already quarantined.
     let mut key = [0u8; 32];
     if !crate::random::fill(&mut key) {
         return None;
@@ -1244,82 +1323,154 @@ fn quarantine_key() -> Option<[u8; 32]> {
     Some(key)
 }
 
-fn read_whole_file(path: &str) -> Result<([u8; 4096], usize), ()> {
-    let source = vfs::open_file_raw(path).map_err(|_| ())?;
-    let mut data = [0u8; 4096];
-    let mut length = 0;
-    loop {
-        match vfs::read(source, &mut data[length..]) {
+/// Fills `buffer` from `offset` as far as the file goes; the count read.
+fn read_full(descriptor: u32, offset: usize, buffer: &mut [u8]) -> Result<usize, ()> {
+    let mut total = 0;
+    while total < buffer.len() {
+        match vfs::read_at(descriptor, offset + total, &mut buffer[total..]) {
             Ok(0) => break,
-            Ok(count) => {
-                length += count;
-                if length == data.len() {
-                    break;
-                }
-            }
-            Err(_) => {
-                let _ = vfs::close(source);
-                return Err(());
-            }
+            Ok(count) => total += count,
+            Err(_) => return Err(()),
         }
     }
-    let _ = vfs::close(source);
-    Ok((data, length))
+    Ok(total)
 }
 
-/// Writes `chunks` in order to a fresh `to`, then removes `from` - the
-/// shared tail of both `move_file_encrypted` and `move_file_decrypted`.
-fn write_replacing(from: &str, to: &str, chunks: &[&[u8]]) -> Result<(), ()> {
-    let destination = vfs::open_file(to, true, true, false, 0o600, true).map_err(|_| ())?;
-    let mut ok = true;
-    let mut append = false;
-    for chunk in chunks {
-        if vfs::write(destination, chunk, append) != Ok(chunk.len()) {
+/// Streams `from` (from byte `skip`) into a new file `to` after `prefix`,
+/// XORing it with the ChaCha20 keystream, then reads both back to check that
+/// `to` holds exactly that. Any failure removes `to`; `from` is never touched.
+fn copy_transformed(
+    from: &str,
+    skip: usize,
+    to: &str,
+    prefix: &[u8],
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+) -> Result<(), ()> {
+    const BLOCK: usize = 4096;
+    let source = vfs::open_file_raw(from).map_err(|_| ())?;
+    let Ok(destination) = vfs::open_file(to, true, true, false, 0o600, true) else {
+        let _ = vfs::close(source);
+        return Err(());
+    };
+    let mut block = [0u8; BLOCK];
+    let mut ok = vfs::write(destination, prefix, false) == Ok(prefix.len());
+    let mut offset = 0usize;
+    while ok {
+        let Ok(count) = read_full(source, skip + offset, &mut block) else {
             ok = false;
             break;
+        };
+        if count == 0 {
+            break;
         }
-        append = true;
+        let Ok(counter) = u32::try_from(offset / 64) else {
+            ok = false;
+            break;
+        };
+        crate::random::chacha20_xor(key, nonce, counter, &mut block[..count]);
+        ok = vfs::write(destination, &block[..count], true) == Ok(count);
+        offset += count;
     }
     let _ = vfs::close(destination);
-    if !ok || vfs::remove(from, false).is_err() {
+    // Read back: the stored bytes, transformed again, must equal the source.
+    if ok {
+        let mut check = [0u8; BLOCK];
+        ok = match vfs::open_file_raw(to) {
+            Ok(written) => {
+                let mut verified = 0usize;
+                let matches = loop {
+                    let Ok(count) = read_full(source, skip + verified, &mut block) else {
+                        break false;
+                    };
+                    let Ok(stored) =
+                        read_full(written, prefix.len() + verified, &mut check[..count.max(1)])
+                    else {
+                        break false;
+                    };
+                    if count == 0 {
+                        break stored == 0;
+                    }
+                    if stored != count {
+                        break false;
+                    }
+                    crate::random::chacha20_xor(
+                        key,
+                        nonce,
+                        (verified / 64) as u32,
+                        &mut check[..count],
+                    );
+                    if check[..count] != block[..count] {
+                        break false;
+                    }
+                    verified += count;
+                };
+                let _ = vfs::close(written);
+                matches && verified == offset
+            }
+            Err(_) => false,
+        };
+    }
+    let _ = vfs::close(source);
+    if !ok {
         let _ = vfs::remove(to, false);
         return Err(());
     }
     Ok(())
 }
 
-/// Moves `from` to `to`, encrypting its content at rest: a fresh random
-/// 12-byte nonce (never reused - reusing one with the same key would let
-/// two ciphertexts be XORed together to cancel out the keystream) is
-/// prepended to the ChaCha20 ciphertext. Always copies rather than renaming
-/// (unlike the plain `move_file` this replaced) since a rename can't
-/// transform the bytes in place.
-fn move_file_encrypted(from: &str, to: &str) -> Result<(), ()> {
-    let key = quarantine_key().ok_or(())?;
-    let (mut data, length) = read_whole_file(from)?;
-    let mut nonce = [0u8; 12];
-    if !crate::random::fill(&mut nonce) {
-        return Err(());
+/// Reads the quarantine list back from the stored `.INF` files once.
+fn load_table(table: &mut (bool, [Option<QuarantineEntry>; QUARANTINE_SLOTS])) {
+    if table.0 {
+        return;
     }
-    crate::random::chacha20_xor(&key, &nonce, 0, &mut data[..length]);
-    write_replacing(from, to, &[&nonce, &data[..length]])
-}
-
-/// Inverse of `move_file_encrypted`: splits the leading 12-byte nonce back
-/// off, decrypts (the same XOR again) and writes the recovered plaintext.
-fn move_file_decrypted(from: &str, to: &str) -> Result<(), ()> {
-    let key = quarantine_key().ok_or(())?;
-    let (data, length) = read_whole_file(from)?;
-    if length < 12 {
-        return Err(());
+    table.0 = true;
+    let Ok(directory) = vfs::open_directory(ROOT_DIR) else {
+        return;
+    };
+    let mut highest = 0u32;
+    while let Ok(Some(entry)) = vfs::next_directory_entry(directory) {
+        let name = &entry.name[..entry.name_len as usize];
+        let Some(id) = core::str::from_utf8(name)
+            .ok()
+            .and_then(|name| name.strip_prefix('Q'))
+            .and_then(|name| {
+                name.strip_suffix(".INF")
+                    .or_else(|| name.strip_suffix(".inf"))
+            })
+            .and_then(|digits| digits.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let mut info = [0u8; 320];
+        let length = vfs::open_file_raw(info_path(id).as_str())
+            .ok()
+            .map_or(0, |descriptor| {
+                let length = read_full(descriptor, 0, &mut info).unwrap_or(0);
+                let _ = vfs::close(descriptor);
+                length
+            });
+        let Some((original, detection)) = core::str::from_utf8(&info[..length])
+            .ok()
+            .and_then(|text| text.split_once('\n'))
+        else {
+            continue;
+        };
+        let mut stored: Text<256> = Text::new();
+        if !stored.push_str_checked(original) {
+            continue;
+        }
+        if let Some(slot) = table.1.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(QuarantineEntry {
+                id,
+                original: stored,
+                name: DetectionName::from_bytes(detection.trim_end().as_bytes()),
+            });
+            highest = highest.max(id);
+        }
     }
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&data[..12]);
-    let mut plaintext = data;
-    let plaintext_len = length - 12;
-    plaintext.copy_within(12..length, 0);
-    crate::random::chacha20_xor(&key, &nonce, 0, &mut plaintext[..plaintext_len]);
-    write_replacing(from, to, &[&plaintext[..plaintext_len]])
+    let _ = vfs::close(directory);
+    NEXT_ID.fetch_max(highest + 1, Ordering::AcqRel);
 }
 
 /// Done as the system: the quarantine folder is out of reach of whoever's
@@ -1329,24 +1480,45 @@ pub fn quarantine(path: &str, detection: Detection) -> Result<u32, &'static str>
 }
 
 fn quarantine_as_system(path: &str, detection: Detection) -> Result<u32, &'static str> {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let mut destination: Text<256> = Text::new();
-    quarantine_location(path, id, &mut destination);
+    if crate::datafs::home_space().is_none() {
+        return Err("no home volume to keep quarantined files on");
+    }
     match vfs::create_directory(ROOT_DIR, 0o700) {
         Ok(()) | Err(vfs::VfsError::Exists) => {}
         Err(_) => return Err("cannot create the quarantine folder"),
     }
     let mut table = QUARANTINE.lock();
-    let Some(slot) = table.iter_mut().find(|entry| entry.is_none()) else {
+    load_table(&mut table);
+    let Some(slot) = table.1.iter().position(|entry| entry.is_none()) else {
         return Err("quarantine is full (delete or restore something)");
     };
-    if move_file_encrypted(path, destination.as_str()).is_err() {
+    let key = quarantine_key().ok_or("no quarantine key")?;
+    let mut nonce = [0u8; 12];
+    if !crate::random::fill(&mut nonce) {
+        return Err("no random numbers");
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::AcqRel);
+    let stored = stored_path(id);
+    copy_transformed(path, 0, stored.as_str(), &nonce, &key, &nonce)
+        .map_err(|()| "could not copy the file into quarantine")?;
+    let mut info: Text<320> = Text::new();
+    let _ = write!(info, "{path}\n{}\n", detection.name);
+    let info_saved = vfs::open_file(info_path(id).as_str(), true, true, false, 0o600, true)
+        .is_ok_and(|descriptor| {
+            let wrote =
+                vfs::write(descriptor, info.as_str().as_bytes(), false) == Ok(info.as_str().len());
+            vfs::close(descriptor).is_ok() && wrote
+        });
+    // Only now, with a checked copy and its record on disk, does the
+    // original go.
+    if !info_saved || vfs::remove(path, false).is_err() {
+        let _ = vfs::remove(stored.as_str(), false);
+        let _ = vfs::remove(info_path(id).as_str(), false);
         return Err("could not move the file");
     }
-    let _ = vfs::chmod(destination.as_str(), 0o000);
     let mut original: Text<256> = Text::new();
     let _ = original.push_str_checked(path);
-    *slot = Some(QuarantineEntry {
+    table.1[slot] = Some(QuarantineEntry {
         id,
         original,
         name: detection.name,
@@ -1359,40 +1531,67 @@ fn quarantine_as_system(path: &str, detection: Detection) -> Result<u32, &'stati
 }
 
 pub fn quarantine_list(mut visit: impl FnMut(&QuarantineEntry)) {
-    for entry in QUARANTINE.lock().iter().flatten() {
+    let mut table = QUARANTINE.lock();
+    vfs::as_system(|| load_table(&mut table));
+    for entry in table.1.iter().flatten() {
         visit(entry);
     }
 }
 
-fn take_entry(id: u32) -> Option<QuarantineEntry> {
+fn find_entry(id: u32) -> Option<QuarantineEntry> {
     let mut table = QUARANTINE.lock();
-    let slot = table
+    load_table(&mut table);
+    table
+        .1
+        .iter()
+        .flatten()
+        .find(|entry| entry.id == id)
+        .copied()
+}
+
+fn forget_entry(id: u32) {
+    let mut table = QUARANTINE.lock();
+    if let Some(slot) = table
+        .1
         .iter_mut()
-        .find(|entry| entry.is_some_and(|value| value.id == id))?;
-    slot.take()
-}
-
-fn stored_path(original: &str, id: u32) -> Text<256> {
-    let mut path: Text<256> = Text::new();
-    quarantine_location(original, id, &mut path);
-    path
-}
-
-/// Put a quarantined file back where it came from.
-pub fn restore(id: u32) -> Result<(), &'static str> {
-    let entry = take_entry(id).ok_or("no such quarantine id")?;
-    let stored = stored_path(entry.original.as_str(), id);
-    let _ = vfs::chmod(stored.as_str(), 0o644);
-    if move_file_decrypted(stored.as_str(), entry.original.as_str()).is_err() {
-        // Keep it quarantined if the original path is taken.
-        let _ = vfs::chmod(stored.as_str(), 0o000);
-        let mut table = QUARANTINE.lock();
-        if let Some(slot) = table.iter_mut().find(|slot| slot.is_none()) {
-            *slot = Some(entry);
-        }
-        return Err("original location is unavailable");
+        .find(|entry| entry.is_some_and(|value| value.id == id))
+    {
+        *slot = None;
     }
-    Ok(())
+}
+
+/// Puts a quarantined file back where it came from (never over a file that
+/// is there now).
+pub fn restore(id: u32) -> Result<(), &'static str> {
+    vfs::as_system(|| {
+        let entry = find_entry(id).ok_or("no such quarantine id")?;
+        let stored = stored_path(id);
+        let key = quarantine_key().ok_or("no quarantine key")?;
+        let mut nonce = [0u8; 12];
+        let read = vfs::open_file_raw(stored.as_str())
+            .ok()
+            .and_then(|descriptor| {
+                let read = read_full(descriptor, 0, &mut nonce).ok();
+                let _ = vfs::close(descriptor);
+                read
+            });
+        if read != Some(12) {
+            return Err("the quarantined copy is damaged");
+        }
+        copy_transformed(
+            stored.as_str(),
+            12,
+            entry.original.as_str(),
+            &[],
+            &key,
+            &nonce,
+        )
+        .map_err(|()| "original location is unavailable")?;
+        let _ = vfs::remove(stored.as_str(), false);
+        let _ = vfs::remove(info_path(id).as_str(), false);
+        forget_entry(id);
+        Ok(())
+    })
 }
 
 /// Overwrites a file's existing bytes with zeros in place (same length, no
@@ -1426,11 +1625,15 @@ pub(crate) fn shred(path: &str) {
 /// who reads the raw device, until something else happens to overwrite
 /// them. "Permanently delete" should mean the bytes are actually gone.
 pub fn delete(id: u32) -> Result<(), &'static str> {
-    let entry = take_entry(id).ok_or("no such quarantine id")?;
-    let stored = stored_path(entry.original.as_str(), id);
-    let _ = vfs::chmod(stored.as_str(), 0o600);
-    shred(stored.as_str());
-    vfs::remove(stored.as_str(), false).map_err(|_| "could not delete the file")
+    vfs::as_system(|| {
+        find_entry(id).ok_or("no such quarantine id")?;
+        let stored = stored_path(id);
+        shred(stored.as_str());
+        vfs::remove(stored.as_str(), false).map_err(|_| "could not delete the file")?;
+        let _ = vfs::remove(info_path(id).as_str(), false);
+        forget_entry(id);
+        Ok(())
+    })
 }
 
 // --- realtime protection -------------------------------------------------
@@ -1559,7 +1762,9 @@ pub fn tick(now_ns: u64) {
     LAST_SWEEP_NS.store(now_ns, Ordering::Relaxed);
     for folder in ["/tmp", "/data"] {
         let mut report = Report::new();
+        SWEEPING.store(true, Ordering::Relaxed);
         scan_path(folder, false, &mut report);
+        SWEEPING.store(false, Ordering::Relaxed);
         for finding in report.findings.iter().flatten() {
             if finding.detection.class == Class::Malware
                 && quarantine(finding.path.as_str(), finding.detection).is_ok()
@@ -1653,21 +1858,21 @@ pub fn self_test() -> bool {
         && filename
 }
 
-/// Proves quarantine really encrypts at rest, rather than only relying on
-/// `chmod 0o000`: quarantines a file with a distinctive plaintext marker,
-/// confirms the ON-DISK stored bytes do not contain that marker anywhere
-/// (real ChaCha20 encryption - a permission change alone would leave the
-/// marker sitting in the file in plain sight to anyone who can read the
-/// raw bytes regardless of the mode bits), then restores it and confirms
-/// the recovered content is byte-for-byte identical to the original.
+/// Quarantine encrypts at rest, keeps files bigger than one block whole,
+/// survives losing its in-memory list (a restart), and restores byte for byte.
 #[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
 pub(crate) fn quarantine_encryption_self_test() -> bool {
     let path = "/tmp/AV_CRYPTO_TEST";
-    let plaintext = b"AEROS-QUARANTINE-ENCRYPTION-MARKER-0123456789";
+    let marker = b"AEROS-QUARANTINE-ENCRYPTION-MARKER-0123456789";
+    let mut content = [0u8; 10_000];
+    for (index, byte) in content.iter_mut().enumerate() {
+        *byte = (index * 7 % 251) as u8;
+    }
+    content[..marker.len()].copy_from_slice(marker);
     let Ok(descriptor) = vfs::open_file(path, true, true, false, 0o644, true) else {
         return false;
     };
-    let wrote = vfs::write(descriptor, plaintext, false) == Ok(plaintext.len());
+    let wrote = vfs::write(descriptor, &content, false) == Ok(content.len());
     let _ = vfs::close(descriptor);
     if !wrote {
         let _ = vfs::remove(path, false);
@@ -1681,37 +1886,33 @@ pub(crate) fn quarantine_encryption_self_test() -> bool {
         let _ = vfs::remove(path, false);
         return false;
     };
-    let stored = stored_path(path, id);
-    let on_disk_encrypted = {
-        let _ = vfs::chmod(stored.as_str(), 0o644);
-        let mut contains_plaintext = false;
-        if let Ok(descriptor) = vfs::open_file_raw(stored.as_str()) {
-            let mut buffer = [0u8; 128];
-            let mut total = 0usize;
-            while total < buffer.len() {
-                match vfs::read(descriptor, &mut buffer[total..]) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => total += read,
-                }
-            }
+    let original_gone = vfs::metadata(path).is_err();
+    let stored = stored_path(id);
+    let on_disk_encrypted = vfs::as_system(|| {
+        let mut buffer = [0u8; 128];
+        let total = vfs::open_file_raw(stored.as_str()).map_or(0, |descriptor| {
+            let total = read_full(descriptor, 0, &mut buffer).unwrap_or(0);
             let _ = vfs::close(descriptor);
-            contains_plaintext = buffer[..total]
-                .windows(plaintext.len())
-                .any(|window| window == plaintext);
-        }
-        let _ = vfs::chmod(stored.as_str(), 0o000);
-        !contains_plaintext
-    };
+            total
+        });
+        total > marker.len()
+            && !buffer[..total]
+                .windows(marker.len())
+                .any(|window| window == marker)
+    });
+    // A restart forgets the in-memory list; it comes back from disk.
+    *QUARANTINE.lock() = (false, [None; QUARANTINE_SLOTS]);
+    let listed = find_entry(id).is_some_and(|entry| entry.original.as_str() == path);
     let restored = restore(id).is_ok();
+    let mut back = [0u8; 10_100];
     let content_matches = restored
         && vfs::open_file_raw(path).ok().is_some_and(|descriptor| {
-            let mut buffer = [0u8; 128];
-            let read = vfs::read(descriptor, &mut buffer).unwrap_or(0);
+            let read = read_full(descriptor, 0, &mut back).unwrap_or(0);
             let _ = vfs::close(descriptor);
-            &buffer[..read] == plaintext
+            back[..read] == content[..]
         });
     let _ = vfs::remove(path, false);
-    on_disk_encrypted && restored && content_matches
+    original_gone && on_disk_encrypted && listed && restored && content_matches
 }
 
 /// Bytes shaped like a very small "packed" PE: the DOS header/stub the
@@ -1761,11 +1962,51 @@ fn dynamic_self_test() -> bool {
     let _ = rules.write_str("this line is not a rule and must be skipped\n");
     let report = import_text(rules.as_str());
     let counted = report.added == 2 && report.skipped == 1;
+    let import = import_limits_self_test();
     let hash_hit = scan_bytes(sample)
         .is_some_and(|found| found.class == Class::Malware && found.name == "Custom.Test.Hash");
     let pattern_hit = scan_bytes(b"needle-two comes before needle-one here").is_some_and(|found| {
         found.class == Class::Suspicious && found.name == "Custom.Test.Pattern"
     });
     let partial_no_hit = scan_bytes(b"only needle-one is present").is_none();
-    counted && hash_hit && pattern_hit && partial_no_hit
+    counted && hash_hit && pattern_hit && partial_no_hit && import
+}
+
+/// A needle longer than `MAX_DYN_NEEDLE_LEN` refuses its rule (it was cut
+/// to fit), a line that isn't text is skipped alone (one such byte used to
+/// drop the whole file), and a file over `IMPORT_MAX_BYTES` is refused
+/// rather than cut mid-rule.
+fn import_limits_self_test() -> bool {
+    let mut long = alloc::string::String::from("PATTERN SUSPICIOUS Custom.Test.Long ");
+    long.extend(core::iter::repeat_n('x', MAX_DYN_NEEDLE_LEN + 4));
+    let long_report = import_text(&long);
+    let long_refused = long_report.added == 0 && long_report.skipped == 1;
+    let mixed = import_bytes(b"\xff\xfe not text\nPATTERN INFO Custom.Test.Text text-needle\n");
+    let bad_text_skipped = mixed.added == 1 && mixed.skipped == 1;
+    let path = "/tmp/avsig-oversize.txt";
+    let _ = vfs::remove(path, false);
+    let oversize_refused = (|| {
+        let descriptor = vfs::open_file(path, true, true, true, 0o600, true).ok()?;
+        let line = [b'#'; 4096];
+        let mut written = 0;
+        while written <= IMPORT_MAX_BYTES {
+            match vfs::write(descriptor, &line, false) {
+                Ok(count) if count > 0 => written += count,
+                _ => break,
+            }
+        }
+        let _ = vfs::close(descriptor);
+        Some(
+            written > IMPORT_MAX_BYTES
+                && matches!(import_signatures(path), Err(vfs::VfsError::FileTooLarge)),
+        )
+    })()
+    .unwrap_or(false);
+    let _ = vfs::remove(path, false);
+    let verified = long_refused && bad_text_skipped && oversize_refused;
+    crate::serial::format(format_args!(
+        "AEROS_AV_IMPORT long_needle_refused={} bad_text_skipped={} oversize_refused={} verified={}\n",
+        long_refused, bad_text_skipped, oversize_refused, verified
+    ));
+    verified
 }

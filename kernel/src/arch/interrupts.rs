@@ -102,6 +102,8 @@ struct DescriptorTablePointer {
 #[repr(align(16))]
 struct IdtStorage(UnsafeCell<[IdtEntry; IDT_ENTRIES]>);
 
+// SAFETY: written only by `init` on the bootstrap processor before any
+// other processor loads the table; read by the processor afterwards.
 unsafe impl Sync for IdtStorage {}
 
 static IDT: IdtStorage = IdtStorage(UnsafeCell::new([IdtEntry::MISSING; IDT_ENTRIES]));
@@ -131,12 +133,26 @@ pub struct InterruptFrame {
 }
 
 impl InterruptFrame {
+    /// The interrupted stack pointer: in 64-bit mode the processor always
+    /// pushes ss and rsp after rflags, so it is word 20 of the frame.
+    fn saved_rsp(&self) -> u64 {
+        let base = self as *const InterruptFrame as *const u64;
+        // SAFETY: every frame is the one `interrupt_common` builds on top of
+        // the processor's own push, so word 20 exists.
+        unsafe { core::ptr::read(base.add(20)) }
+    }
+
+    fn set_saved_rsp(&mut self, rsp: u64) {
+        let base = self as *mut InterruptFrame as *mut u64;
+        // SAFETY: as in `saved_rsp`; `iretq` loads it back.
+        unsafe { core::ptr::write(base.add(20), rsp) };
+    }
+
     pub fn fork_snapshot(&self) -> Option<user::ForkSnapshot> {
         if self.cs & 3 != 3 {
             return None;
         }
-        let base = self as *const InterruptFrame as *const u64;
-        let rsp = unsafe { core::ptr::read(base.add(20)) };
+        let rsp = self.saved_rsp();
         Some(user::ForkSnapshot {
             r15: self.r15,
             r14: self.r14,
@@ -163,7 +179,6 @@ impl InterruptFrame {
         if self.cs & 3 != 3 {
             return None;
         }
-        let base = self as *const InterruptFrame as *const u64;
         Some(user::UserRegs {
             rax: self.rax,
             rbx: self.rbx,
@@ -182,7 +197,7 @@ impl InterruptFrame {
             r15: self.r15,
             rip: self.rip,
             rflags: self.rflags,
-            rsp: unsafe { core::ptr::read(base.add(20)) },
+            rsp: self.saved_rsp(),
         })
     }
 
@@ -204,8 +219,7 @@ impl InterruptFrame {
         self.r15 = regs.r15;
         self.rip = regs.rip;
         self.rflags = regs.rflags;
-        let base = self as *mut InterruptFrame as *mut u64;
-        unsafe { core::ptr::write(base.add(20), regs.rsp) };
+        self.set_saved_rsp(regs.rsp);
     }
 
     /// Timer tick that interrupted a user process: hands it any pending
@@ -254,10 +268,7 @@ impl InterruptFrame {
 
     pub fn set_return(&mut self, rip: u64, rsp: u64) {
         self.rip = rip;
-        let base = self as *mut InterruptFrame as *mut u64;
-        unsafe {
-            core::ptr::write(base.add(20), rsp);
-        }
+        self.set_saved_rsp(rsp);
     }
 }
 
@@ -291,6 +302,9 @@ macro_rules! vector_with_error {
 }
 
 #[unsafe(naked)]
+/// # Safety
+/// Only jumped to from the `vector_*` stubs, with the vector and an error
+/// code (real or 0) pushed on top of the processor's frame.
 unsafe extern "C" fn interrupt_common() -> ! {
     naked_asm!(
         "push rax",
@@ -398,6 +412,8 @@ vector_without_error!(vector_128, 128);
 vector_without_error!(vector_default, 255);
 
 pub fn init() {
+    // SAFETY: runs once on the bootstrap processor before interrupts are on
+    // and before any processor loads the table; the PIC ports are masked.
     unsafe {
         arch::outb(0x21, 0xff);
         arch::outb(0xa1, 0xff);
@@ -471,6 +487,7 @@ pub fn load() {
         limit: (core::mem::size_of::<[IdtEntry; IDT_ENTRIES]>() - 1) as u16,
         base: IDT.0.get() as u64,
     };
+    // SAFETY: the table is a static that `init` filled with valid gates.
     unsafe {
         asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
     }
@@ -478,6 +495,7 @@ pub fn load() {
 
 pub fn self_test() -> bool {
     BREAKPOINT_HIT.store(false, Ordering::Release);
+    // SAFETY: vector 3 has a handler that just records the hit.
     unsafe {
         asm!("int3", options(nomem, nostack));
     }
@@ -485,6 +503,8 @@ pub fn self_test() -> bool {
 }
 
 extern "C" fn aeros_interrupt_dispatch(frame: *mut InterruptFrame) -> u64 {
+    // SAFETY (here and in `interrupt_inner`): `interrupt_common` passes the
+    // frame it just built on this processor's stack; it outlives the call.
     let from_user = unsafe { (*frame).cs } & 3 == 3;
     if !from_user || !crate::kernel_lock::active() {
         return interrupt_inner(frame);
@@ -495,6 +515,7 @@ extern "C" fn aeros_interrupt_dispatch(frame: *mut InterruptFrame) -> u64 {
     if entry.kill != 0 {
         // The task ends without the handler running, so the interrupt that
         // caught it must still be acknowledged or its line stays blocked.
+        // SAFETY: as above.
         let vector = unsafe { (*frame).vector };
         match vector {
             32..=47 => end_legacy_interrupt(vector as u8),
@@ -517,6 +538,7 @@ extern "C" fn aeros_interrupt_dispatch(frame: *mut InterruptFrame) -> u64 {
 }
 
 fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
+    // SAFETY: see `aeros_interrupt_dispatch`.
     let frame = unsafe { &mut *frame };
     #[cfg(feature = "screen-log")]
     {
@@ -524,11 +546,11 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
             count.fetch_add(1, Ordering::Relaxed);
         }
         if frame.vector == 2 && NMI_WANTED.swap(false, Ordering::AcqRel) {
-            let rsp =
-                unsafe { core::ptr::read((frame as *const InterruptFrame as *const u64).add(20)) };
+            let rsp = frame.saved_rsp();
             for (index, slot) in NMI_STACK.iter().enumerate() {
                 let address = rsp.wrapping_add(index as u64 * 8);
                 let value = if super::paging::kernel_range_mapped(address, 8) {
+                    // SAFETY: checked mapped just above.
                     unsafe { core::ptr::read_volatile(address as *const u64) }
                 } else {
                     0
@@ -574,9 +596,9 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
             // The Linux guest's core: its tick only makes the guest exit so
             // the hypervisor can deliver interrupts; it must not schedule.
             // By APIC id: the guest rewrites TSC_AUX, which `this_cpu` reads.
-            if crate::smp::current_logical()
-                .is_some_and(|cpu| cpu < 64 && TICK_ONLY_CPUS.load(Ordering::Acquire) & (1 << cpu) != 0)
-            {
+            if crate::smp::current_logical().is_some_and(|cpu| {
+                cpu < 64 && TICK_ONLY_CPUS.load(Ordering::Acquire) & (1 << cpu) != 0
+            }) {
                 return 0;
             }
             // With user tasks on several processors only the tick that caught
@@ -772,8 +794,7 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
                     crate::trace::for_each(|entry| {
                         if index >= skip {
                             serial::format(format_args!(
-                                "AEROS_FAULT_TRACE pid={} {}({}) arg0={:#x}
-",
+                                "AEROS_FAULT_TRACE pid={} {}({}) arg0={:#x}\n",
                                 entry.task,
                                 crate::syscall::linux_syscall_name(entry.number),
                                 entry.number,
@@ -793,8 +814,7 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
                 user::terminate_fault(frame.vector, frame.error, fault_address);
                 return 1;
             }
-            let frame_words = frame as *const InterruptFrame as *const u64;
-            let saved_rsp = unsafe { core::ptr::read(frame_words.add(20)) };
+            let saved_rsp = frame.saved_rsp();
             serial::format(format_args!(
                 "AEROS_EXCEPTION vector={} error={:#x} rip={:#x} cs={:#x} rflags={:#x} cr2={:#x} rsp={:#x}\n",
                 frame.vector,
@@ -806,9 +826,11 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
                 saved_rsp
             ));
             // A few words of the interrupted stack: what called into here.
-            if saved_rsp >= 0x1000 && saved_rsp & 7 == 0 {
+            // Only a mapped stack: a fault on a bad one must not fault again.
+            if saved_rsp & 7 == 0 && super::paging::kernel_range_mapped(saved_rsp, 64) {
                 let mut words = [0u64; 8];
                 for (index, word) in words.iter_mut().enumerate() {
+                    // SAFETY: the 64 bytes were checked mapped above.
                     *word = unsafe {
                         core::ptr::read_volatile((saved_rsp as usize as *const u64).add(index))
                     };
@@ -819,8 +841,7 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
                 ));
             }
             serial::format(format_args!(
-                "AEROS_EXCEPTION_CPU cpu={} apic={} task={} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} r12={:#x} r15={:#x}
-",
+                "AEROS_EXCEPTION_CPU cpu={} apic={} task={} rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} r12={:#x} r15={:#x}\n",
                 crate::kernel_lock::this_cpu(),
                 crate::arch::apic::current_id(),
                 crate::scheduler::current_task_id(),
@@ -848,6 +869,7 @@ pub fn timer_self_test(frequency: u32, required_ticks: u64) -> Option<u64> {
         return None;
     }
     while TIMER_TICKS.load(Ordering::Acquire) < required_ticks {
+        // SAFETY: the timer under test wakes the halt.
         unsafe {
             asm!("hlt", options(nomem, nostack));
         }
@@ -878,6 +900,7 @@ pub fn ioapic_timer_self_test(frequency: u32, required_ticks: u64) -> Option<u64
     }
     IOAPIC_TIMER_TICKS.store(0, Ordering::Release);
     let divisor = (1_193_182u32 / frequency).clamp(1, u16::MAX as u32) as u16;
+    // SAFETY: the legacy PIC and PIT ports, which only this code drives.
     unsafe {
         arch::outb(0x21, 0xff);
         arch::outb(0xa1, 0xff);
@@ -892,6 +915,7 @@ pub fn ioapic_timer_self_test(frequency: u32, required_ticks: u64) -> Option<u64
             arch::disable_interrupts();
             return None;
         }
+        // SAFETY: the timer under test wakes the halt.
         unsafe {
             asm!("hlt", options(nomem, nostack));
         }
@@ -906,6 +930,7 @@ pub fn start_legacy_timer(frequency: u32) -> bool {
     }
     let divisor = (1_193_182u32 / frequency).clamp(1, u16::MAX as u32) as u16;
     TIMER_TICKS.store(0, Ordering::Release);
+    // SAFETY: as in `ioapic_timer_self_test`.
     unsafe {
         remap_legacy_pic();
         arch::outb(0x21, 0xfe);
@@ -919,12 +944,15 @@ pub fn start_legacy_timer(frequency: u32) -> bool {
 }
 
 pub fn stop_legacy_timer() {
+    // SAFETY: as in `ioapic_timer_self_test`.
     unsafe {
         asm!("cli", options(nomem, nostack, preserves_flags));
         arch::outb(0x21, 0xff);
     }
 }
 
+/// # Safety
+/// `handler` must be an entry stub built by the `vector_*` macros.
 unsafe fn set(
     entries: &mut [IdtEntry; IDT_ENTRIES],
     vector: usize,
@@ -936,6 +964,7 @@ unsafe fn set(
 }
 
 fn end_legacy_interrupt(vector: u8) {
+    // SAFETY: end-of-interrupt to the legacy PIC.
     unsafe {
         if vector >= 40 {
             arch::outb(0xa0, 0x20);
@@ -944,7 +973,10 @@ fn end_legacy_interrupt(vector: u8) {
     }
 }
 
+/// # Safety
+/// Moves the legacy PIC's vectors to 32..48; the caller has interrupts off.
 unsafe fn remap_legacy_pic() {
+    // SAFETY: the caller's.
     unsafe {
         arch::outb(0x20, 0x11);
         io_wait();
@@ -965,7 +997,10 @@ unsafe fn remap_legacy_pic() {
     }
 }
 
+/// # Safety
+/// None beyond port 0x80 being the unused POST port.
 unsafe fn io_wait() {
+    // SAFETY: a write to the unused POST port, only to wait.
     unsafe {
         arch::outb(0x80, 0);
     }
@@ -973,6 +1008,7 @@ unsafe fn io_wait() {
 
 fn read_cr2() -> u64 {
     let address: u64;
+    // SAFETY: reading CR2 has no side effects.
     unsafe {
         asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags));
     }

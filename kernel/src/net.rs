@@ -12,6 +12,8 @@ struct NetworkConfig {
     mac: [u8; 6],
     gateway_mac: [u8; 6],
     local_ip: [u8; 4],
+    gateway_ip: [u8; 4],
+    mask: [u8; 4],
     dns_ip: [u8; 4],
     ready: bool,
 }
@@ -21,9 +23,25 @@ impl NetworkConfig {
         mac: [0; 6],
         gateway_mac: [0; 6],
         local_ip: [0; 4],
+        gateway_ip: [0; 4],
+        mask: [0; 4],
         dns_ip: [0; 4],
         ready: false,
     };
+
+    /// Whether `ip` is another host on this network: inside the subnet, not
+    /// the router, not this host, not the subnet's own or broadcast address.
+    fn on_link(&self, ip: [u8; 4]) -> bool {
+        let bits = u32::from_be_bytes(self.mask).leading_ones();
+        let bits = if (8..=30).contains(&bits) { bits } else { 24 };
+        let mask = u32::MAX << (32 - bits);
+        let host = u32::from_be_bytes(ip);
+        host & mask == u32::from_be_bytes(self.local_ip) & mask
+            && ip != self.local_ip
+            && ip != self.gateway_ip
+            && host & !mask != 0
+            && host & !mask != !mask
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -102,6 +120,7 @@ struct DhcpLease {
     ack: bool,
     address: [u8; 4],
     gateway: [u8; 4],
+    mask: [u8; 4],
     dns: [u8; 4],
     lease_seconds: u32,
     verified: bool,
@@ -114,6 +133,7 @@ impl DhcpLease {
         ack: false,
         address: [0; 4],
         gateway: [0; 4],
+        mask: [0; 4],
         dns: [0; 4],
         lease_seconds: 0,
         verified: false,
@@ -121,10 +141,11 @@ impl DhcpLease {
 }
 
 #[derive(Clone, Copy)]
-struct DhcpReply {
+pub(crate) struct DhcpReply {
     kind: u8,
     address: [u8; 4],
     gateway: [u8; 4],
+    mask: [u8; 4],
     dns: [u8; 4],
     server: [u8; 4],
     lease_seconds: u32,
@@ -136,6 +157,8 @@ pub fn self_test(link: &NetworkReport) -> InternetReport {
         mac: link.mac,
         gateway_mac: link.gateway_mac,
         local_ip: lease.address,
+        gateway_ip: lease.gateway,
+        mask: lease.mask,
         dns_ip: lease.dns,
         ready: link.verified && lease.verified,
     };
@@ -242,12 +265,14 @@ pub fn self_test(link: &NetworkReport) -> InternetReport {
 }
 
 fn dhcp_test(mac: [u8; 6]) -> DhcpLease {
-    let transaction = 0x4145_524fu32;
+    // A fresh transaction id for every exchange (rule 19), so a reply
+    // written for an earlier one isn't taken.
+    let transaction = crate::random::next_u64() as u32;
     let mut message = [0u8; 300];
     build_dhcp_message(&mut message, mac, transaction, 1, [0; 4], [0; 4]);
     let discover_sent = send_dhcp(&message, transaction as u16);
     let Some(offer) = discover_sent
-        .then(|| receive_dhcp(mac, transaction, 2))
+        .then(|| receive_dhcp(mac, transaction, 2, None))
         .flatten()
     else {
         return DhcpLease::EMPTY;
@@ -262,7 +287,7 @@ fn dhcp_test(mac: [u8; 6]) -> DhcpLease {
     );
     let request_sent = send_dhcp(&message, transaction as u16 ^ 0x5a5a);
     let Some(ack) = request_sent
-        .then(|| receive_dhcp(mac, transaction, 5))
+        .then(|| receive_dhcp(mac, transaction, 5, Some(offer.server)))
         .flatten()
     else {
         return DhcpLease {
@@ -286,6 +311,11 @@ fn dhcp_test(mac: [u8; 6]) -> DhcpLease {
     } else {
         ack.dns
     };
+    let mask = if ack.mask == [0; 4] {
+        offer.mask
+    } else {
+        ack.mask
+    };
     let lease_seconds = ack.lease_seconds.max(offer.lease_seconds);
     let verified = ack.kind == 5
         && address == offer.address
@@ -299,6 +329,7 @@ fn dhcp_test(mac: [u8; 6]) -> DhcpLease {
         ack: true,
         address,
         gateway,
+        mask,
         dns,
         lease_seconds,
         verified,
@@ -369,10 +400,24 @@ fn send_dhcp(message: &[u8; 300], identity: u16) -> bool {
     crate::nic::transmit(&packet)
 }
 
-fn receive_dhcp(mac: [u8; 6], transaction: u32, expected_kind: u8) -> Option<DhcpReply> {
+/// How long to wait for the server's answer. Waiting by time, not by frames:
+/// a busy network (ARP, mDNS, IPv6) can bring a dozen others first.
+const DHCP_WAIT_NS: u64 = 3_000_000_000;
+
+/// The next reply of `expected_kind` for `transaction`; with `server`, only
+/// one from that server (the ACK must come from the server that offered).
+fn receive_dhcp(
+    mac: [u8; 6],
+    transaction: u32,
+    expected_kind: u8,
+    server: Option<[u8; 4]>,
+) -> Option<DhcpReply> {
     let mut packet = [0u8; 2048];
-    for _ in 0..12 {
-        let length = crate::nic::receive(&mut packet)?;
+    let deadline = crate::time::monotonic_nanoseconds().saturating_add(DHCP_WAIT_NS);
+    while crate::time::monotonic_nanoseconds() < deadline {
+        let Some(length) = crate::nic::try_receive(&mut packet) else {
+            continue;
+        };
         if length < 282
             || packet[..6] != mac && packet[..6] != [0xff; 6]
             || packet[12..14] != [0x08, 0x00]
@@ -414,45 +459,114 @@ fn receive_dhcp(mac: [u8; 6], transaction: u32, expected_kind: u8) -> Option<Dhc
         {
             continue;
         }
-        let mut reply = DhcpReply {
-            kind: 0,
-            address: [message[16], message[17], message[18], message[19]],
-            gateway: [0; 4],
-            dns: [0; 4],
-            server: [0; 4],
-            lease_seconds: 0,
-        };
-        let mut cursor = 240;
-        while cursor < message.len() {
-            let option = message[cursor];
-            cursor += 1;
-            if option == 255 {
-                break;
-            }
-            if option == 0 {
-                continue;
-            }
-            let size = *message.get(cursor)? as usize;
-            cursor += 1;
-            let end = cursor.checked_add(size)?;
-            let value = message.get(cursor..end)?;
-            match option {
-                3 if size >= 4 => reply.gateway.copy_from_slice(&value[..4]),
-                6 if size >= 4 => reply.dns.copy_from_slice(&value[..4]),
-                51 if size == 4 => {
-                    reply.lease_seconds = u32::from_be_bytes(value.try_into().ok()?);
-                }
-                53 if size == 1 => reply.kind = value[0],
-                54 if size == 4 => reply.server.copy_from_slice(value),
-                _ => {}
-            }
-            cursor = end;
-        }
-        if reply.kind == expected_kind {
+        // One malformed packet is skipped; the real answer may follow.
+        if let Some(reply) = parse_dhcp_options(message)
+            && reply.kind == expected_kind
+            && server.is_none_or(|server| from_server(&reply, server))
+        {
             return Some(reply);
         }
     }
     None
+}
+
+/// Whether `reply` comes from `server` (an offer without a server id can't
+/// be held to one).
+fn from_server(reply: &DhcpReply, server: [u8; 4]) -> bool {
+    server == [0; 4] || reply.server == server
+}
+
+/// An ACK from a second server on the network (handing out its own router
+/// and DNS) is not taken for the one requested.
+#[cfg(feature = "boot-test")]
+pub fn dhcp_server_self_test() -> bool {
+    let reply = |server: [u8; 4]| DhcpReply {
+        kind: 5,
+        address: [10, 0, 2, 15],
+        gateway: [10, 0, 2, 66],
+        mask: [255, 255, 255, 0],
+        dns: [10, 0, 2, 66],
+        server,
+        lease_seconds: 3600,
+    };
+    from_server(&reply([10, 0, 2, 2]), [10, 0, 2, 2])
+        && !from_server(&reply([10, 0, 2, 66]), [10, 0, 2, 2])
+        && !from_server(&reply([0; 4]), [10, 0, 2, 2])
+        && from_server(&reply([10, 0, 2, 66]), [0; 4])
+}
+
+pub(crate) fn parse_dhcp_options(message: &[u8]) -> Option<DhcpReply> {
+    let mut reply = DhcpReply {
+        kind: 0,
+        address: message.get(16..20)?.try_into().ok()?,
+        gateway: [0; 4],
+        mask: [0; 4],
+        dns: [0; 4],
+        server: [0; 4],
+        lease_seconds: 0,
+    };
+    let mut cursor = 240;
+    while cursor < message.len() {
+        let option = message[cursor];
+        cursor += 1;
+        if option == 255 {
+            break;
+        }
+        if option == 0 {
+            continue;
+        }
+        let size = *message.get(cursor)? as usize;
+        cursor += 1;
+        let end = cursor.checked_add(size)?;
+        let value = message.get(cursor..end)?;
+        match option {
+            1 if size == 4 => reply.mask.copy_from_slice(value),
+            3 if size >= 4 => reply.gateway.copy_from_slice(&value[..4]),
+            6 if size >= 4 => reply.dns.copy_from_slice(&value[..4]),
+            51 if size == 4 => {
+                reply.lease_seconds = u32::from_be_bytes(value.try_into().ok()?);
+            }
+            53 if size == 1 => reply.kind = value[0],
+            54 if size == 4 => reply.server.copy_from_slice(value),
+            _ => {}
+        }
+        cursor = end;
+    }
+    Some(reply)
+}
+
+/// When the current lease was taken and how long it lasts (0: none known).
+static LEASE_AT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static LEASE_SECONDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RENEW_AFTER_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn note_lease(seconds: u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    LEASE_AT_NS.store(crate::time::monotonic_nanoseconds(), Relaxed);
+    LEASE_SECONDS.store(u64::from(seconds), Relaxed);
+    RENEW_AFTER_NS.store(0, Relaxed);
+}
+
+/// Called from the desktop loop: the address is renewed halfway through its
+/// lease (as DHCP clients do), so the router doesn't hand it to another
+/// device while AerOS still uses it. A failed renewal is tried again a
+/// minute later.
+pub fn tick(now_ns: u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let seconds = LEASE_SECONDS.load(Relaxed);
+    if seconds == 0 || !is_ready() {
+        return;
+    }
+    let half = LEASE_AT_NS
+        .load(Relaxed)
+        .saturating_add(seconds * 500_000_000);
+    if now_ns < half || now_ns < RENEW_AFTER_NS.load(Relaxed) {
+        return;
+    }
+    let mac = CONFIG.lock().mac;
+    if !configure_dhcp(mac) {
+        RENEW_AFTER_NS.store(now_ns + 60_000_000_000, Relaxed);
+    }
 }
 
 fn valid_unicast(address: [u8; 4]) -> bool {
@@ -467,24 +581,52 @@ pub fn is_ready() -> bool {
 /// Leases an address over a link that came up after boot (Wi-Fi) and finds
 /// the router's MAC.
 pub fn configure_dhcp(mac: [u8; 6]) -> bool {
+    let previous = *CONFIG.lock();
     for _ in 0..3 {
         let lease = dhcp_test(mac);
         if !lease.verified {
             continue;
         }
-        let Some(gateway_mac) = resolve_mac(mac, lease.address, lease.gateway) else {
+        // A renewal on the same link with the same router keeps the router's
+        // card address from the first join: asking again would let anyone
+        // on the network answer first and become the router.
+        let pinned =
+            (previous.ready && previous.mac == mac && previous.gateway_ip == lease.gateway)
+                .then_some(previous.gateway_mac);
+        let Some(gateway_mac) = pinned.or_else(|| resolve_mac(mac, lease.address, lease.gateway))
+        else {
             continue;
         };
         *CONFIG.lock() = NetworkConfig {
             mac,
             gateway_mac,
             local_ip: lease.address,
+            gateway_ip: lease.gateway,
+            mask: lease.mask,
             dns_ip: lease.dns,
             ready: true,
         };
+        note_lease(lease.lease_seconds);
         return true;
     }
     false
+}
+
+/// A renewal keeps the router's card address it already had (a stand-in
+/// value is put in first; the real one is restored after).
+#[cfg(feature = "boot-test")]
+pub fn renewal_keeps_router_self_test() -> bool {
+    let real = *CONFIG.lock();
+    if !real.ready {
+        return false;
+    }
+    let stand_in = [0x02, 0x52, 0x45, 0x4e, 0x45, 0x57];
+    CONFIG.lock().gateway_mac = stand_in;
+    let renewed = configure_dhcp(real.mac);
+    let kept = CONFIG.lock().gateway_mac == stand_in;
+    let mut config = CONFIG.lock();
+    config.gateway_mac = real.gateway_mac;
+    renewed && kept
 }
 
 /// The link went away.
@@ -699,21 +841,12 @@ pub fn receive_udp(
     destination_port: u16,
     payload: &mut [u8],
 ) -> Option<UdpDatagram> {
-    if payload.len() > MAX_UDP_PAYLOAD || source_port == 0 || destination_port == 0 {
-        return None;
-    }
-    if !is_ready() && !crate::tcpnet::is_local(crate::ip::v4(source)) {
-        return None;
-    }
-    let slot = crate::udp::slot_of_port(destination_port)?;
+    crate::udp::slot_of_port(destination_port)?;
     let deadline = crate::time::monotonic_nanoseconds().saturating_add(500_000_000);
     loop {
-        crate::tcpnet::poll();
-        if let Some(received) =
-            crate::udp::take(slot, Some((crate::ip::v4(source), source_port)), payload)
-        {
+        if let Some(bytes) = try_receive_udp(source, source_port, destination_port, payload) {
             return Some(UdpDatagram {
-                bytes: received.length,
+                bytes,
                 source: crate::ip::v4(source),
                 source_port,
             });
@@ -723,6 +856,26 @@ pub fn receive_udp(
         }
         core::hint::spin_loop();
     }
+}
+
+/// One datagram from `source:source_port` to `destination_port` if one has
+/// come, without waiting; its length.
+pub fn try_receive_udp(
+    source: [u8; 4],
+    source_port: u16,
+    destination_port: u16,
+    payload: &mut [u8],
+) -> Option<usize> {
+    if payload.len() > MAX_UDP_PAYLOAD || source_port == 0 || destination_port == 0 {
+        return None;
+    }
+    if !is_ready() && !crate::tcpnet::is_local(crate::ip::v4(source)) {
+        return None;
+    }
+    let slot = crate::udp::slot_of_port(destination_port)?;
+    crate::tcpnet::poll();
+    crate::udp::take(slot, Some((crate::ip::v4(source), source_port)), payload)
+        .map(|received| received.length)
 }
 
 /// A datagram to any address: IPv4 through `send_udp`, IPv6 through the
@@ -825,7 +978,7 @@ fn dns_test() -> DnsReport {
     let udp_rx = datagram.is_some();
     let checksum_valid = udp_rx;
     let parsed = datagram
-        .map(|datagram| parse_dns(&received[..datagram.bytes], 0xa311))
+        .map(|datagram| parse_dns(&received[..datagram.bytes], 0xa311, &DNS_QUERY[12..]))
         .unwrap_or((false, 0, [0; 4]));
     DnsReport {
         udp_tx,
@@ -955,47 +1108,93 @@ pub fn resolve6(name: &str) -> Option<crate::ip::Address> {
     let mut response = [0u8; MAX_UDP_PAYLOAD];
     let datagram = receive_udp(config.dns_ip, 53, source_port, &mut response)?;
     let mut found = [0u8; 16];
-    let (ok, answers) = parse_dns_records(&response[..datagram.bytes], transaction, 28, &mut found);
+    let (ok, answers) = parse_dns_records(
+        &response[..datagram.bytes],
+        transaction,
+        &query[12..cursor],
+        28,
+        &mut found,
+    );
     (ok && answers != 0 && found != [0; 16]).then_some(found)
 }
 
 pub fn resolve(name: &str) -> DnsLookup {
-    let config = *CONFIG.lock();
     let mut lookup = DnsLookup {
-        server: config.dns_ip,
+        server: CONFIG.lock().dns_ip,
         address: [0; 4],
         answers: 0,
         verified: false,
     };
-    if !config.ready {
+    let Some(pending) = resolve_start(name) else {
         return lookup;
+    };
+    let deadline = crate::time::monotonic_nanoseconds().saturating_add(500_000_000);
+    loop {
+        if let Some((answers, address)) = resolve_poll(&pending) {
+            lookup.address = address;
+            lookup.answers = answers;
+            lookup.verified = answers != 0 && address != [0; 4];
+            return lookup;
+        }
+        if crate::time::monotonic_nanoseconds() >= deadline {
+            return lookup;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// A DNS question that was sent and is waiting for its answer.
+pub struct DnsPending {
+    server: [u8; 4],
+    transaction: u16,
+    port: u16,
+    query: [u8; 272],
+    length: usize,
+}
+
+/// Sends an A query for `name` without waiting for the answer.
+pub fn resolve_start(name: &str) -> Option<DnsPending> {
+    let config = *CONFIG.lock();
+    if !config.ready {
+        return None;
     }
     let (transaction, source_port) = dns_identity();
     let mut query = [0u8; 272];
     query[..2].copy_from_slice(&transaction.to_be_bytes());
     query[2..4].copy_from_slice(&0x0100u16.to_be_bytes());
     query[4..6].copy_from_slice(&1u16.to_be_bytes());
-    let Some(mut cursor) = encode_dns_name(name, &mut query, 12) else {
-        return lookup;
-    };
+    let mut cursor = encode_dns_name(name, &mut query, 12)?;
     if cursor + 4 > query.len() {
-        return lookup;
+        return None;
     }
     query[cursor..cursor + 2].copy_from_slice(&1u16.to_be_bytes());
     query[cursor + 2..cursor + 4].copy_from_slice(&1u16.to_be_bytes());
     cursor += 4;
     if !send_udp(config.dns_ip, source_port, 53, &query[..cursor]) {
-        return lookup;
+        return None;
     }
+    Some(DnsPending {
+        server: config.dns_ip,
+        transaction,
+        port: source_port,
+        query,
+        length: cursor,
+    })
+}
+
+/// The answer to `pending` once a well-formed one has come: its record count
+/// and address. Malformed or mismatched replies are skipped.
+pub fn resolve_poll(pending: &DnsPending) -> Option<(u16, [u8; 4])> {
     let mut response = [0u8; MAX_UDP_PAYLOAD];
-    let Some(datagram) = receive_udp(config.dns_ip, 53, source_port, &mut response) else {
-        return lookup;
-    };
-    let parsed = parse_dns(&response[..datagram.bytes], transaction);
-    lookup.address = parsed.2;
-    lookup.answers = parsed.1;
-    lookup.verified = parsed.0 && parsed.1 != 0 && parsed.2 != [0; 4];
-    lookup
+    let question = pending.query.get(12..pending.length)?;
+    while let Some(bytes) = try_receive_udp(pending.server, 53, pending.port, &mut response) {
+        let (ok, answers, address) =
+            parse_dns(response.get(..bytes)?, pending.transaction, question);
+        if ok {
+            return Some((answers, address));
+        }
+    }
+    None
 }
 
 const HTTP_CONNECT_NS: u64 = 10_000_000_000;
@@ -1378,13 +1577,35 @@ pub fn local_address() -> [u8; 4] {
     CONFIG.lock().local_ip
 }
 
+/// Address, prefix length, router and DNS server.
+pub type Lease = ([u8; 4], u8, [u8; 4], [u8; 4]);
+
+/// The leased address, its prefix length, the router and the DNS server,
+/// for handing to the Linux guest (which shares this host's address).
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn lease() -> Option<Lease> {
+    let config = *CONFIG.lock();
+    if !config.ready || config.local_ip == [0; 4] || config.gateway_ip == [0; 4] {
+        return None;
+    }
+    let bits = u32::from_be_bytes(config.mask).leading_ones() as u8;
+    let prefix = if (8..=30).contains(&bits) { bits } else { 24 };
+    Some((config.local_ip, prefix, config.gateway_ip, config.dns_ip))
+}
+
 /// Devices on the same network (a phone, say) and their card addresses, so
 /// replies go straight to them instead of through the router.
-static NEIGHBORS: TicketLock<([([u8; 4], [u8; 6]); 8], usize)> = TicketLock::new(([([0; 4], [0; 6]); 8], 0));
+/// (address, card address) pairs and the next slot to reuse.
+type NeighborTable = ([([u8; 4], [u8; 6]); 8], usize);
+
+static NEIGHBORS: TicketLock<NeighborTable> = TicketLock::new(([([0; 4], [0; 6]); 8], 0));
 
 fn remember_neighbor(ip: [u8; 4], mac: [u8; 6]) {
     let config = *CONFIG.lock();
-    if !config.ready || mac == config.gateway_mac || ip == [0; 4] || mac[0] & 1 != 0 {
+    // Only hosts on this network: a frame claiming to come from an address
+    // out on the internet (the DNS server, say) must not move that address
+    // off the router (pinned at DHCP) to whoever sent the frame.
+    if !config.ready || mac == config.gateway_mac || !config.on_link(ip) || mac[0] & 1 != 0 {
         return;
     }
     let mut neighbors = NEIGHBORS.lock();
@@ -1402,8 +1623,43 @@ fn next_hop(config: &NetworkConfig, destination: [u8; 4]) -> [u8; 6] {
         .lock()
         .0
         .iter()
-        .find(|entry| entry.0 == destination)
+        .find(|entry| entry.0 == destination && config.on_link(destination))
         .map_or(config.gateway_mac, |entry| entry.1)
+}
+
+/// A frame from a neighbor claiming an internet address leaves that address
+/// on the router; one from a real neighbor is learned (then forgotten).
+#[cfg(feature = "boot-test")]
+pub fn neighbor_self_test() -> bool {
+    let config = *CONFIG.lock();
+    if !config.ready {
+        return false;
+    }
+    let attacker = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01];
+    let mut frame = [0u8; 60];
+    frame[..6].copy_from_slice(&config.mac);
+    frame[6..12].copy_from_slice(&attacker);
+    frame[12..14].copy_from_slice(&[0x08, 0x00]);
+    frame[14] = 0x45;
+    let outside = [[1, 1, 1, 1], [8, 8, 4, 4], [93, 184, 216, 34]];
+    for address in outside {
+        frame[26..30].copy_from_slice(&address);
+        let _ = handle_link_frame(&frame);
+    }
+    let mut neighbor = config.local_ip;
+    neighbor[3] = if neighbor[3] == 77 { 78 } else { 77 };
+    frame[26..30].copy_from_slice(&neighbor);
+    let _ = handle_link_frame(&frame);
+    let stayed_on_router = outside
+        .iter()
+        .all(|address| next_hop(&config, *address) == config.gateway_mac);
+    let learned = !config.on_link(neighbor) || next_hop(&config, neighbor) == attacker;
+    for entry in NEIGHBORS.lock().0.iter_mut() {
+        if entry.1 == attacker {
+            *entry = ([0; 4], [0; 6]);
+        }
+    }
+    stayed_on_router && learned && next_hop(&config, neighbor) == config.gateway_mac
 }
 
 /// Learns neighbors from a received frame and answers ARP requests for this
@@ -1422,14 +1678,20 @@ pub fn handle_link_frame(frame: &[u8]) -> bool {
             false
         }
         0x0806 => {
-            if frame[14..22] != [0, 1, 8, 0, 6, 4, 0, 1] && frame[14..22] != [0, 1, 8, 0, 6, 4, 0, 2] {
+            if frame[14..22] != [0, 1, 8, 0, 6, 4, 0, 1]
+                && frame[14..22] != [0, 1, 8, 0, 6, 4, 0, 2]
+            {
                 return true;
             }
             mac.copy_from_slice(&frame[22..28]);
             ip.copy_from_slice(&frame[28..32]);
             remember_neighbor(ip, mac);
             let config = *CONFIG.lock();
-            if frame[21] == 1 && config.ready && config.local_ip != [0; 4] && frame[38..42] == config.local_ip {
+            if frame[21] == 1
+                && config.ready
+                && config.local_ip != [0; 4]
+                && frame[38..42] == config.local_ip
+            {
                 let mut reply = [0u8; 60];
                 reply[..6].copy_from_slice(&mac);
                 reply[6..12].copy_from_slice(&config.mac);
@@ -1514,7 +1776,7 @@ fn wait_tcp(
     let deadline = crate::time::monotonic_nanoseconds().saturating_add(timeout_ns);
     let mut packet = [0u8; 2048];
     while crate::time::monotonic_nanoseconds() < deadline {
-        let Some(length) = crate::nic::receive(&mut packet) else {
+        let Some(length) = crate::nic::try_receive(&mut packet) else {
             core::hint::spin_loop();
             continue;
         };
@@ -1582,7 +1844,7 @@ fn wait_tcp_any_peer(
     let config = *CONFIG.lock();
     let mut packet = [0u8; 2048];
     while crate::time::monotonic_nanoseconds() < deadline_ns {
-        let Some(length) = crate::nic::receive(&mut packet) else {
+        let Some(length) = crate::nic::try_receive(&mut packet) else {
             core::hint::spin_loop();
             continue;
         };
@@ -1776,9 +2038,9 @@ fn encode_dns_name(name: &str, output: &mut [u8], mut cursor: usize) -> Option<u
     Some(cursor + 1)
 }
 
-fn parse_dns(packet: &[u8], transaction: u16) -> (bool, u16, [u8; 4]) {
+pub(crate) fn parse_dns(packet: &[u8], transaction: u16, question: &[u8]) -> (bool, u16, [u8; 4]) {
     let mut found = [0u8; 16];
-    let (ok, answers) = parse_dns_records(packet, transaction, 1, &mut found);
+    let (ok, answers) = parse_dns_records(packet, transaction, question, 1, &mut found);
     let mut address = [0u8; 4];
     address.copy_from_slice(&found[..4]);
     (ok, answers, address)
@@ -1786,10 +2048,13 @@ fn parse_dns(packet: &[u8], transaction: u16) -> (bool, u16, [u8; 4]) {
 
 /// Checks a DNS response and takes the last record of type `wanted` (1 =
 /// A, 28 = AAAA) from its answers into `found`; returns whether the response
-/// is well formed and how many answers it holds.
+/// is well formed and how many answers it holds. The response must repeat
+/// `question` (the name, type and class asked, as sent): an answer to some
+/// other question, forged or stale, is refused.
 fn parse_dns_records(
     packet: &[u8],
     transaction: u16,
+    question: &[u8],
     wanted: u16,
     found: &mut [u8; 16],
 ) -> (bool, u16) {
@@ -1802,11 +2067,11 @@ fn parse_dns_records(
         return (false, 0);
     }
     let answers = u16::from_be_bytes([packet[6], packet[7]]);
-    let Some(question_end) = skip_dns_name(packet, 12).and_then(|offset| offset.checked_add(4))
-    else {
-        return (false, 0);
-    };
-    if question_end > packet.len() {
+    let question_end = 12 + question.len();
+    if !packet
+        .get(12..question_end)
+        .is_some_and(|asked| asked.eq_ignore_ascii_case(question))
+    {
         return (false, 0);
     }
     let mut cursor = question_end;
@@ -2046,7 +2311,7 @@ pub(crate) fn wait_icmpv6(
     let deadline = crate::time::monotonic_nanoseconds().saturating_add(timeout_ns);
     let mut packet = [0u8; 2048];
     while crate::time::monotonic_nanoseconds() < deadline {
-        let Some(length) = crate::nic::receive(&mut packet) else {
+        let Some(length) = crate::nic::try_receive(&mut packet) else {
             core::hint::spin_loop();
             continue;
         };

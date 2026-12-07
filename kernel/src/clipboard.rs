@@ -36,14 +36,18 @@ struct ScratchCell(UnsafeCell<[u8; CLIP_ENTRY]>);
 unsafe impl Sync for ScratchCell {}
 
 /// The system clipboard.
+#[track_caller]
 pub fn get() -> &'static mut Clipboard {
+    crate::scheduler::expect_desktop();
     // SAFETY: single user (the desktop loop); never held across calls that
     // could re-enter it.
     unsafe { &mut *CLIPBOARD.0.get() }
 }
 
 /// A scratch buffer the size of one entry, for copying text in and out.
+#[track_caller]
 pub fn scratch() -> &'static mut [u8; CLIP_ENTRY] {
+    crate::scheduler::expect_desktop();
     // SAFETY: as for `get`.
     unsafe { &mut *SCRATCH.0.get() }
 }

@@ -80,7 +80,9 @@ pub(super) fn submit(state: &mut DesktopState, line: &str) {
     let line = line.trim();
     if !state.linux_sh.active {
         if !crate::svm::linux_ready() {
-            state.terminal_push_wrapped(format_line(format_args!("{}> {line}", state.display_name())).as_str());
+            state.terminal_push_wrapped(
+                format_line(format_args!("{}> {line}", state.display_name())).as_str(),
+            );
             state.terminal_push_line("Linux is not running on this computer.");
             return;
         }
@@ -88,17 +90,25 @@ pub(super) fn submit(state: &mut DesktopState, line: &str) {
             state.linux_sh.set_cwd("/root");
         }
         if line == "linux" {
-            state.terminal_push_wrapped(format_line(format_args!("{}> linux", state.display_name())).as_str());
+            state.terminal_push_wrapped(
+                format_line(format_args!("{}> linux", state.display_name())).as_str(),
+            );
             state.linux_sh.active = true;
-            state.terminal_push_line("Debian shell: commands run in Linux. Type exit to go back to AerOS.");
+            state.terminal_push_line(
+                "Debian shell: commands run in Linux. Type exit to go back to AerOS.",
+            );
             return;
         }
         // `linux <command>`: one command, then back to the AerOS prompt.
-        state.terminal_push_wrapped(format_line(format_args!("{}> {line}", state.display_name())).as_str());
+        state.terminal_push_wrapped(
+            format_line(format_args!("{}> {line}", state.display_name())).as_str(),
+        );
         start(state, line["linux ".len()..].trim());
         return;
     }
-    state.terminal_push_wrapped(format_line(format_args!("root@debian:{}# {line}", state.linux_sh.cwd())).as_str());
+    state.terminal_push_wrapped(
+        format_line(format_args!("root@debian:{}# {line}", state.linux_sh.cwd())).as_str(),
+    );
     if state.linux_sh.running() {
         state.terminal_push_line("A command is still running (Ctrl+C stops it).");
         return;
@@ -128,35 +138,61 @@ fn start(state: &mut DesktopState, command: &str) {
     let changing = command == "cd" || command.starts_with("cd ");
     if changing {
         let target = command[2..].trim();
-        let _ = write!(body, "cd {} && pwd", if target.is_empty() { "~" } else { target });
+        let _ = write!(
+            body,
+            "cd {} && pwd",
+            if target.is_empty() { "~" } else { target }
+        );
     } else if let Some(rest) = command
         .strip_prefix("apt ")
         .or_else(|| command.strip_prefix("apt-get "))
     {
         // No terminal to answer questions on: say yes and take defaults.
-        let tool = if command.starts_with("apt-get") { "apt-get" } else { "apt" };
-        let asks = ["install", "remove", "purge", "upgrade", "full-upgrade", "autoremove", "dist-upgrade"]
-            .iter()
-            .any(|word| rest.split_whitespace().next() == Some(*word));
-        let yes = if asks && !rest.contains("-y") { " -y" } else { "" };
+        let tool = if command.starts_with("apt-get") {
+            "apt-get"
+        } else {
+            "apt"
+        };
+        let asks = [
+            "install",
+            "remove",
+            "purge",
+            "upgrade",
+            "full-upgrade",
+            "autoremove",
+            "dist-upgrade",
+        ]
+        .iter()
+        .any(|word| rest.split_whitespace().next() == Some(*word));
+        let yes = if asks && !rest.contains("-y") {
+            " -y"
+        } else {
+            ""
+        };
         let _ = write!(body, "DEBIAN_FRONTEND=noninteractive {tool}{yes} {rest}");
     } else {
         let _ = body.push_str_checked(command);
     }
+    let mut directory: shell::Text<384> = shell::Text::new();
+    single_quoted(state.linux_sh.cwd(), &mut directory);
     let mut script: shell::Text<512> = shell::Text::new();
     let _ = write!(
         script,
-        "cd '{}';echo @@S{sequence}>{OUTPUT};({})</dev/null>>{OUTPUT} 2>&1;echo @@E{sequence}_$?>>{OUTPUT}",
-        state.linux_sh.cwd(),
+        "cd {};echo @@S{sequence}>{OUTPUT};({})</dev/null>>{OUTPUT} 2>&1;echo @@E{sequence}_$?>>{OUTPUT}",
+        directory.as_str(),
         body.as_str()
     );
     if script.as_str().len() > COMMAND_BYTES {
         let room = COMMAND_BYTES.saturating_sub(script.as_str().len() - body.as_str().len());
-        state.terminal_push_wrapped(format_line(format_args!(
-            "That command is too long for the Linux bridge here (about {room} characters fit)."
-        )).as_str());
+        state.terminal_push_wrapped(
+            format_line(format_args!(
+                "That command is too long for the Linux bridge here (about {room} characters fit)."
+            ))
+            .as_str(),
+        );
         return;
     }
+    super::note_linux_launch();
     crate::svm::linux_command(3, [0; 4], script.as_str().as_bytes());
     let shell = &mut state.linux_sh;
     shell.sequence = sequence;
@@ -247,4 +283,35 @@ pub(super) fn poll(state: &mut DesktopState, now: u64) -> bool {
         changed = true;
     }
     changed
+}
+
+/// `value` as one shell word: inside single quotes nothing is special, and a
+/// quote in it closes, adds an escaped quote and reopens. A folder name can't
+/// smuggle in a command this way.
+fn single_quoted<const N: usize>(value: &str, out: &mut shell::Text<N>) {
+    out.push_byte(b'\'');
+    for part in value.split_inclusive('\'') {
+        match part.strip_suffix('\'') {
+            Some(before) => {
+                out.push_str_checked(before);
+                out.push_str_checked(r"'\''");
+            }
+            None => {
+                out.push_str_checked(part);
+            }
+        }
+    }
+    out.push_byte(b'\'');
+}
+
+#[cfg(feature = "boot-test")]
+pub(crate) fn quoting_self_test() -> bool {
+    let check = |input: &str, expected: &str| {
+        let mut out: shell::Text<128> = shell::Text::new();
+        single_quoted(input, &mut out);
+        out.as_str() == expected
+    };
+    check("/home/user", "'/home/user'")
+        && check("/tmp/a'b", r"'/tmp/a'\''b'")
+        && check("x';reboot;'", r"'x'\'';reboot;'\'''")
 }

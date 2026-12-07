@@ -138,6 +138,7 @@ const SHA384_H0: [u64; 8] = [
     0x47b5481dbefa4fa4,
 ];
 
+#[derive(Clone)]
 pub struct Sha512 {
     state: [u64; 8],
     buffer: [u8; 128],

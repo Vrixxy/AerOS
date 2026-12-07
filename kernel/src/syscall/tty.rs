@@ -6,7 +6,10 @@
 
 use super::*;
 
-const TTY_COUNT: usize = 4;
+const TTY_COUNT: usize = 8;
+/// Terminals programs that haven't elevated leave for the system (the
+/// Terminal app's jobs), so one program can't take them all (rule 22).
+const PTY_RESERVE: usize = 2;
 const LINE_MAX: usize = 1024;
 
 const ICRNL: u32 = 0o400;
@@ -403,6 +406,12 @@ pub(super) fn controlling() -> Option<usize> {
 
 /// `/dev/ptmx`: a pseudo-terminal with its own pair of pipes.
 pub(super) fn open_master() -> Option<usize> {
+    let free = (0..TTY_COUNT)
+        .filter(|&index| !TTYS.lock()[index].used && !slave_open(index))
+        .count();
+    if !may_take_shared(free, PTY_RESERVE) {
+        return None;
+    }
     let input = input_create()?;
     let Some(output) = capture_create() else {
         input_close(input);
@@ -751,4 +760,36 @@ pub(crate) fn self_test() -> bool {
     capture_close(output);
     input_close(output);
     first && second && echo_ok && eof_once && waits && raw_ok && !canonical && !echo && released
+}
+
+/// A program that hasn't elevated opens pseudo-terminals until refused: it
+/// leaves `PTY_RESERVE` for the system, and an elevated caller still gets
+/// one. Returns (taken, verified).
+#[cfg(feature = "boot-test")]
+pub(super) fn pty_share_self_test() -> (usize, bool) {
+    let saved = current_capabilities();
+    set_capabilities(crate::capability::Capabilities::UNPRIVILEGED);
+    let mut opened = [0usize; TTY_COUNT];
+    let mut count = 0;
+    while count < TTY_COUNT {
+        match open_master() {
+            Some(index) => {
+                opened[count] = index;
+                count += 1;
+            }
+            None => break,
+        }
+    }
+    let free = (0..TTY_COUNT)
+        .filter(|&index| !TTYS.lock()[index].used && !slave_open(index))
+        .count();
+    set_capabilities(saved);
+    let elevated = open_master();
+    for index in opened[..count].iter().copied().chain(elevated) {
+        close_master(index);
+    }
+    (
+        count,
+        count > 0 && free >= PTY_RESERVE && elevated.is_some(),
+    )
 }

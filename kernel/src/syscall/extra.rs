@@ -120,7 +120,10 @@ fn ioprio_set(which: u64, who: u64, priority: u64) -> u64 {
     if class > 3 || (class != 0 && level > 7) {
         return error(EINVAL);
     }
-    if class == 1 && !has_capability(crate::capability::CAP_SYS_NICE) {
+    // Another process's priority, or the real-time class, needs CAP_SYS_NICE.
+    if (class == 1 || pid != current_process_id())
+        && !has_capability(crate::capability::CAP_SYS_NICE)
+    {
         return error(EPERM);
     }
     let mut table = IO_PRIORITY.lock();
@@ -329,7 +332,11 @@ fn cachestat(descriptor: u64, range: u64, out: u64, flags: u64) -> u64 {
     if (size as i64) < 0 {
         return size;
     }
-    let end = if length == 0 { size } else { offset.saturating_add(length).min(size) };
+    let end = if length == 0 {
+        size
+    } else {
+        offset.saturating_add(length).min(size)
+    };
     let pages = end.saturating_sub(offset).div_ceil(4096);
     let mut answer = [0u8; 40];
     answer[..8].copy_from_slice(&pages.to_le_bytes());

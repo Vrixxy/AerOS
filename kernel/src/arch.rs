@@ -105,12 +105,49 @@ impl CpuInfo {
 }
 
 pub fn disable_interrupts() {
+    // SAFETY: only clears this processor's interrupt flag.
     unsafe {
         asm!("cli", options(nomem, nostack, preserves_flags));
     }
 }
 
+/// Interrupts off on this processor until dropped, then back as they were.
+pub struct InterruptsOff {
+    were_on: bool,
+}
+
+impl InterruptsOff {
+    pub fn new() -> Self {
+        let were_on = interrupts_enabled();
+        disable_interrupts();
+        Self { were_on }
+    }
+}
+
+impl Default for InterruptsOff {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for InterruptsOff {
+    fn drop(&mut self) {
+        if self.were_on {
+            enable_interrupts();
+        }
+    }
+}
+
+/// Whether this processor takes interrupts now (RFLAGS.IF).
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    // SAFETY: pushes RFLAGS and pops it into a register; nothing else changes.
+    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(nomem, preserves_flags)) };
+    flags & (1 << 9) != 0
+}
+
 pub fn enable_interrupts() {
+    // SAFETY: only sets this processor's interrupt flag; every vector has a handler.
     unsafe {
         asm!("sti", options(nomem, nostack, preserves_flags));
     }
@@ -121,6 +158,7 @@ pub fn wait_for_interrupt() {
     if crate::kernel_lock::active() && crate::kernel_lock::held_by_me() {
         crate::scheduler::idle_wait();
     } else {
+        // SAFETY: waits for the next interrupt; every vector has a handler.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -139,9 +177,11 @@ pub fn reboot() -> ! {
     };
     if let Some((space, address, value)) = crate::acpi::reset_register() {
         match space {
+            // SAFETY: the firmware's reset register, checked mapped just above.
             0 if paging::kernel_range_mapped(address, 1) => unsafe {
                 core::ptr::write_volatile(address as usize as *mut u8, value);
             },
+            // SAFETY: the firmware's reset port (I/O space), as the FADT names it.
             1 => unsafe { outb(address as u16, value) },
             2 => crate::pci::config_write(
                 0,
@@ -156,6 +196,7 @@ pub fn reboot() -> ! {
         settle();
     }
     for _ in 0..100_000 {
+        // SAFETY: restarting the machine: the keyboard controller's and chipset's reset ports.
         if unsafe { inb(0x64) } & 2 == 0 {
             unsafe {
                 outb(0x64, 0xfe);
@@ -165,6 +206,7 @@ pub fn reboot() -> ! {
         core::hint::spin_loop();
     }
     settle();
+    // SAFETY: restarting the machine: the keyboard controller's and chipset's reset ports.
     unsafe {
         outb(0xcf9, 0x02);
         for _ in 0..1000 {
@@ -177,48 +219,67 @@ pub fn reboot() -> ! {
 
 pub fn halt_forever() -> ! {
     loop {
+        // SAFETY: stops this processor for good.
         unsafe {
             asm!("cli; hlt", options(nomem, nostack));
         }
     }
 }
 
+/// # Safety
+/// Port I/O changes hardware state: the caller owns the device behind `port`.
 pub unsafe fn outb(port: u16, value: u8) {
+    // SAFETY: the caller's.
     unsafe {
         asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack, preserves_flags));
     }
 }
 
+/// # Safety
+/// Port I/O changes hardware state: the caller owns the device behind `port`.
 pub unsafe fn inb(port: u16) -> u8 {
     let value: u8;
+    // SAFETY: the caller's.
     unsafe {
         asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack, preserves_flags));
     }
     value
 }
 
+/// # Safety
+/// Port I/O changes hardware state: the caller owns the device behind `port`.
 pub unsafe fn inw(port: u16) -> u16 {
     let value: u16;
+    // SAFETY: the caller's.
     unsafe {
         asm!("in ax, dx", in("dx") port, out("ax") value, options(nomem, nostack, preserves_flags));
     }
     value
 }
 
+/// # Safety
+/// Port I/O changes hardware state: the caller owns the device behind `port`.
 pub unsafe fn outw(port: u16, value: u16) {
+    // SAFETY: the caller's.
     unsafe {
         asm!("out dx, ax", in("dx") port, in("ax") value, options(nomem, nostack, preserves_flags));
     }
 }
 
+/// # Safety
+/// Port I/O changes hardware state: the caller owns the device behind `port`.
 pub unsafe fn outl(port: u16, value: u32) {
+    // SAFETY: the caller's.
     unsafe {
         asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack, preserves_flags));
     }
 }
 
+/// # Safety
+/// Port I/O changes hardware state: the caller owns the device behind `port`.
 pub unsafe fn inl(port: u16) -> u32 {
     let value: u32;
+    // SAFETY: the caller's.
     unsafe {
         asm!("in eax, dx", in("dx") port, out("eax") value, options(nomem, nostack, preserves_flags));
     }
@@ -226,6 +287,9 @@ pub unsafe fn inl(port: u16) -> u32 {
 }
 
 #[cfg(feature = "boot-test")]
+/// # Safety
+/// Ends a QEMU run through its debug-exit port; on real hardware the port is unused.
 pub unsafe fn debug_exit(value: u32) {
+    // SAFETY: the caller's.
     unsafe { outl(0xf4, value) }
 }

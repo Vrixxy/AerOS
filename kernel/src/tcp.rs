@@ -18,6 +18,10 @@ const MSS_V6: usize = 1440;
 pub const BUFFER: usize = 65_536;
 pub const SOCKETS: usize = 8;
 const BACKLOG: usize = 4;
+/// Sockets a SYN from the network never takes: half-open connections from
+/// forged addresses (a SYN flood on two listening ports) would otherwise
+/// fill the table and leave nothing to connect out with until they time out.
+const SYN_RESERVE: usize = 3;
 
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
@@ -946,7 +950,10 @@ impl Tcb {
             }
             State::SynReceived => {
                 if segment.flags & RST != 0 {
-                    self.close_connection(ECONNRESET);
+                    // RFC 5961 3.2: only the exact next sequence number.
+                    if segment.seq == self.rcv_nxt {
+                        self.close_connection(ECONNRESET);
+                    }
                     return;
                 }
                 if segment.flags & SYN != 0 && segment.flags & ACK == 0 {
@@ -969,13 +976,19 @@ impl Tcb {
         }
 
         if segment.flags & RST != 0 {
+            // RFC 5961 3.2: a reset anywhere in the window would let a blind
+            // attacker close the connection in (2^32 / window) guesses. Only
+            // the exact next sequence number resets; elsewhere in the window
+            // gets a challenge ACK, which a real peer answers with that one.
             let in_window = seq_le(self.rcv_nxt, segment.seq)
                 && seq_lt(
                     segment.seq,
                     self.rcv_nxt.wrapping_add(self.recv.free().max(1) as u32),
                 );
-            if in_window {
+            if segment.seq == self.rcv_nxt {
                 self.close_connection(ECONNRESET);
+            } else if in_window {
+                self.send_ack(sink);
             }
             return;
         }
@@ -1173,6 +1186,14 @@ impl Tcp {
         Some(index)
     }
 
+    /// How many sockets `socket` could still hand out.
+    pub fn free_sockets(&self) -> usize {
+        self.tcbs
+            .iter()
+            .filter(|tcb| !tcb.used || (tcb.state == State::TimeWait && tcb.orphan))
+            .count()
+    }
+
     /// Whether a socket holds `port`: bound, listening or connected.
     fn port_in_use(&self, port: u16) -> bool {
         self.tcbs
@@ -1342,7 +1363,11 @@ impl Tcp {
         Ok(())
     }
 
+    /// RFC 6056: the search for a free port starts at a random place, so
+    /// a blind attacker can't guess which port a connection uses.
     fn allocate_port(&mut self) -> u16 {
+        let random = (crate::random::next_u64() % 16_384) as u16;
+        self.next_port = 49_152 + (self.next_port.wrapping_add(random) % 16_384);
         loop {
             let port = self.next_port;
             self.next_port = if port == 65_535 { 49_152 } else { port + 1 };
@@ -1565,7 +1590,7 @@ impl Tcp {
                 .iter()
                 .filter(|tcb| tcb.used && tcb.parent == Some(listener) && !tcb.accepted)
                 .count();
-            if pending >= BACKLOG {
+            if pending >= BACKLOG || self.free_sockets() <= SYN_RESERVE {
                 return;
             }
             let Some(child) = self.tcbs.iter().position(|tcb| !tcb.used) else {
@@ -1661,34 +1686,33 @@ fn no_data(tcb: &mut Tcb) -> Result<usize, u64> {
     }
 }
 
-static ISN_KEY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ISN_KEY: crate::sync::TicketLock<Option<[u8; 32]>> = crate::sync::TicketLock::new(None);
 
-/// RFC 6528: a 4-microsecond clock plus a keyed hash of the connection, so
-/// an off-path sender cannot guess the sequence numbers of a connection.
+/// RFC 6528: a 4-microsecond clock plus a keyed hash of the connection
+/// (SHA-256 with a secret from the CSPRNG), so an off-path sender cannot
+/// guess the sequence numbers of a connection.
 fn initial_sequence(now: u64, remote: &Address, local_port: u16, remote_port: u16) -> u32 {
-    use core::sync::atomic::Ordering;
-    let mut key = ISN_KEY.load(Ordering::Relaxed);
-    if key == 0 {
-        key = crate::random::next_u64() | 1;
-        key = match ISN_KEY.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => key,
-            Err(current) => current,
-        };
-    }
-    let mix = |mut value: u64| {
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    };
-    let high = u64::from_le_bytes(remote[..8].try_into().unwrap_or([0; 8]));
-    let low = u64::from_le_bytes(remote[8..].try_into().unwrap_or([0; 8]));
-    let ports = ((local_port as u64) << 16) | remote_port as u64;
-    let hash = mix(mix(mix(key ^ high) ^ low) ^ ports ^ key.rotate_left(29));
-    (hash as u32).wrapping_add((now / 4_000) as u32)
+    let key = *ISN_KEY.lock().get_or_insert_with(|| {
+        let mut key = [0u8; 32];
+        for chunk in key.chunks_exact_mut(8) {
+            chunk.copy_from_slice(&crate::random::next_u64().to_le_bytes());
+        }
+        key
+    });
+    let mut hasher = crate::auth::Sha256::new();
+    hasher.update(&key);
+    hasher.update(remote);
+    hasher.update(&local_port.to_be_bytes());
+    hasher.update(&remote_port.to_be_bytes());
+    let digest = hasher.finish();
+    u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
+        .wrapping_add((now / 4_000) as u32)
 }
 
 #[cfg(feature = "boot-test")]
-pub use self::simulation::self_test;
+pub use self::simulation::{
+    blind_reset_self_test, port_choice_self_test, self_test, syn_flood_self_test,
+};
 
 #[cfg(feature = "boot-test")]
 mod simulation {
@@ -2350,6 +2374,7 @@ mod simulation {
         let Some(connection) = server.accept(listener) else {
             return false;
         };
+        let client_port = client.tcbs[socket].local_port;
         let mut state = 0x1234_5678_9abc_def0u64;
         let mut next = || {
             state ^= state << 13;
@@ -2372,9 +2397,9 @@ mod simulation {
                 u16,
                 &mut Wire,
             ) = if random & 1 == 0 {
-                (&mut *server, CLIENT, 80, 49_152, &mut *to_client)
+                (&mut *server, CLIENT, 80, client_port, &mut *to_client)
             } else {
-                (&mut *client, SERVER, 49_152, 80, &mut *to_server)
+                (&mut *client, SERVER, client_port, 80, &mut *to_server)
             };
             target.input(
                 &Incoming {
@@ -2445,6 +2470,161 @@ mod simulation {
         pub fast_retransmits: u32,
         pub peak_cwnd: u32,
         pub verified: bool,
+    }
+
+    struct Discard;
+
+    impl Sink for Discard {
+        fn transmit(&mut self, _segment: &Outgoing) -> bool {
+            true
+        }
+    }
+
+    static FLOODED: TicketLock<Tcp> = TicketLock::new(Tcp::new());
+
+    /// Outgoing connections get ports from 49152 up, distinct, and not in
+    /// order from a fixed start (RFC 6056), and different starting sequence
+    /// numbers.
+    pub fn port_choice_self_test() -> bool {
+        let mut tcp = FLOODED.lock();
+        tcp.reset();
+        let mut ports = [0u16; 4];
+        let mut sequences = [0u32; 4];
+        for (port, sequence) in ports.iter_mut().zip(sequences.iter_mut()) {
+            let Some(socket) = tcp.socket() else {
+                return false;
+            };
+            if tcp
+                .connect(socket, SERVER, 443, 5_000_000, &mut Discard)
+                .is_err()
+            {
+                return false;
+            }
+            *port = tcp.tcbs[socket].local_port;
+            *sequence = tcp.tcbs[socket].snd_una;
+        }
+        tcp.reset();
+        let in_range = ports.iter().all(|port| *port >= 49_152);
+        let distinct =
+            (0..4).all(|a| (0..a).all(|b| ports[a] != ports[b] && sequences[a] != sequences[b]));
+        let counted = ports
+            .windows(2)
+            .all(|pair| pair[1] == pair[0].wrapping_add(1));
+        in_range && distinct && !counted
+    }
+
+    /// A reset inside the window but not at the next sequence number leaves
+    /// an open connection open and draws a challenge ACK; the exact one
+    /// closes it (RFC 5961 3.2). Returns (kept, challenged, closed).
+    pub fn blind_reset_self_test() -> (bool, bool, bool) {
+        let mut simulation = SIMULATION.lock();
+        simulation.client.reset();
+        simulation.server.reset();
+        simulation.to_server.count = 0;
+        simulation.to_client.count = 0;
+        let Simulation {
+            client,
+            server,
+            to_server,
+            to_client,
+        } = &mut *simulation;
+        let (Some(listener), Some(socket)) = (server.socket(), client.socket()) else {
+            return (false, false, false);
+        };
+        if server.bind(listener, 80).is_err()
+            || server.listen(listener).is_err()
+            || client
+                .connect(socket, SERVER, 80, 1_000_000, to_server)
+                .is_err()
+        {
+            return (false, false, false);
+        }
+        let mut now = 1_000_000u64;
+        for _ in 0..10 {
+            now += 1_000_000;
+            deliver(to_server, server, CLIENT, Loss::None, now, to_client);
+            deliver(to_client, client, SERVER, Loss::None, now, to_server);
+        }
+        if server.accept(listener).is_none() || client.state(socket) != Some(State::Established) {
+            return (false, false, false);
+        }
+        to_server.count = 0;
+        let expected = client.tcbs[socket].rcv_nxt;
+        let local_port = client.tcbs[socket].local_port;
+        let reset = |seq: u32| Incoming {
+            remote: SERVER,
+            remote_port: 80,
+            local_port,
+            seq,
+            ack: 0,
+            flags: RST,
+            window: 0,
+            mss: 0,
+            sack: Sack::default(),
+            payload: &[],
+        };
+        client.input(&reset(expected.wrapping_add(1_000)), now, to_server);
+        let kept = client.state(socket) == Some(State::Established);
+        let challenged = to_server.frames[..to_server.count]
+            .iter()
+            .any(|frame| frame.flags & ACK != 0 && frame.flags & RST == 0 && frame.ack == expected);
+        to_server.count = 0;
+        client.input(&reset(expected), now, to_server);
+        let closed =
+            client.state(socket) != Some(State::Established) && client.error(socket) == ECONNRESET;
+        client.reset();
+        server.reset();
+        to_server.count = 0;
+        to_client.count = 0;
+        (kept, challenged, closed)
+    }
+
+    /// Forged SYNs on two listening ports leave `SYN_RESERVE` sockets free,
+    /// and one of them can still be opened. Returns (half-open, verified).
+    pub fn syn_flood_self_test() -> (usize, bool) {
+        let mut tcp = FLOODED.lock();
+        tcp.reset();
+        let mut listening = true;
+        for port in [8080, 8081] {
+            let socket = tcp.socket();
+            listening &= socket
+                .is_some_and(|socket| tcp.bind(socket, port).is_ok() && tcp.listen(socket).is_ok());
+        }
+        let mut remote = [0u8; 16];
+        remote[10] = 0xff;
+        remote[11] = 0xff;
+        for attacker in 0..64u16 {
+            remote[12..14].copy_from_slice(&[203, 0]);
+            remote[14..16].copy_from_slice(&attacker.to_be_bytes());
+            tcp.input(
+                &Incoming {
+                    remote,
+                    remote_port: 40_000 + attacker,
+                    local_port: 8080 + attacker % 2,
+                    seq: u32::from(attacker) * 7919,
+                    ack: 0,
+                    flags: SYN,
+                    window: 65_535,
+                    mss: 1460,
+                    sack: Sack::default(),
+                    payload: &[],
+                },
+                1_000_000,
+                &mut Discard,
+            );
+        }
+        let half_open = tcp
+            .tcbs
+            .iter()
+            .filter(|tcb| tcb.used && tcb.state == State::SynReceived)
+            .count();
+        let reserved = tcp.free_sockets() == SYN_RESERVE;
+        let outgoing = tcp.socket().is_some();
+        tcp.reset();
+        (
+            half_open,
+            listening && half_open > 0 && reserved && outgoing,
+        )
     }
 
     pub fn self_test() -> Report {

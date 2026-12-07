@@ -5,10 +5,11 @@
 
 use crate::svm;
 
-pub const PAGE_MAX: usize = 48_000;
-pub const URL_MAX: usize = 200;
+pub const PAGE_MAX: usize = 64_000;
+/// What the guest mailbox carries (512 bytes with the closing NUL).
+pub const URL_MAX: usize = 511;
 const HISTORY: usize = 12;
-const MAX_LINES: usize = 3_000;
+const MAX_LINES: usize = 6_000;
 /// Characters per line requested from the guest's renderer.
 pub const PAGE_COLS: u32 = 86;
 
@@ -48,7 +49,9 @@ unsafe impl Sync for Global {}
 
 static WEB: Global = Global(core::cell::UnsafeCell::new(Web::new()));
 
+#[track_caller]
 pub fn get() -> &'static mut Web {
+    crate::scheduler::expect_desktop();
     // SAFETY: single user (the desktop loop).
     unsafe { &mut *WEB.0.get() }
 }
@@ -110,7 +113,10 @@ impl Web {
     /// given `https://` when it looks like a host name, or searched for.
     pub fn navigate(&mut self, url: &str, now_ns: u64) {
         let mut full = [0u8; URL_MAX];
-        let len = normalize(url, &mut full);
+        let Some(len) = normalize(url, &mut full) else {
+            self.address_too_long();
+            return;
+        };
         if len == 0 {
             return;
         }
@@ -213,6 +219,11 @@ impl Web {
         }
     }
 
+    /// Cutting an address would open a different, broken one: say so instead.
+    pub fn address_too_long(&mut self) {
+        self.fail("That address is too long to open here (over 511 characters).");
+    }
+
     fn fail(&mut self, message: &str) {
         let bytes = message.as_bytes();
         let len = bytes.len().min(PAGE_MAX);
@@ -311,18 +322,22 @@ impl Web {
 
 /// Turns what was typed into an address: keeps `http(s)://...`, adds
 /// `https://` to something that looks like a host name, and turns anything
-/// else into a search. Returns the length written.
-fn normalize(input: &str, out: &mut [u8; URL_MAX]) -> usize {
+/// else into a search. Returns the length written; `None` when the result
+/// would not fit.
+fn normalize(input: &str, out: &mut [u8; URL_MAX]) -> Option<usize> {
     let input = input.trim();
     if input.is_empty() {
-        return 0;
+        return Some(0);
     }
     let mut len = 0usize;
-    let push = |text: &str, out: &mut [u8; URL_MAX], len: &mut usize| {
+    let mut overflow = false;
+    let mut push = |text: &str, out: &mut [u8; URL_MAX], len: &mut usize| {
         for byte in text.bytes() {
             if *len < URL_MAX {
                 out[*len] = byte;
                 *len += 1;
+            } else {
+                overflow = true;
             }
         }
     };
@@ -349,16 +364,11 @@ fn normalize(input: &str, out: &mut [u8; URL_MAX]) -> usize {
             }
         }
     }
-    len
+    (!overflow).then_some(len)
 }
 
 /// The host part of an address, for the address bar's title (Safari style).
 pub fn host_of(url: &str) -> &str {
     let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
-}
-
-#[allow(dead_code)]
-pub fn is_secure(url: &str) -> bool {
-    url.starts_with("https://")
 }

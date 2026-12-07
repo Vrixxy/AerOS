@@ -99,7 +99,7 @@ impl Write for Text {
     }
 }
 
-fn current_pid() -> u64 {
+pub(crate) fn current_pid() -> u64 {
     crate::scheduler::current_task_pid_for_linux().unwrap_or_else(crate::scheduler::current_task_id)
 }
 
@@ -125,6 +125,9 @@ pub fn is_virtual_path(path: &str) -> bool {
 pub fn resolve(path: &str) -> Option<Mapped> {
     if shared_memory_path(path) {
         return None;
+    }
+    if is_virtual_path(path) {
+        forget_ended();
     }
     if let Some(rest) = path.strip_prefix("/dev")
         && (rest.is_empty() || rest.starts_with('/'))
@@ -236,7 +239,10 @@ struct Line {
 #[cfg(feature = "linux-drivers")]
 impl Line {
     fn new() -> Self {
-        Self { bytes: [0; 192], length: 0 }
+        Self {
+            bytes: [0; 192],
+            length: 0,
+        }
     }
 
     fn as_bytes(&self) -> &[u8] {
@@ -327,8 +333,7 @@ fn refresh_drm() {
             "DRIVER={}
 PCI_ID={:04X}:{:04X}
 PCI_SUBSYS_ID={:04X}:{:04X}
-PCI_SLOT_NAME=0000:{:02x}:{:02x}.{}
-",
+PCI_SLOT_NAME=0000:{:02x}:{:02x}.{}\n",
             minor.driver_name(),
             minor.vendor,
             minor.device,
@@ -353,8 +358,11 @@ PCI_SLOT_NAME=0000:{:02x}:{:02x}.{}
             let _ = write!(file, "{relative}/{attribute}");
             let mut value_text = Line::new();
             let width = if attribute == "revision" { 2 } else { 4 };
-            let _ = write!(value_text, "0x{value:0width$x}
-");
+            let _ = write!(
+                value_text,
+                "0x{value:0width$x}
+"
+            );
             write_file(BACKING_SYS, file.as_ref(), value_text.as_bytes());
         }
     }
@@ -575,6 +583,51 @@ fn refresh_descriptors() {
     });
 }
 
+/// Removes the `/proc/self` views (`vfs::self_view`) of processes reaped
+/// since the last look.
+pub(crate) fn forget_ended() {
+    crate::scheduler::take_reaped(|pid| {
+        let mut path = Text::new();
+        let _ = write!(path, "{BACKING}/.self{pid}");
+        remove_tree(path.as_ref(), 4);
+    });
+}
+
+/// Deletes `path` and what is below it, never following a link (a view's
+/// `cwd` points at a real directory).
+fn remove_tree(path: &str, depth: u8) {
+    let Ok(metadata) = vfs::symlink_metadata(path) else {
+        return;
+    };
+    if metadata.mode & 0o170000 != 0o040000 {
+        let _ = vfs::remove(path, false);
+        return;
+    }
+    if depth > 0 {
+        loop {
+            let mut child = Text::new();
+            let Ok(handle) = vfs::open_directory(path) else {
+                break;
+            };
+            let found = match vfs::next_directory_entry(handle) {
+                Ok(Some(entry)) => core::str::from_utf8(&entry.name[..entry.name_len as usize])
+                    .is_ok_and(|name| write!(child, "{path}/{name}").is_ok()),
+                _ => false,
+            };
+            let _ = vfs::close(handle);
+            if !found {
+                break;
+            }
+            let before = vfs::symlink_metadata(child.as_ref()).is_ok();
+            remove_tree(child.as_ref(), depth - 1);
+            if before && vfs::symlink_metadata(child.as_ref()).is_ok() {
+                break;
+            }
+        }
+    }
+    let _ = vfs::remove(path, true);
+}
+
 fn task_summary(pid: u64) -> Option<crate::scheduler::TaskSummary> {
     let mut found = None;
     crate::scheduler::list_tasks(|task| {
@@ -594,6 +647,8 @@ fn refresh_process(pid: &str) {
     }
     refresh_threads(pid);
 }
+
+const VIEW_FLAG: u64 = 1 << 63;
 
 /// Directories for the live processes under the backing store; those of
 /// processes that have ended are removed.
@@ -622,15 +677,29 @@ fn refresh_processes() {
         let Ok(name) = core::str::from_utf8(&entry.name[..entry.name_len as usize]) else {
             continue;
         };
-        if let Ok(pid) = name.parse::<u64>()
+        let view = name.strip_prefix(".self");
+        if let Ok(pid) = view.unwrap_or(name).parse::<u64>()
             && !live[..count].contains(&pid)
             && stale_count < stale.len()
         {
-            stale[stale_count] = pid;
+            stale[stale_count] = if view.is_some() { pid | VIEW_FLAG } else { pid };
             stale_count += 1;
         }
     }
     let _ = vfs::close(directory);
+    let mut stale_pids = 0;
+    for index in 0..stale_count {
+        let pid = stale[index];
+        if pid & VIEW_FLAG != 0 {
+            let mut path = Text::new();
+            let _ = write!(path, "{BACKING}/.self{}", pid & !VIEW_FLAG);
+            remove_tree(path.as_ref(), 4);
+        } else {
+            stale[stale_pids] = pid;
+            stale_pids += 1;
+        }
+    }
+    let stale_count = stale_pids;
     for pid in &stale[..stale_count] {
         let mut owner = Text::new();
         let _ = write!(owner, "{pid}");
@@ -714,6 +783,10 @@ fn refresh_backed(backing: &str, name: &str) {
     }
     let mut content = Text::new();
     if !render(name, &mut content) {
+        // Nothing may be left from a reader who was allowed to look.
+        let mut stale = Text::new();
+        let _ = write!(stale, "{backing}/{name}");
+        let _ = vfs::remove(stale.as_ref(), false);
         return;
     }
     let mut directory = Text::new();

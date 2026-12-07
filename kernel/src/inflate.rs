@@ -164,7 +164,9 @@ impl<'a> Bits<'a> {
         if entry != 0 {
             let length = (entry & 15) as u32;
             self.buffer >>= length;
-            self.count -= length;
+            // Past the input's zero padding `count` can be short; `overrun`
+            // reports that after this symbol.
+            self.count = self.count.saturating_sub(length);
             return Ok(entry >> 4);
         }
         // Slow path: canonical decode bit by bit.

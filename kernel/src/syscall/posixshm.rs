@@ -7,7 +7,7 @@
 use super::*;
 
 /// Where `/dev/shm` lives (see `mounts::resolve`).
-pub(crate) const BACKING: &str = "/tmp/.dev/shm";
+pub(crate) const BACKING: &str = "/tmp/.shm";
 const OBJECTS: usize = 16;
 const OBJECT_PAGES: usize = 512;
 
@@ -70,6 +70,10 @@ pub(super) fn map(handle: u32, first: usize, pages: usize, protection: u8, may_w
         {
             Some(slot) => slot,
             None => {
+                let free = table.iter().filter(|object| !object.used).count();
+                if !super::may_take_shared(free, 4) {
+                    return error(23);
+                }
                 let Some(slot) = table.iter().position(|object| !object.used) else {
                     return error(23);
                 };

@@ -51,6 +51,7 @@ struct State {
     dns: Option<Address>,
     neighbors: [Neighbor; NEIGHBORS],
     echo_reply: Option<EchoReply>,
+    soliciting: Option<Address>,
 }
 
 static STATE: TicketLock<State> = TicketLock::new(State {
@@ -68,6 +69,7 @@ static STATE: TicketLock<State> = TicketLock::new(State {
         stamp: 0,
     }; NEIGHBORS],
     echo_reply: None,
+    soliciting: None,
 });
 
 #[cfg(feature = "boot-test")]
@@ -125,6 +127,13 @@ pub struct Configuration {
 /// build the global address from the prefix and announce it.
 pub fn configure(mac: [u8; 6]) -> Configuration {
     start(mac);
+    {
+        // A new link: forget the last one's router (`learn_router`).
+        let mut state = STATE.lock();
+        state.router = None;
+        state.router_mac = None;
+        state.dns = None;
+    }
     let link_local = STATE.lock().link_local;
     let mut result = Configuration {
         solicited: false,
@@ -168,7 +177,7 @@ pub fn configure(mac: [u8; 6]) -> Configuration {
     if !result.advertised {
         return result;
     }
-    learn_router(&result.router, &advert[..advert_length]);
+    learn_router(&result.router, &advert[..advert_length], None);
 
     let (multicast, multicast_mac) = net::solicited_node_multicast(result.router);
     let mut neighbor_solicitation = [0u8; 32];
@@ -194,13 +203,13 @@ pub fn configure(mac: [u8; 6]) -> Configuration {
             &mut payload,
         ) && message.source == result.router
             && message.bytes >= 32
+            && payload[8..24] == result.router
             && payload[24] == 2
+            && payload[26] & 1 == 0
         {
             result.router_mac.copy_from_slice(&payload[26..32]);
             result.neighbor_resolved = true;
-            let mut state = STATE.lock();
-            state.router_mac = Some(result.router_mac);
-            remember(&mut state, result.router, result.router_mac);
+            STATE.lock().router_mac = Some(result.router_mac);
         }
     }
     let global = STATE.lock().global;
@@ -229,8 +238,22 @@ pub fn configure(mac: [u8; 6]) -> Configuration {
 
 /// Takes the prefix, the router's link-layer address and a DNS server out of
 /// a Router Advertisement body (starting at the ICMPv6 type byte).
-fn learn_router(router: &Address, message: &[u8]) {
+/// Only the first router heard on this link is believed until the link is
+/// set up again (`configure`): another host on a café network can't take
+/// over the route, the address or the DNS server by advertising itself.
+/// Its IPv6 address is easy to forge, so once its link-layer address is known
+/// a later advertisement must come from that address (`sender`), and the
+/// link-layer address itself stays pinned.
+fn learn_router(router: &Address, message: &[u8], sender: Option<[u8; 6]>) {
     let mut state = STATE.lock();
+    if state.router.is_some_and(|known| known != *router) {
+        return;
+    }
+    if let (Some(pinned), Some(sender)) = (state.router_mac, sender)
+        && pinned != sender
+    {
+        return;
+    }
     state.router = Some(*router);
     let mut offset = 16;
     while offset + 2 <= message.len() {
@@ -241,7 +264,7 @@ fn learn_router(router: &Address, message: &[u8]) {
         }
         let option = &message[offset..offset + length];
         match kind {
-            1 if length == 8 => {
+            1 if length == 8 && state.router_mac.is_none() && option[2] & 1 == 0 => {
                 let mut mac = [0u8; 6];
                 mac.copy_from_slice(&option[2..8]);
                 state.router_mac = Some(mac);
@@ -264,6 +287,18 @@ fn learn_router(router: &Address, message: &[u8]) {
 }
 
 fn remember(state: &mut State, address: Address, mac: [u8; 6]) {
+    // The router is reached through its pinned link-layer address only; no
+    // neighbour entry may stand in for it or for one of our own addresses.
+    if state.router == Some(address)
+        || mac[0] & 1 != 0
+        || mac == state.mac
+        || address == [0; 16]
+        || ip::is_multicast(&address)
+        || address == state.link_local
+        || state.global == Some(address)
+    {
+        return;
+    }
     let now = crate::time::monotonic_nanoseconds();
     let slot = state
         .neighbors
@@ -351,13 +386,13 @@ pub fn resolve_mac(destination: &Address) -> Option<[u8; 6]> {
             destination[15],
         ]);
     }
-    let (on_link, router_mac) = {
+    let (on_link, router, router_mac) = {
         let state = STATE.lock();
         let on_link = ip::is_link_local(destination)
             || (state.global.is_some() && destination[..8] == state.prefix);
-        (on_link, state.router_mac)
+        (on_link, state.router, state.router_mac)
     };
-    if !on_link {
+    if !on_link || router == Some(*destination) {
         return router_mac;
     }
     if let Some(mac) = lookup(destination) {
@@ -386,21 +421,24 @@ fn solicit(target: &Address) -> Option<[u8; 6]> {
     message[24] = 1;
     message[25] = 1;
     message[26..32].copy_from_slice(&mac);
-    if !net::send_icmpv6(mac, source, multicast, multicast_mac, 255, &message) {
-        return None;
-    }
-    let deadline = crate::time::monotonic_nanoseconds().saturating_add(300_000_000);
-    let mut frame = [0u8; 2048];
-    while crate::time::monotonic_nanoseconds() < deadline {
-        if let Some(length) = crate::nic::try_receive(&mut frame) {
-            let _ = handle_frame(&frame[..length]);
-            if let Some(found) = lookup(target) {
-                return Some(found);
+    STATE.lock().soliciting = Some(*target);
+    let mut found = None;
+    if net::send_icmpv6(mac, source, multicast, multicast_mac, 255, &message) {
+        let deadline = crate::time::monotonic_nanoseconds().saturating_add(300_000_000);
+        let mut frame = [0u8; 2048];
+        while crate::time::monotonic_nanoseconds() < deadline {
+            if let Some(length) = crate::nic::try_receive(&mut frame) {
+                let _ = handle_frame(&frame[..length]);
+                found = lookup(target);
+                if found.is_some() {
+                    break;
+                }
             }
+            core::hint::spin_loop();
         }
-        core::hint::spin_loop();
     }
-    None
+    STATE.lock().soliciting = None;
+    found
 }
 
 pub fn send_tcp(segment: &Outgoing) -> bool {
@@ -632,15 +670,25 @@ pub fn handle_frame(packet: &[u8]) -> Option<Parsed> {
                     let mut learned = [0u8; 6];
                     learned.copy_from_slice(&body[26..32]);
                     let mut state = STATE.lock();
-                    remember(&mut state, target, learned);
-                    if state.router == Some(target) {
-                        state.router_mac = Some(learned);
+                    // An advertisement nobody asked for only refreshes a
+                    // neighbour already known (RFC 4861 7.2.5). Its
+                    // "solicited" flag is the sender's claim, not proof.
+                    let known = state
+                        .neighbors
+                        .iter()
+                        .any(|entry| entry.used && entry.address == target);
+                    if known || state.soliciting == Some(target) {
+                        remember(&mut state, target, learned);
                     }
                 }
                 ICMP_ROUTER_ADVERTISEMENT if discovery && ip::is_link_local(&source) => {
-                    learn_router(&source, body);
+                    learn_router(&source, body, Some(frame_mac));
                 }
-                ICMP_ECHO_REQUEST => answer_echo(&source, &destination, body, frame_mac),
+                // Pings to everyone on the link go unanswered (no free
+                // inventory of the network for whoever asks).
+                ICMP_ECHO_REQUEST if !ip::is_multicast(&destination) => {
+                    answer_echo(&source, &destination, body, frame_mac)
+                }
                 ICMP_ECHO_REPLY if body.len() >= 8 => {
                     STATE.lock().echo_reply = Some(EchoReply {
                         source,
@@ -732,6 +780,181 @@ fn solicitation_frame(
     packet[38..54].copy_from_slice(&destination);
     packet[54..86].copy_from_slice(&message);
     (packet, 86)
+}
+
+#[cfg(feature = "boot-test")]
+fn icmp_frame(
+    source_mac: [u8; 6],
+    destination_mac: [u8; 6],
+    source: Address,
+    destination: Address,
+    message: &[u8],
+) -> ([u8; 1514], usize) {
+    let mut packet = [0u8; 1514];
+    let length = 54 + message.len();
+    packet[..6].copy_from_slice(&destination_mac);
+    packet[6..12].copy_from_slice(&source_mac);
+    packet[12..14].copy_from_slice(&ETHERTYPE);
+    packet[14] = 0x60;
+    packet[18..20].copy_from_slice(&(message.len() as u16).to_be_bytes());
+    packet[20] = 58;
+    packet[21] = 255;
+    packet[22..38].copy_from_slice(&source);
+    packet[38..54].copy_from_slice(&destination);
+    packet[54..length].copy_from_slice(message);
+    let sum = net::transport_checksum_v6(source, destination, 58, &packet[54..length]);
+    packet[56..58].copy_from_slice(&sum.to_be_bytes());
+    (packet, length)
+}
+
+/// Forged neighbour and router messages from another host on the link (a
+/// "solicited" advertisement for the router, a solicitation claiming the
+/// router's address, a router advertisement from the router's address but
+/// another card, an advertisement nobody asked for) leave the router's
+/// link-layer address, the prefix and the DNS server alone and add no
+/// neighbour; the real router can still refresh its DNS server.
+#[cfg(feature = "boot-test")]
+pub fn router_pinned_self_test() -> bool {
+    use core::sync::atomic::Ordering;
+    let (mac, link_local, saved) = {
+        let state = STATE.lock();
+        (
+            state.mac,
+            state.link_local,
+            (
+                state.router,
+                state.router_mac,
+                state.dns,
+                state.prefix,
+                state.global,
+                state.neighbors,
+            ),
+        )
+    };
+    if mac == [0; 6] {
+        return false;
+    }
+    let router = ip::parse("fe80::5e:1").unwrap_or([0; 16]);
+    let router_mac = [0x02, 0x00, 0x5e, 0x00, 0x53, 0x01];
+    let dns = ip::parse("fe80::5e:53").unwrap_or([0; 16]);
+    let prefix = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1];
+    {
+        let mut state = STATE.lock();
+        state.router = Some(router);
+        state.router_mac = Some(router_mac);
+        state.dns = Some(dns);
+        state.prefix = prefix;
+        state.global = Some(net::slaac_address(prefix, mac));
+    }
+    let attacker = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
+    let stranger = ip::parse("fe80::bad").unwrap_or([0; 16]);
+    CAPTURING.store(true, Ordering::Release);
+    let _ = capture_next();
+
+    let advertisement = |target: Address, flags: u8| {
+        let mut message = [0u8; 32];
+        message[0] = ICMP_NEIGHBOR_ADVERTISEMENT;
+        message[4] = flags;
+        message[8..24].copy_from_slice(&target);
+        message[24] = 2;
+        message[25] = 1;
+        message[26..32].copy_from_slice(&attacker);
+        message
+    };
+    let (frame, length) = icmp_frame(
+        attacker,
+        mac,
+        router,
+        link_local,
+        &advertisement(router, 0x60),
+    );
+    let _ = handle_frame(&frame[..length]);
+
+    let mut solicitation = [0u8; 32];
+    solicitation[0] = ICMP_NEIGHBOR_SOLICITATION;
+    solicitation[8..24].copy_from_slice(&link_local);
+    solicitation[24] = 1;
+    solicitation[25] = 1;
+    solicitation[26..32].copy_from_slice(&attacker);
+    let (frame, length) = icmp_frame(attacker, mac, router, link_local, &solicitation);
+    let _ = handle_frame(&frame[..length]);
+
+    let router_advertisement = |dns: Address, option_mac: [u8; 6]| {
+        let mut message = [0u8; 16 + 8 + 32 + 24];
+        message[0] = ICMP_ROUTER_ADVERTISEMENT;
+        message[4] = 64;
+        message[16] = 1;
+        message[17] = 1;
+        message[18..24].copy_from_slice(&option_mac);
+        message[24] = 3;
+        message[25] = 4;
+        message[26] = 64;
+        message[27] = 0xc0;
+        message[40..48].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0xee, 0xee, 0, 0]);
+        message[56] = 25;
+        message[57] = 3;
+        message[64..80].copy_from_slice(&dns);
+        message
+    };
+    let evil_dns = ip::parse("fe80::e:53").unwrap_or([0; 16]);
+    let (frame, length) = icmp_frame(
+        attacker,
+        [0x33, 0x33, 0, 0, 0, 0x01],
+        router,
+        ALL_NODES,
+        &router_advertisement(evil_dns, attacker),
+    );
+    let _ = handle_frame(&frame[..length]);
+
+    let (frame, length) = icmp_frame(
+        attacker,
+        mac,
+        stranger,
+        link_local,
+        &advertisement(stranger, 0x20),
+    );
+    let _ = handle_frame(&frame[..length]);
+
+    let pinned = {
+        let state = STATE.lock();
+        state.router_mac == Some(router_mac) && state.dns == Some(dns) && state.prefix == prefix
+    };
+    let routed = resolve_mac(&router) == Some(router_mac);
+    let no_stranger = lookup(&stranger).is_none() && lookup(&router).is_none();
+
+    let fresh_dns = ip::parse("fe80::5e:54").unwrap_or([0; 16]);
+    let (frame, length) = icmp_frame(
+        router_mac,
+        [0x33, 0x33, 0, 0, 0, 0x01],
+        router,
+        ALL_NODES,
+        &router_advertisement(fresh_dns, router_mac),
+    );
+    let _ = handle_frame(&frame[..length]);
+    let refreshed = STATE.lock().dns == Some(fresh_dns);
+
+    CAPTURING.store(false, Ordering::Release);
+    let _ = capture_next();
+    {
+        let mut state = STATE.lock();
+        (
+            state.router,
+            state.router_mac,
+            state.dns,
+            state.prefix,
+            state.global,
+            state.neighbors,
+        ) = saved;
+    }
+    crate::serial::format(format_args!(
+        "AEROS_IPV6_ROUTER_PINNED pinned={} routed={} no_stranger={} refreshed={} verified={}\n",
+        pinned,
+        routed,
+        no_stranger,
+        refreshed,
+        pinned && routed && no_stranger && refreshed
+    ));
+    pinned && routed && no_stranger && refreshed
 }
 
 /// Exercises the responders and the framing without a network: frames built

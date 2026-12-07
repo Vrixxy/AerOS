@@ -401,6 +401,9 @@ fn read_trb(address: u64) -> [u32; 4] {
     trb
 }
 
+/// # Safety
+/// `base + offset` is a 32-bit register of a mapped controller window
+/// (`write32` and `write64` likewise).
 unsafe fn read32(base: u64, offset: usize) -> u32 {
     unsafe { core::ptr::read_volatile((base as usize + offset) as *const u32) }
 }
@@ -410,31 +413,49 @@ unsafe fn write32(base: u64, offset: usize, value: u32) {
 }
 
 unsafe fn write64(base: u64, offset: usize, value: u64) {
+    // SAFETY: the caller's, for both halves.
     unsafe {
         write32(base, offset, value as u32);
         write32(base, offset + 4, (value >> 32) as u32);
     }
 }
 
-fn read_byte(address: u64) -> u8 {
+/// # Safety
+/// `address` (and the bytes after it these helpers touch) lies in memory
+/// this driver owns: a device's scratch page or the controller's DMA area,
+/// identity-mapped. The controller may write it concurrently.
+unsafe fn read_byte(address: u64) -> u8 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile(address as usize as *const u8) }
 }
 
-fn read_u16(address: u64) -> u16 {
-    read_byte(address) as u16 | (read_byte(address + 1) as u16) << 8
+/// # Safety
+/// As for `read_byte`, two bytes.
+unsafe fn read_u16(address: u64) -> u16 {
+    // SAFETY: the caller's.
+    unsafe { read_byte(address) as u16 | (read_byte(address + 1) as u16) << 8 }
 }
 
-fn read_u32(address: u64) -> u32 {
-    read_u16(address) as u32 | (read_u16(address + 2) as u32) << 16
+/// # Safety
+/// As for `read_byte`, four bytes.
+unsafe fn read_u32(address: u64) -> u32 {
+    // SAFETY: the caller's.
+    unsafe { read_u16(address) as u32 | (read_u16(address + 2) as u32) << 16 }
 }
 
-fn write_byte(address: u64, value: u8) {
+/// # Safety
+/// As for `read_byte`.
+unsafe fn write_byte(address: u64, value: u8) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile(address as usize as *mut u8, value) };
 }
 
-fn write_u32(address: u64, value: u32) {
+/// # Safety
+/// As for `read_byte`, four bytes.
+unsafe fn write_u32(address: u64, value: u32) {
     for index in 0..4 {
-        write_byte(address + index, (value >> (index * 8)) as u8);
+        // SAFETY: the caller's.
+        unsafe { write_byte(address + index, (value >> (index * 8)) as u8) };
     }
 }
 
@@ -455,7 +476,10 @@ fn delay_ms(milliseconds: u64) {
     }
 }
 
-fn zero(address: u64, bytes: usize) {
+/// # Safety
+/// As for `read_byte`, `bytes` bytes.
+unsafe fn zero(address: u64, bytes: usize) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_bytes(address as usize as *mut u8, 0, bytes) };
 }
 
@@ -475,6 +499,7 @@ fn get_descriptor(kind: u8, index: u8, length: u16) -> [u8; 8] {
 
 impl XhciState {
     fn ring_doorbell(&self, slot: usize, target: u32) {
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         unsafe { write32(self.doorbells, slot * 4, target) };
     }
 
@@ -492,6 +517,7 @@ impl XhciState {
         }
         let pointer = self.event_base + (self.event_dequeue * 16) as u64;
         // Interrupter 0 event ring dequeue pointer; bit 3 clears "busy".
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         unsafe { write64(self.runtime, 0x20 + 0x18, pointer | 8) };
         Some(trb)
     }
@@ -538,6 +564,8 @@ impl XhciState {
     /// Releases a controller slot (device removed or enumeration failed).
     fn disable_slot(&mut self, slot: u8) {
         let _ = self.command([0, 0, 0, TRB_DISABLE_SLOT << 10 | (slot as u32) << 24]);
+        // SAFETY: the controller's device-context array (one page, 256
+        // entries); `slot` is a u8.
         unsafe {
             core::ptr::write_volatile((self.dcbaa as usize + slot as usize * 8) as *mut u64, 0);
         }
@@ -683,7 +711,8 @@ impl XhciState {
             let func = self.devices[device_index].funcs[func_index];
             let mut data = [0u8; 64];
             for (offset, byte) in data.iter_mut().enumerate() {
-                *byte = read_byte(func.report + offset as u64);
+                // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+                *byte = unsafe { read_byte(func.report + offset as u64) };
             }
             match func.kind {
                 Kind::Keyboard => {
@@ -710,10 +739,12 @@ impl XhciState {
                     crate::btusb::event_bytes(&data[..got.min(64)]);
                 }
                 Kind::BluetoothAcl => {
-                    let got = (func.report_bytes.saturating_sub(event[2] & 0xff_ffff) as usize).min(512);
+                    let got =
+                        (func.report_bytes.saturating_sub(event[2] & 0xff_ffff) as usize).min(512);
                     let mut packet = [0u8; 512];
                     for (offset, byte) in packet[..got].iter_mut().enumerate() {
-                        *byte = read_byte(func.report + offset as u64);
+                        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+                        *byte = unsafe { read_byte(func.report + offset as u64) };
                     }
                     crate::btusb::acl_bytes(&packet[..got]);
                 }
@@ -748,7 +779,8 @@ impl XhciState {
     /// Queues a HID report read on a function's interrupt endpoint.
     fn queue_report(&mut self, device: usize, func: usize) {
         let function = self.devices[device].funcs[func];
-        zero(function.report, 64);
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { zero(function.report, 64) };
         self.devices[device].rings[function.ring].push([
             function.report as u32,
             (function.report >> 32) as u32,
@@ -766,7 +798,8 @@ struct Contexts {
 
 impl Contexts {
     fn dword(&self, offset: usize, value: u32) {
-        write_u32(self.input + offset as u64, value);
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { write_u32(self.input + offset as u64, value) };
     }
 
     /// Fills the slot context from what is known about the device.
@@ -903,12 +936,19 @@ fn initialize_controller(
         base,
         ..XhciReport::EMPTY
     };
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     let cap_length = unsafe { read32(base, 0) } & 0xff;
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     report.version = (unsafe { read32(base, 0) } >> 16) as u16;
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     let params1 = unsafe { read32(base, 0x04) };
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     let params2 = unsafe { read32(base, 0x08) };
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     let cap_params = unsafe { read32(base, 0x10) };
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     let doorbell_offset = (unsafe { read32(base, 0x14) } & !3) as u64;
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     let runtime_offset = (unsafe { read32(base, 0x18) } & !0x1f) as u64;
     let max_slots = params1 & 0xff;
     report.ports = params1 >> 24;
@@ -921,15 +961,20 @@ fn initialize_controller(
     state.context_bytes = if cap_params & (1 << 2) != 0 { 64 } else { 32 };
 
     // Halt and reset the controller.
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     unsafe {
         write32(operational, 0, read32(operational, 0) & !1);
     }
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     if !wait_for(|| unsafe { read32(operational, 4) } & 1 != 0) {
         return report;
     }
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     unsafe { write32(operational, 0, 2) };
     if !wait_for(|| {
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         let command = unsafe { read32(operational, 0) };
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         let status = unsafe { read32(operational, 4) };
         command & 2 == 0 && status & (1 << 11) == 0
     }) {
@@ -939,12 +984,22 @@ fn initialize_controller(
     // One contiguous DMA area: DCBAA, scratchpad list, command ring, event
     // ring + ERST, input context, per-device contexts/rings/buffers.
     let scratch_pages = ((params2 >> 21) & 0x1f) | (((params2 >> 27) & 0x1f) << 5);
+    // The scratchpad list is one page (512 addresses); a controller asking
+    // for more (the field allows 1023) would have the list run into the
+    // command ring after it.
+    if scratch_pages as u64 > PAGE_SIZE / 8 {
+        crate::serial::format(format_args!(
+            "AEROS_XHCI_SKIPPED scratchpads={scratch_pages} (more than one list page)\n"
+        ));
+        return report;
+    }
     let total_pages = 6 + PAGES_PER_DEVICE * MAX_DEVICES as u64 + scratch_pages as u64;
     let Some(dma) = frames.allocate_dma(total_pages, 1) else {
         return report;
     };
     let memory = dma.address();
-    zero(memory, (total_pages * PAGE_SIZE) as usize);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(memory, (total_pages * PAGE_SIZE) as usize) };
     let mut cursor = memory;
     let mut take = |pages: u64| {
         let start = cursor;
@@ -961,6 +1016,8 @@ fn initialize_controller(
     let scratch_area = take(scratch_pages as u64);
     if scratch_pages != 0 {
         for index in 0..scratch_pages as u64 {
+            // SAFETY: the scratchpad list page; `index` < `scratch_pages`
+            // <= 512 (refused at setup otherwise).
             unsafe {
                 core::ptr::write_volatile(
                     (scratch_list as usize + index as usize * 8) as *mut u64,
@@ -975,6 +1032,7 @@ fn initialize_controller(
     state.dcbaa = dcbaa;
     state.input_context = input_context;
     state.device_memory = device_memory;
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     unsafe {
         write32(operational, 0x38, max_slots.min(MAX_DEVICES as u32 + 6));
         write64(operational, 0x30, dcbaa);
@@ -988,6 +1046,7 @@ fn initialize_controller(
         // Run (no interrupts: the driver polls).
         write32(operational, 0, 1);
     }
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     if !wait_for(|| unsafe { read32(operational, 4) } & 1 == 0) {
         return report;
     }
@@ -1058,15 +1117,20 @@ fn resume_controller(state: &mut XhciState) -> bool {
         return true;
     }
     let operational = state.operational;
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     unsafe {
         write32(operational, 0, read32(operational, 0) & !1);
     }
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     if !wait_for(|| unsafe { read32(operational, 4) } & 1 != 0) {
         return false;
     }
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     unsafe { write32(operational, 0, 2) };
     if !wait_for(|| {
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         let command = unsafe { read32(operational, 0) };
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         let status = unsafe { read32(operational, 4) };
         command & 2 == 0 && status & (1 << 11) == 0
     }) {
@@ -1075,11 +1139,14 @@ fn resume_controller(state: &mut XhciState) -> bool {
     let scratch_pages = state.scratch_pages as u64;
     let total_pages = 6 + PAGES_PER_DEVICE * MAX_DEVICES as u64 + scratch_pages;
     let memory = state.dcbaa;
-    zero(memory, (total_pages * PAGE_SIZE) as usize);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(memory, (total_pages * PAGE_SIZE) as usize) };
     let scratch_list = memory + PAGE_SIZE;
     let scratch_area = state.device_memory + PAGES_PER_DEVICE * MAX_DEVICES as u64 * PAGE_SIZE;
     if scratch_pages != 0 {
         for index in 0..scratch_pages {
+            // SAFETY: the scratchpad list page; `index` < `scratch_pages`
+            // <= 512 (refused at setup otherwise).
             unsafe {
                 core::ptr::write_volatile(
                     (scratch_list as usize + index as usize * 8) as *mut u64,
@@ -1097,6 +1164,7 @@ fn resume_controller(state: &mut XhciState) -> bool {
     state.event_cycle = true;
     state.hub_changes = [(0, 0); 4];
     state.devices = [Device::EMPTY; MAX_DEVICES];
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     unsafe {
         write32(
             operational,
@@ -1112,6 +1180,7 @@ fn resume_controller(state: &mut XhciState) -> bool {
         write64(state.runtime, 0x20 + 0x10, erst);
         write32(operational, 0, 1);
     }
+    // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
     if !wait_for(|| unsafe { read32(operational, 4) } & 1 == 0) {
         return false;
     }
@@ -1129,6 +1198,7 @@ const PORTSC_PRESERVE: u32 = 0x0e00_c200;
 fn scan_root_ports(state: &mut XhciState) {
     for port in 0..state.ports as usize {
         let register = state.operational + 0x400 + (port * 0x10) as u64;
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         let status = unsafe { read32(register, 0) };
         let root_port = port as u8 + 1;
         let known = state
@@ -1138,6 +1208,7 @@ fn scan_root_ports(state: &mut XhciState) {
         // Acknowledge connect/enable/link change bits.
         let changes = status & (0x7f << 17);
         if changes != 0 {
+            // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
             unsafe { write32(register, 0, (status & PORTSC_PRESERVE) | changes) };
         }
         if status & 1 == 0 {
@@ -1154,13 +1225,19 @@ fn scan_root_ports(state: &mut XhciState) {
             remove_port(state, root_port);
         }
         // Reset the port (keep only the power bit; never write change bits).
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         let status = unsafe { read32(register, 0) };
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         unsafe { write32(register, 0, (status & PORTSC_PRESERVE) | (1 << 4)) };
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         if !wait_for(|| unsafe { read32(register, 0) } & (1 << 21) != 0) {
             continue;
         }
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         let status = unsafe { read32(register, 0) };
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         unsafe { write32(register, 0, (status & PORTSC_PRESERVE) | (1 << 21)) };
+        // SAFETY: a register of this controller's mapped window, at an xHCI-defined offset.
         let status = unsafe { read32(register, 0) };
         if status & 2 == 0 {
             continue;
@@ -1177,8 +1254,7 @@ fn scan_root_ports(state: &mut XhciState) {
         };
         let added = enumerate(state, attach);
         crate::serial::format(format_args!(
-            "AEROS_USB_PORT port={} speed={} added={}
-",
+            "AEROS_USB_PORT port={} speed={} added={}\n",
             root_port, attach.speed, added
         ));
     }
@@ -1195,11 +1271,7 @@ fn remove_port(state: &mut XhciState, root_port: u8) {
             }
             state.devices[index] = Device::EMPTY;
             state.disable_slot(device.slot);
-            crate::serial::format(format_args!(
-                "AEROS_USB_PORT port={} removed
-",
-                root_port
-            ));
+            crate::serial::format(format_args!("AEROS_USB_PORT port={} removed\n", root_port));
         }
     }
 }
@@ -1257,12 +1329,14 @@ fn parse_configuration(buffer: u64, total: u16) -> ([Interface; MAX_INTERFACES],
     let mut offset = 0u64;
     let mut current: Option<usize> = None;
     while offset + 2 <= total as u64 {
-        let length = read_byte(buffer + offset) as u64;
-        let kind = read_byte(buffer + offset + 1);
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        let length = unsafe { read_byte(buffer + offset) } as u64;
+        let kind = unsafe { read_byte(buffer + offset + 1) };
         if length < 2 {
             break;
         }
-        let byte = |at: u64| read_byte(buffer + offset + at);
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        let byte = |at: u64| unsafe { read_byte(buffer + offset + at) };
         match kind {
             4 if length >= 9 => {
                 current = None;
@@ -1281,7 +1355,8 @@ fn parse_configuration(buffer: u64, total: u16) -> ([Interface; MAX_INTERFACES],
             }
             0x21 if length >= 9 => {
                 if let Some(index) = current {
-                    interfaces[index].report_length = read_u16(buffer + offset + 7);
+                    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+                    interfaces[index].report_length = unsafe { read_u16(buffer + offset + 7) };
                 }
             }
             5 if length >= 7 => {
@@ -1291,7 +1366,8 @@ fn parse_configuration(buffer: u64, total: u16) -> ([Interface; MAX_INTERFACES],
                         interface.endpoints[interface.endpoint_count] = (
                             byte(2),
                             byte(3),
-                            read_u16(buffer + offset + 4) & 0x7ff,
+                            // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+                            unsafe { read_u16(buffer + offset + 4) } & 0x7ff,
                             byte(6),
                         );
                         interface.endpoint_count += 1;
@@ -1331,9 +1407,10 @@ pub(crate) fn parse_touch(descriptor: u64, length: u16, app: u32) -> Option<Poin
     let mut button_report = 0u8;
     let mut offset = 0u64;
     while offset < length as u64 {
-        let prefix = read_byte(descriptor + offset);
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        let prefix = unsafe { read_byte(descriptor + offset) };
         if prefix == 0xfe {
-            let size = read_byte(descriptor + offset + 1) as u64;
+            let size = unsafe { read_byte(descriptor + offset + 1) } as u64;
             offset += 3 + size;
             continue;
         }
@@ -1345,7 +1422,8 @@ pub(crate) fn parse_touch(descriptor: u64, length: u16, app: u32) -> Option<Poin
         let tag = prefix >> 4;
         let mut raw = 0u32;
         for index in 0..size {
-            raw |= (read_byte(descriptor + offset + 1 + index) as u32) << (index * 8);
+            // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+            raw |= (unsafe { read_byte(descriptor + offset + 1 + index) } as u32) << (index * 8);
         }
         let signed = match size {
             1 => raw as u8 as i8 as i32,
@@ -1487,7 +1565,10 @@ pub(crate) fn pointer_sample(pointer: &Pointer, report: &[u8; 64]) -> Option<(bo
         return None;
     }
     let bit = pointer.buttons_bit as usize;
-    let down = pointer.buttons > 0 && report.get(bit / 8).is_some_and(|byte| byte >> (bit % 8) & 1 != 0);
+    let down = pointer.buttons > 0
+        && report
+            .get(bit / 8)
+            .is_some_and(|byte| byte >> (bit % 8) & 1 != 0);
     Some((
         down,
         scale_field(pointer.x.read(report), &pointer.x),
@@ -1548,11 +1629,18 @@ fn enumerate(state: &mut XhciState, attach: Attach) -> bool {
         }
         return true;
     }
-    const STEPS: [&str; 8] =
-        ["?", "enable slot", "address", "descriptor 8", "descriptor 18", "configuration", "set configuration", "endpoints"];
+    const STEPS: [&str; 8] = [
+        "?",
+        "enable slot",
+        "address",
+        "descriptor 8",
+        "descriptor 18",
+        "configuration",
+        "set configuration",
+        "endpoints",
+    ];
     crate::serial::format(format_args!(
-        "AEROS_USB_FAIL port={} depth={} speed={} step={}
-",
+        "AEROS_USB_FAIL port={} depth={} speed={} step={}\n",
         attach.root_port,
         attach.depth,
         attach.speed,
@@ -1576,7 +1664,8 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
         return false;
     }
     let area = state.device_memory + index as u64 * PAGES_PER_DEVICE * PAGE_SIZE;
-    zero(area, (PAGES_PER_DEVICE * PAGE_SIZE) as usize);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(area, (PAGES_PER_DEVICE * PAGE_SIZE) as usize) };
     let output = area;
     let scratch = area + 5 * PAGE_SIZE;
     let mut device = Device {
@@ -1599,6 +1688,7 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
         device.rings[ring] = Ring::at(area + (2 + ring as u64) * PAGE_SIZE);
         device.funcs[ring].report = scratch + REPORT_AREA + ring as u64 * 64;
     }
+    // SAFETY: as in `disable_slot`.
     unsafe {
         core::ptr::write_volatile(
             (state.dcbaa as usize + slot as usize * 8) as *mut u64,
@@ -1615,7 +1705,8 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
         _ => 512,
     };
     // Input context: add the slot and default-endpoint contexts.
-    zero(state.input_context, PAGE_SIZE as usize);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(state.input_context, PAGE_SIZE as usize) };
     contexts.dword(4, 0b11);
     contexts.slot(&device, 1);
     let ep0 = 2 * contexts.bytes;
@@ -1639,19 +1730,22 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
     // size; low/full speed devices may need the context corrected.
     let small = scratch + SMALL_AREA;
     let big = scratch + DESCRIPTOR_AREA;
-    zero(big, 64);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(big, 64) };
     step(3);
     if !state.control(index, get_descriptor(1, 0, 8), big, 8, true) {
         return false;
     }
-    let reported = read_byte(big + 7) as u32;
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    let reported = unsafe { read_byte(big + 7) } as u32;
     let real_packet = if attach.speed >= SPEED_SUPER {
         1u32 << reported.min(15)
     } else {
         reported
     };
     if real_packet != 0 && real_packet != max_packet && attach.speed < SPEED_HIGH {
-        zero(state.input_context, PAGE_SIZE as usize);
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { zero(state.input_context, PAGE_SIZE as usize) };
         contexts.dword(4, 0b10);
         contexts.dword(ep0 + 4, 3 << 1 | 4 << 3 | real_packet << 16);
         let _ = state.command([
@@ -1665,18 +1759,21 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
     if !state.control(index, get_descriptor(1, 0, 18), big, 18, true) {
         return false;
     }
-    let vendor = read_u16(big + 8);
-    let product = read_u16(big + 10);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    let vendor = unsafe { read_u16(big + 8) };
+    let product = unsafe { read_u16(big + 10) };
     state.devices[index].vendor = vendor;
     state.devices[index].product = product;
-    let device_class = read_byte(big + 4);
-    let device_protocol = read_byte(big + 6);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    let device_class = unsafe { read_byte(big + 4) };
+    let device_protocol = unsafe { read_byte(big + 6) };
     step(5);
     if !state.control(index, get_descriptor(2, 0, 9), big, 9, true) {
         return false;
     }
-    let total = read_u16(big + 2).min(DESCRIPTOR_MAX);
-    let configuration = read_byte(big + 5);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    let total = unsafe { read_u16(big + 2) }.min(DESCRIPTOR_MAX);
+    let configuration = unsafe { read_byte(big + 5) };
     if !state.control(index, get_descriptor(2, 0, total), big, total, true) {
         return false;
     }
@@ -1689,7 +1786,10 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
         let mut text = [b' '; 54];
         let mut used = 0;
         for interface in interfaces.iter().take(6) {
-            for (at, byte) in [interface.class, interface.subclass, interface.protocol].into_iter().enumerate() {
+            for (at, byte) in [interface.class, interface.subclass, interface.protocol]
+                .into_iter()
+                .enumerate()
+            {
                 text[used + at * 3] = HEX[(byte >> 4) as usize];
                 text[used + at * 3 + 1] = HEX[(byte & 15) as usize];
                 text[used + at * 3 + 2] = if at == 2 { b' ' } else { b'/' };
@@ -1698,14 +1798,8 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
         }
         let classes = core::str::from_utf8(&text[..used]).unwrap_or("");
         crate::serial::format(format_args!(
-            "AEROS_USB_DEVICE port={} depth={} id={:04x}:{:04x} class={:02x} interfaces={}
-",
-            attach.root_port,
-            attach.depth,
-            vendor,
-            product,
-            device_class,
-            classes
+            "AEROS_USB_DEVICE port={} depth={} id={:04x}:{:04x} class={:02x} interfaces={}\n",
+            attach.root_port, attach.depth, vendor, product, device_class, classes
         ));
     }
     state.devices[index].category = category(device_class, interfaces);
@@ -1724,7 +1818,8 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
     let mut func_count = 0usize;
     let mut add_flags = 1u32;
     let mut highest = 1u32;
-    zero(state.input_context, PAGE_SIZE as usize);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(state.input_context, PAGE_SIZE as usize) };
     let mut hub_interface: Option<Interface> = None;
     let mut storage_interface: Option<Interface> = None;
 
@@ -1742,7 +1837,8 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
                 let mut pointer = Pointer::EMPTY;
                 if kind == Kind::None && interface.report_length != 0 {
                     let wanted = interface.report_length.min(DESCRIPTOR_MAX);
-                    zero(big, wanted as usize);
+                    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+                    unsafe { zero(big, wanted as usize) };
                     // GET_DESCRIPTOR(HID report) addressed to the interface.
                     let setup = [
                         0x81,
@@ -1807,7 +1903,11 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
                     continue;
                 };
                 let dci = (address & 0x0f) as u32 * 2 + 1;
-                if state.devices[index].funcs.iter().any(|func| func.kind == Kind::Bluetooth) {
+                if state.devices[index]
+                    .funcs
+                    .iter()
+                    .any(|func| func.kind == Kind::Bluetooth)
+                {
                     continue;
                 }
                 let ring = func_count;
@@ -1836,7 +1936,14 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
                     let in_dci = (in_address & 0x0f) as u32 * 2 + 1;
                     let out_dci = (out_address & 0x0f) as u32 * 2;
                     let in_packet = (in_packet as u32).clamp(8, 512);
-                    contexts.endpoint(in_dci, 6, in_packet, 0, state.devices[index].rings[func_count].base, in_packet);
+                    contexts.endpoint(
+                        in_dci,
+                        6,
+                        in_packet,
+                        0,
+                        state.devices[index].rings[func_count].base,
+                        in_packet,
+                    );
                     contexts.endpoint(
                         out_dci,
                         2,
@@ -1885,11 +1992,13 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
         } else {
             0x29
         };
-        zero(small, 16);
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { zero(small, 16) };
         let setup = [0xa0, 0x06, 0, hub_type, 0, 0, 9, 0];
         if state.control(index, setup, small, 9, true) {
-            let ports = read_byte(small + 2);
-            let characteristics = read_u16(small + 3);
+            // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+            let ports = unsafe { read_byte(small + 2) };
+            let characteristics = unsafe { read_u16(small + 3) };
             let think = ((characteristics >> 5) & 3) as u8;
             if ports > 0 {
                 let device = &mut state.devices[index];
@@ -2034,10 +2143,12 @@ fn hub_request(type_: u8, request: u8, feature: u8, port: u16) -> [u8; 8] {
 /// Reads a hub port's (status, change) word.
 fn hub_port_status(state: &mut XhciState, hub: usize, port: u16) -> Option<u32> {
     let small = state.devices[hub].scratch + SMALL_AREA;
-    zero(small, 8);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(small, 8) };
     state
         .control(hub, hub_request(0xa3, 0x00, 0, port), small, 4, true)
-        .then(|| read_u32(small))
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        .then(|| unsafe { read_u32(small) })
 }
 
 /// If something is plugged into `port` of `hub`, resets and enumerates it.
@@ -2192,34 +2303,43 @@ fn scsi(state: &mut XhciState, device: usize, cdb: &[u8], length: u32, input: bo
     let tag = state.devices[device].storage.tag.wrapping_add(1);
     state.devices[device].storage.tag = tag;
     let cbw = scratch + CBW_AREA;
-    zero(cbw, 32);
-    write_u32(cbw, 0x4342_5355);
-    write_u32(cbw + 4, tag);
-    write_u32(cbw + 8, length);
-    write_byte(cbw + 12, if input { 0x80 } else { 0 });
-    write_byte(cbw + 14, cdb.len() as u8);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(cbw, 32) };
+    unsafe { write_u32(cbw, 0x4342_5355) };
+    unsafe { write_u32(cbw + 4, tag) };
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { write_u32(cbw + 8, length) };
+    unsafe { write_byte(cbw + 12, if input { 0x80 } else { 0 }) };
+    unsafe { write_byte(cbw + 14, cdb.len() as u8) };
     for (index, byte) in cdb.iter().enumerate() {
-        write_byte(cbw + 15 + index as u64, *byte);
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { write_byte(cbw + 15 + index as u64, *byte) };
     }
     if state.bulk(device, 1, out_dci, cbw, 31).is_none() {
         return false;
     }
     if length != 0 {
         let (ring, dci) = if input { (0, in_dci) } else { (1, out_dci) };
-        if state.bulk(device, ring, dci, data, length).is_none() {
-            // A stalled data stage is followed by the status wrapper anyway.
+        // Short counts as failed: the buffer would still hold the last
+        // command's bytes where the stick sent none.
+        if state.bulk(device, ring, dci, data, length) != Some(0) {
+            // A stalled or short data stage is followed by the status
+            // wrapper anyway.
             let csw = scratch + CSW_AREA;
-            zero(csw, 16);
+            // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+            unsafe { zero(csw, 16) };
             let _ = state.bulk(device, 0, in_dci, csw, 13);
             return false;
         }
     }
     let csw = scratch + CSW_AREA;
-    zero(csw, 16);
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { zero(csw, 16) };
     if state.bulk(device, 0, in_dci, csw, 13).is_none() {
         return false;
     }
-    read_u32(csw) == 0x5342_5355 && read_u32(csw + 4) == tag && read_byte(csw + 12) == 0
+    // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+    unsafe { read_u32(csw) == 0x5342_5355 && read_u32(csw + 4) == tag && read_byte(csw + 12) == 0 }
 }
 
 /// Brings a mass-storage device to "ready" and reads its capacity.
@@ -2242,16 +2362,20 @@ fn setup_storage(state: &mut XhciState, device: usize) {
     }
     let data = state.devices[device].data;
     let last = u32::from_be_bytes([
-        read_byte(data),
-        read_byte(data + 1),
-        read_byte(data + 2),
-        read_byte(data + 3),
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { read_byte(data) },
+        unsafe { read_byte(data + 1) },
+        unsafe { read_byte(data + 2) },
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { read_byte(data + 3) },
     ]);
     let block = u32::from_be_bytes([
-        read_byte(data + 4),
-        read_byte(data + 5),
-        read_byte(data + 6),
-        read_byte(data + 7),
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { read_byte(data + 4) },
+        unsafe { read_byte(data + 5) },
+        unsafe { read_byte(data + 6) },
+        // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
+        unsafe { read_byte(data + 7) },
     ]);
     let storage = &mut state.devices[device].storage;
     storage.sectors = last as u64 + 1;
@@ -2283,12 +2407,18 @@ fn is_disk(device: &Device) -> bool {
 
 /// The controller the USB disk hangs off.
 fn disk_controller() -> Option<&'static TicketLock<XhciState>> {
-    XHCI.iter().find(|controller| controller.lock().devices.iter().any(is_disk))
+    XHCI.iter()
+        .find(|controller| controller.lock().devices.iter().any(is_disk))
 }
 
 pub fn storage_sectors() -> u64 {
     disk_controller().map_or(0, |controller| {
-        controller.lock().devices.iter().find(|device| is_disk(device)).map_or(0, |device| device.storage.sectors)
+        controller
+            .lock()
+            .devices
+            .iter()
+            .find(|device| is_disk(device))
+            .map_or(0, |device| device.storage.sectors)
     })
 }
 
@@ -2320,7 +2450,10 @@ fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> b
     let Some(index) = state.devices.iter().position(is_disk) else {
         return false;
     };
-    if lba + sectors as u64 > state.devices[index].storage.sectors || lba > u32::MAX as u64 {
+    let past_end = lba
+        .checked_add(sectors as u64)
+        .is_none_or(|end| end > state.devices[index].storage.sectors);
+    if past_end || lba > u32::MAX as u64 {
         return false;
     }
     let data = state.devices[index].data;
@@ -2330,6 +2463,8 @@ fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> b
     cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
     cdb[7..9].copy_from_slice(&(sectors as u16).to_be_bytes());
     if write {
+        // SAFETY: the caller's buffer holds `bytes` (checked by
+        // `storage_write`); the device's data page holds 8 sectors.
         unsafe { core::ptr::copy_nonoverlapping(buffer, data as usize as *mut u8, bytes) };
     }
     let mut done = false;
@@ -2344,6 +2479,7 @@ fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> b
         return false;
     }
     if !write {
+        // SAFETY: as above, checked by `storage_read`.
         unsafe { core::ptr::copy_nonoverlapping(data as usize as *const u8, buffer, bytes) };
     }
     true
@@ -2351,13 +2487,15 @@ fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> b
 
 /// Reads `sectors` (1..=8) 512-byte sectors from the USB disk.
 pub fn storage_read(lba: u64, sectors: usize, destination: &mut [u8]) -> bool {
-    destination.len() >= sectors * 512
+    sectors <= 8
+        && destination.len() >= sectors * 512
         && storage_transfer(lba, sectors, destination.as_mut_ptr(), false)
 }
 
 /// Writes `sectors` (1..=8) 512-byte sectors to the USB disk.
 pub fn storage_write(lba: u64, sectors: usize, source: &[u8]) -> bool {
-    source.len() >= sectors * 512
+    sectors <= 8
+        && source.len() >= sectors * 512
         && storage_transfer(lba, sectors, source.as_ptr() as *mut u8, true)
 }
 
@@ -2406,10 +2544,12 @@ fn scancode_for(usage: u8) -> Option<(u8, bool)> {
 }
 
 fn push_key(scancode: u8, extended: bool, released: bool) {
+    let code = scancode | if released { 0x80 } else { 0 };
     if extended {
-        crate::keyboard::push_scancode(0xe0);
+        crate::keyboard::push_scancodes(&[0xe0, code]);
+    } else {
+        crate::keyboard::push_scancode(code);
     }
-    crate::keyboard::push_scancode(scancode | if released { 0x80 } else { 0 });
 }
 
 fn handle_keyboard(report: [u8; 8], previous: [u8; 8]) {
@@ -2467,7 +2607,9 @@ pub fn bluetooth_acl_send(packet: &[u8]) -> bool {
         // SAFETY: the device's own DMA data page, PAGE_SIZE bytes.
         let page = unsafe { core::slice::from_raw_parts_mut(buffer as usize as *mut u8, length) };
         page.copy_from_slice(&packet[..length]);
-        return state.bulk(index, FUNCS - 1, dci, buffer, length as u32).is_some();
+        return state
+            .bulk(index, FUNCS - 1, dci, buffer, length as u32)
+            .is_some();
     }
     false
 }
@@ -2509,7 +2651,11 @@ fn poll_controller(state: &mut XhciState) {
 pub fn bluetooth_id() -> Option<(u16, u16)> {
     XHCI.iter().find_map(|controller| {
         let state = controller.lock();
-        state.devices.iter().find(|device| has_bluetooth(device)).map(|device| (device.vendor, device.product))
+        state
+            .devices
+            .iter()
+            .find(|device| has_bluetooth(device))
+            .map(|device| (device.vendor, device.product))
     })
 }
 
@@ -2536,7 +2682,13 @@ pub fn bluetooth_control(setup: [u8; 8], data: &mut [u8], input: bool) -> bool {
         }
         let mut setup = setup;
         setup[6..8].copy_from_slice(&(length as u16).to_le_bytes());
-        let ok = state.control(index, setup, if length == 0 { 0 } else { buffer }, length as u16, input);
+        let ok = state.control(
+            index,
+            setup,
+            if length == 0 { 0 } else { buffer },
+            length as u16,
+            input,
+        );
         if ok && input {
             data[..length].copy_from_slice(page);
         }
@@ -2566,11 +2718,13 @@ const CATEGORIES: [(&str, &str, bool); 14] = [
 fn category(device_class: u8, interfaces: &[Interface]) -> u8 {
     let has = |class: u8| interfaces.iter().any(|interface| interface.class == class);
     let hid = |subclass: u8, protocol: u8| {
-        interfaces
-            .iter()
-            .any(|interface| interface.class == 3 && interface.subclass == subclass && interface.protocol == protocol)
+        interfaces.iter().any(|interface| {
+            interface.class == 3 && interface.subclass == subclass && interface.protocol == protocol
+        })
     };
-    let rndis = interfaces.iter().any(|interface| interface.class == 0xe0 && interface.protocol == 3);
+    let rndis = interfaces
+        .iter()
+        .any(|interface| interface.class == 0xe0 && interface.protocol == 3);
     if has(0x0e) {
         8
     } else if has(0x01) {
@@ -2591,7 +2745,10 @@ fn category(device_class: u8, interfaces: &[Interface]) -> u8 {
         1
     } else if hid(1, 2) {
         2
-    } else if interfaces.iter().any(|interface| interface.class == 0xff && interface.subclass == 0x5d) {
+    } else if interfaces
+        .iter()
+        .any(|interface| interface.class == 0xff && interface.subclass == 0x5d)
+    {
         12
     } else if has(0x03) {
         3
@@ -2658,7 +2815,9 @@ fn announce(device: &Device) {
     let _ = title.push_str_checked(" connected");
     let mut body = crate::shell::Text::<96>::new();
     if device.blocked {
-        let _ = body.push_str_checked("Blocked: Shield found a virus. Search \"unlock USB\" to allow drives.");
+        let _ = body.push_str_checked(
+            "Blocked: Shield found a virus. Search \"unlock USB\" to allow drives.",
+        );
     } else if device.category == 4 {
         let _ = body.push_str_checked("Open it in Files.");
     } else if usable {
@@ -2668,7 +2827,11 @@ fn announce(device: &Device) {
         let _ = body.push_str_checked(plural);
         let _ = body.push_str_checked(" yet.");
     }
-    crate::serial::format(format_args!("AEROS_USB_NOTICE {} | {}\n", title.as_str(), body.as_str()));
+    crate::serial::format(format_args!(
+        "AEROS_USB_NOTICE {} | {}\n",
+        title.as_str(),
+        body.as_str()
+    ));
     crate::notify::push(1, title.as_str(), body.as_str());
 }
 
@@ -2702,6 +2865,10 @@ pub fn set_usb_lockdown(on: bool) {
             "Shield found a virus, so new USB drives are blocked. Search \"unlock USB\" to allow them.",
         );
     } else {
-        crate::notify::push(1, "USB drives unlocked", "New USB drives can be used again.");
+        crate::notify::push(
+            1,
+            "USB drives unlocked",
+            "New USB drives can be used again.",
+        );
     }
 }

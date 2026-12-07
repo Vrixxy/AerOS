@@ -123,22 +123,40 @@ impl HdaState {
     }
 }
 
+/// # Safety
+/// `base + offset` is a register of the HD Audio controller's mapped BAR.
 unsafe fn r8(base: u64, offset: usize) -> u8 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base as usize + offset) as *const u8) }
 }
+/// # Safety
+/// `base + offset` is a register of the HD Audio controller's mapped BAR.
 unsafe fn r16(base: u64, offset: usize) -> u16 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base as usize + offset) as *const u16) }
 }
+/// # Safety
+/// `base + offset` is a register of the HD Audio controller's mapped BAR.
 unsafe fn r32(base: u64, offset: usize) -> u32 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base as usize + offset) as *const u32) }
 }
+/// # Safety
+/// `base + offset` is a register of the HD Audio controller's mapped BAR.
 unsafe fn w8(base: u64, offset: usize, value: u8) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile((base as usize + offset) as *mut u8, value) }
 }
+/// # Safety
+/// `base + offset` is a register of the HD Audio controller's mapped BAR.
 unsafe fn w16(base: u64, offset: usize, value: u16) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile((base as usize + offset) as *mut u16, value) }
 }
+/// # Safety
+/// `base + offset` is a register of the HD Audio controller's mapped BAR.
 unsafe fn w32(base: u64, offset: usize, value: u32) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile((base as usize + offset) as *mut u32, value) }
 }
 
@@ -171,17 +189,21 @@ impl HdaState {
         const ICO: usize = 0x60;
         const ICI: usize = 0x64;
         const IRS: usize = 0x68;
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         if !wait_for(|| unsafe { r16(base, IRS) } & 1 == 0) {
             return None;
         }
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         unsafe {
             w16(base, IRS, 2); // clear "response valid"
             w32(base, ICO, command);
             w16(base, IRS, 1); // go
         }
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         if !wait_for(|| unsafe { r16(base, IRS) } & 3 == 2) {
             return None;
         }
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         Some(unsafe { r32(base, ICI) })
     }
 
@@ -221,6 +243,7 @@ impl HdaState {
 
     fn fill(&mut self, index: usize) {
         let samples =
+            // SAFETY: one of this stream's DMA sample buffers (`SAMPLES_PER_BUFFER` samples each); callers pass `index` < the buffer count.
             unsafe { core::slice::from_raw_parts_mut(self.buffer(index), SAMPLES_PER_BUFFER) };
         if self.playing {
             let volume = self.volume;
@@ -238,6 +261,7 @@ impl HdaState {
 
     fn stop_stream(&mut self) {
         let (base, sd) = (self.base, self.stream_register());
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         unsafe { w8(base, sd, 0) };
         self.stream_on = false;
     }
@@ -249,6 +273,7 @@ impl HdaState {
     fn start_stream(&mut self) {
         let base = self.base;
         let sd = self.stream_register();
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         unsafe {
             // Reset the stream descriptor, then program it.
             w8(base, sd, 1);
@@ -260,6 +285,7 @@ impl HdaState {
             self.fill(index);
         }
         self.next_fill = 0;
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         unsafe {
             w32(base, sd + 0x18, self.bdl as u32);
             w32(base, sd + 0x1c, (self.bdl >> 32) as u32);
@@ -275,6 +301,7 @@ impl HdaState {
 
     /// Position (in ring buffers) the controller is currently playing.
     fn playing_buffer(&self) -> usize {
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         let position = unsafe { r32(self.base, self.stream_register() + 0x04) } as usize;
         (position / BUFFER_BYTES) % BDL_ENTRIES
     }
@@ -360,11 +387,13 @@ pub fn reinitialize() -> bool {
     let base = state.base;
     state.playing = false;
     state.stream_on = false;
+    // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     unsafe {
         w32(base, GCTL, 0);
         wait_for(|| r32(base, GCTL) & 1 == 0);
         w32(base, GCTL, 1);
     }
+    // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     if !wait_for(|| unsafe { r32(base, GCTL) } & 1 == 1) {
         return false;
     }
@@ -372,10 +401,13 @@ pub fn reinitialize() -> bool {
     while crate::time::monotonic_nanoseconds().saturating_sub(start) < 100_000_000 {
         core::hint::spin_loop();
     }
+    // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     if unsafe { r16(base, STATESTS) } & (1 << state.codec) == 0 {
         return false;
     }
     let buffer_pages = (BDL_ENTRIES * BUFFER_BYTES) as u64 / PAGE_SIZE;
+    // SAFETY: the stream's DMA area (the BDL page and the sample buffers after
+    // it), allocated for this controller at init.
     unsafe {
         core::ptr::write_bytes(
             state.bdl as usize as *mut u8,
@@ -385,6 +417,7 @@ pub fn reinitialize() -> bool {
     };
     for index in 0..BDL_ENTRIES {
         let entry = (state.bdl as usize + index * 16) as *mut u64;
+        // SAFETY: a 16-byte entry of the BDL page; `index` < `BDL_ENTRIES`.
         unsafe {
             core::ptr::write_volatile(entry, state.buffers + (index * BUFFER_BYTES) as u64);
             core::ptr::write_volatile(entry.add(1), BUFFER_BYTES as u64);
@@ -407,6 +440,7 @@ pub fn playback_probe() -> bool {
     while crate::time::monotonic_nanoseconds().saturating_sub(start) < 400_000_000 {
         pump();
         let state = HDA.lock();
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         position_max = position_max.max(unsafe { r32(state.base, state.stream_register() + 0x04) });
     }
     stop();
@@ -440,11 +474,13 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     state.base = base;
 
     // Controller reset.
+    // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     unsafe {
         w32(base, GCTL, 0);
         wait_for(|| r32(base, GCTL) & 1 == 0);
         w32(base, GCTL, 1);
     }
+    // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     if !wait_for(|| unsafe { r32(base, GCTL) } & 1 == 1) {
         return report;
     }
@@ -453,6 +489,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     while crate::time::monotonic_nanoseconds().saturating_sub(start) < 100_000_000 {
         core::hint::spin_loop();
     }
+    // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     let present = unsafe { r16(base, STATESTS) } & 0x7fff;
     report.codecs = present.count_ones();
     if present == 0 {
@@ -466,6 +503,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
         return report;
     };
     let memory = dma.address();
+    // SAFETY: the DMA block just allocated for this controller (`memory`).
     unsafe {
         core::ptr::write_bytes(
             memory as usize as *mut u8,
@@ -477,6 +515,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     state.buffers = memory + PAGE_SIZE;
     for index in 0..BDL_ENTRIES {
         let entry = (state.bdl as usize + index * 16) as *mut u64;
+        // SAFETY: a 16-byte entry of the BDL page; `index` < `BDL_ENTRIES`.
         unsafe {
             core::ptr::write_volatile(entry, state.buffers + (index * BUFFER_BYTES) as u64);
             core::ptr::write_volatile(entry.add(1), BUFFER_BYTES as u64);
@@ -542,6 +581,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     state.route();
 
     // First output stream descriptor follows the input ones.
+    // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     let capabilities = unsafe { r16(base, GCAP) } as usize;
     let inputs = (capabilities >> 8) & 0xf;
     let outputs = (capabilities >> 12) & 0xf;
@@ -559,6 +599,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     while crate::time::monotonic_nanoseconds().saturating_sub(start) < 400_000_000 {
         pump();
         let state = HDA.lock();
+        // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         position_max = position_max.max(unsafe { r32(state.base, state.stream_register() + 0x04) });
     }
     stop();

@@ -494,7 +494,13 @@ pub fn read(lba: u64, count: usize, destination: &mut [u8]) -> bool {
         let state = SD.lock();
         (state.mmio, state.high_capacity, state.ready, state.sectors)
     };
-    if !ready || destination.len() < count * 512 || lba + count as u64 > sectors {
+    let fits = count
+        .checked_mul(512)
+        .is_some_and(|bytes| bytes <= destination.len());
+    let past_end = lba
+        .checked_add(count as u64)
+        .is_none_or(|end| end > sectors);
+    if !ready || !fits || past_end {
         return false;
     }
     let _guard = SD.lock();
@@ -514,7 +520,13 @@ pub fn write(lba: u64, count: usize, source: &[u8]) -> bool {
         let state = SD.lock();
         (state.mmio, state.high_capacity, state.ready, state.sectors)
     };
-    if !ready || source.len() < count * 512 || lba + count as u64 > sectors {
+    let fits = count
+        .checked_mul(512)
+        .is_some_and(|bytes| bytes <= source.len());
+    let past_end = lba
+        .checked_add(count as u64)
+        .is_none_or(|end| end > sectors);
+    if !ready || !fits || past_end {
         return false;
     }
     let _guard = SD.lock();

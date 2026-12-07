@@ -392,7 +392,8 @@ fn enable(controls: &Controls, frames: &mut FrameAllocator) -> Result<Enabled, E
         .allocate_contiguous(1, 1)
         .ok_or(EnableError::Failed)?
         .address();
-    zero_region(region, PAGE_SIZE);
+    // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+    unsafe { zero_region(region, PAGE_SIZE) };
     unsafe { core::ptr::write_volatile(region as usize as *mut u32, controls.revision) };
 
     let saved_cr0 = read_cr0();
@@ -465,9 +466,12 @@ impl Vm {
         let vmcs = frames.allocate_contiguous(1, 1)?.address();
         let tables = frames.allocate_contiguous(3, 1)?.address();
         let guest_ram = frames.allocate_contiguous(GUEST_RAM_PAGES, 512)?.address();
-        zero_region(vmcs, PAGE_SIZE);
-        zero_region(tables, 3 * PAGE_SIZE);
-        zero_region(guest_ram, GUEST_RAM_BYTES);
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(vmcs, PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(tables, 3 * PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(guest_ram, GUEST_RAM_BYTES) };
         unsafe { core::ptr::write_volatile(vmcs as usize as *mut u32, controls.revision) };
         if !build_ept(
             tables,

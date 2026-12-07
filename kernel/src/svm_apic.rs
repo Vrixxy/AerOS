@@ -138,6 +138,10 @@ struct Vcpu {
     /// The guest's TSC_AUX (its CPU number for RDTSCP); the host's own value
     /// goes back after every exit.
     tsc_aux: u64,
+    /// Exits this vCPU took on a core of its own, and STARTUP IPIs it got
+    /// (for the boot log's per-vCPU report).
+    exits: u32,
+    sipis: u8,
     apic: Apic,
 }
 
@@ -153,6 +157,8 @@ impl Vcpu {
             nmi_pending: false,
             nmi_blocked: false,
             tsc_aux: 0,
+            exits: 0,
+            sipis: 0,
             apic: Apic::new(id),
         }
     }
@@ -168,7 +174,10 @@ fn intercept_apic_msrs(msrpm: u64) {
     let mark = |msr: u32| {
         let byte = (msr / 4) as u64;
         let bit = (msr % 4) * 2;
-        let current = read_u8(msrpm, byte);
+        // SAFETY: the VM's own MSR permission map; `byte` < 0x800 of its
+        // first 2 KiB (MSRs 0..0x1fff).
+        let current = unsafe { read_u8(msrpm, byte) };
+        // SAFETY: as above.
         unsafe { write_u8(msrpm, byte, current | (3 << bit)) };
     };
     mark(MSR_APIC_BASE);
@@ -349,12 +358,14 @@ impl Machine {
     /// IRET intercept is armed so the exit at its IRET unblocks NMIs again.
     fn inject_nmi(&mut self) -> bool {
         let int_state = unsafe { read_u64(self.vmcb, 0x068) };
-        let queued = read_u32(self.vmcb, 0x0a8);
+        // SAFETY: a field of this VM's own VMCB page.
+        let queued = unsafe { read_u32(self.vmcb, 0x0a8) };
         if self.vcpus[self.cur].nmi_blocked || int_state & 1 != 0 || queued & (1 << 31) != 0 {
             return false;
         }
         unsafe { write_u32(self.vmcb, 0x0a8, (1 << 31) | (2 << 8) | 2) };
-        let intercepts = read_u32(self.vmcb, 0x00c);
+        // SAFETY: a field of this VM's own VMCB page.
+        let intercepts = unsafe { read_u32(self.vmcb, 0x00c) };
         unsafe { write_u32(self.vmcb, 0x00c, intercepts | (1 << 20)) };
         self.vcpus[self.cur].nmi_pending = false;
         self.vcpus[self.cur].nmi_blocked = true;
@@ -364,7 +375,8 @@ impl Machine {
     /// The NMI handler's IRET completed.
     fn nmi_done(&mut self) {
         self.vcpus[self.cur].nmi_blocked = false;
-        let intercepts = read_u32(self.vmcb, 0x00c);
+        // SAFETY: a field of this VM's own VMCB page.
+        let intercepts = unsafe { read_u32(self.vmcb, 0x00c) };
         unsafe { write_u32(self.vmcb, 0x00c, intercepts & !(1 << 20)) };
     }
 
@@ -445,6 +457,7 @@ impl Machine {
             write_u64(vmcb, 0x668, 0x0007_0406_0007_0406); // guest PAT
         }
         self.vcpus[index].gpr = [0; 14];
+        self.vcpus[index].sipis = self.vcpus[index].sipis.saturating_add(1);
         self.vcpus[index].started = true;
         self.vcpus[index].halted = false;
         self.vcpus[index].sipi_wait = false;

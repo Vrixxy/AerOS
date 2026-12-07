@@ -19,6 +19,9 @@
 #define STAMP_OFFSET 3584
 /* Pixels each blur thread walks: BLUR_SPAN in gpu/glass.c. */
 #define AEROS_BLUR_SPAN 64
+/* glass.c's HBLUR_TILE and HBLUR_MAX_RADIUS. */
+#define AEROS_HBLUR_TILE 512
+#define AEROS_HBLUR_MAX_RADIUS 64
 
 /* Set once the self-test passed: the device glass is drawn on. */
 static struct amdgpu_device *glass_device;
@@ -436,6 +439,8 @@ int aeros_gpu_glass(const struct aeros_glass_args *job)
 
 	if (!adev || !glass_bo[3])
 		return -ENODEV;
+	if (job->radius > AEROS_HBLUR_MAX_RADIUS)
+		return -E2BIG;
 	if (job->frame && scratch_gpu[1]) {
 		buffer[0] = scratch_gpu[0];
 		buffer[1] = scratch_gpu[1];
@@ -457,7 +462,7 @@ int aeros_gpu_glass(const struct aeros_glass_args *job)
 	for (int step = job->radius > 0 ? 0 : 4; step < 5; step++) {
 		struct aeros_glass_args *args = (void *)((u8 *)glass_cpu[3] + step * 256);
 		unsigned int threads = plan[step][2] == 2 ? job->aw * job->ah :
-				       plan[step][2] == 0 ? DIV_ROUND_UP(job->width, AEROS_BLUR_SPAN) * job->height :
+				       plan[step][2] == 0 ? DIV_ROUND_UP(job->width, AEROS_HBLUR_TILE) * job->height * 64 :
 				       DIV_ROUND_UP(job->height, AEROS_BLUR_SPAN) * job->width;
 		struct aeros_step *next = &steps[count++];
 
@@ -467,14 +472,16 @@ int aeros_gpu_glass(const struct aeros_glass_args *job)
 		if (plan[step][2] == 0) {
 			next->code = aeros_gpu_hblur_code, next->words = ARRAY_SIZE(aeros_gpu_hblur_code);
 			next->rsrc1 = AEROS_GPU_HBLUR_RSRC1;
+			next->rsrc2 = AEROS_GPU_HBLUR_RSRC2;
 		} else if (plan[step][2] == 1) {
 			next->code = aeros_gpu_vblur_code, next->words = ARRAY_SIZE(aeros_gpu_vblur_code);
 			next->rsrc1 = AEROS_GPU_VBLUR_RSRC1;
+			next->rsrc2 = AEROS_GPU_VBLUR_RSRC2;
 		} else {
 			next->code = aeros_gpu_glass_code, next->words = ARRAY_SIZE(aeros_gpu_glass_code);
 			next->rsrc1 = AEROS_GPU_GLASS_RSRC1;
+			next->rsrc2 = AEROS_GPU_GLASS_RSRC2;
 		}
-		next->rsrc2 = AEROS_GPU_GLASS_RSRC2;
 		next->args = glass_gpu[3] + step * 256;
 		next->groups_x = DIV_ROUND_UP(threads, 64);
 		next->groups_y = 1;

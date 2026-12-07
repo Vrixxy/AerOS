@@ -17,6 +17,16 @@ const MAX_SEGMENTS: usize = 8;
 const ROOT: u16 = 0;
 const NO_NODE: u16 = 0xffff;
 const NOTIFY_SLOTS: usize = 16;
+/// How much of its caller's stack one evaluation may use. Nesting inside a
+/// table (expressions, blocks, calls) is otherwise bounded only by the
+/// table's size, and after sleep the firmware's methods run on the 128 KiB
+/// resume stack.
+pub const STACK_BUDGET: usize = 64 * 1024;
+
+fn stack_position() -> usize {
+    let marker = 0u8;
+    core::hint::black_box(&marker) as *const u8 as usize
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -405,6 +415,10 @@ pub struct Aml {
     notify_queue: [(u16, u32); NOTIFY_SLOTS],
     notify_length: usize,
     pub load_errors: u32,
+    stack_top: usize,
+    stack_floor: usize,
+    /// The most stack any evaluation has used, in bytes.
+    pub deepest_stack: usize,
 }
 
 impl Aml {
@@ -431,6 +445,9 @@ impl Aml {
             notify_queue: [(0, 0); NOTIFY_SLOTS],
             notify_length: 0,
             load_errors: 0,
+            stack_top: 0,
+            stack_floor: 0,
+            deepest_stack: 0,
         };
         aml.nodes[0] = Node {
             name: *b"\\___",
@@ -467,6 +484,32 @@ impl Aml {
         }
     }
 
+    /// Starts the stack budget of an outermost evaluation; false inside one
+    /// (nested public calls share the outer budget).
+    fn begin(&mut self) -> bool {
+        if self.stack_floor != 0 {
+            return false;
+        }
+        self.stack_top = stack_position();
+        self.stack_floor = self.stack_top.saturating_sub(STACK_BUDGET).max(1);
+        true
+    }
+
+    fn end(&mut self, outer: bool) {
+        if outer {
+            self.stack_floor = 0;
+        }
+    }
+
+    fn check_stack(&mut self) -> R<()> {
+        let here = stack_position();
+        self.deepest_stack = self.deepest_stack.max(self.stack_top.saturating_sub(here));
+        if here < self.stack_floor {
+            return fail(Error::Depth);
+        }
+        Ok(())
+    }
+
     // ----- tables -------------------------------------------------------
 
     fn code(&self, table: u8) -> &'static [u8] {
@@ -490,7 +533,10 @@ impl Aml {
         }
         let mut frame = Frame::new(code, 36, length, ROOT);
         self.persist_mode = true;
-        match self.exec_block(&mut frame, length) {
+        let outer = self.begin();
+        let result = self.exec_block(&mut frame, length);
+        self.end(outer);
+        match result {
             Ok(()) => Ok(()),
             Err(Flow::Fail(error)) => {
                 self.load_errors += 1;
@@ -1390,6 +1436,7 @@ impl Aml {
     }
 
     fn exec_term(&mut self, f: &mut Frame) -> R<()> {
+        self.check_stack()?;
         let op = f.peek()?;
         match op {
             0x10 => {
@@ -1590,10 +1637,7 @@ impl Aml {
             }
             loops += 1;
             // Firmware polling hardware that never answers must not stall the caller.
-            if loops > MAX_LOOPS
-                || (loops.is_multiple_of(1024)
-                    && (self.hooks.now_ns)().wrapping_sub(started) > LOOP_TIMEOUT_NS)
-            {
+            if loops > MAX_LOOPS || (self.hooks.now_ns)().wrapping_sub(started) > LOOP_TIMEOUT_NS {
                 return fail(Error::Timeout);
             }
         }
@@ -1883,6 +1927,7 @@ impl Aml {
     }
 
     fn term_arg(&mut self, f: &mut Frame) -> R<Value> {
+        self.check_stack()?;
         let op = f.peek()?;
         if is_name_start(op) {
             return self.name_term(f);
@@ -1990,12 +2035,12 @@ impl Aml {
                 self.finish(f, result)
             }
             0x81 | 0x82 => {
-                let number = self.operand(f)?;
-                let bits = if self.int_mask == u64::MAX { 64 } else { 32 };
+                let operand = self.operand(f)?;
+                let number = self.mask(operand);
                 let position = if number == 0 {
                     0
                 } else if op == 0x81 {
-                    bits - number.leading_zeros() as u64 + (64 - bits)
+                    64 - number.leading_zeros() as u64
                 } else {
                     number.trailing_zeros() as u64 + 1
                 };
@@ -2352,10 +2397,13 @@ impl Aml {
             }
             0x21 | 0x22 => {
                 let amount = self.operand(f)?;
+                // Stall is at most 100 us by the specification; a longer
+                // Sleep than a second is firmware gone wrong, and the
+                // caller (often the boot) waits for it.
                 let nanoseconds = if op == 0x21 {
-                    amount.saturating_mul(1000)
+                    amount.min(100).saturating_mul(1000)
                 } else {
-                    amount.saturating_mul(1_000_000)
+                    amount.min(1000).saturating_mul(1_000_000)
                 };
                 let start = (self.hooks.now_ns)();
                 while (self.hooks.now_ns)().wrapping_sub(start) < nanoseconds {
@@ -2472,6 +2520,7 @@ impl Aml {
         if self.depth >= MAX_DEPTH {
             return fail(Error::Depth);
         }
+        self.check_stack()?;
         let Kind::Method { offset, end, .. } = self.nodes[node as usize].kind else {
             return fail(Error::Type);
         };
@@ -2516,10 +2565,15 @@ impl Aml {
         }
         let saved = self.persist_mode;
         self.persist_mode = false;
-        let result = match self.nodes[node as usize].kind {
-            Kind::Method { flags, .. } => self.call_method(node, &values[..(flags & 7) as usize]),
-            _ => self.read_node(node),
+        let outer = self.begin();
+        let result = match self.nodes.get(node as usize).map(|entry| entry.kind) {
+            Some(Kind::Method { flags, .. }) => {
+                self.call_method(node, &values[..(flags & 7) as usize])
+            }
+            Some(_) => self.read_node(node),
+            None => fail(Error::NotFound),
         };
+        self.end(outer);
         self.persist_mode = saved;
         match result {
             Ok(value) => Ok(value),
@@ -2571,7 +2625,10 @@ impl Aml {
     /// the string it holds.
     pub fn device_id(&mut self, node: u16, name: &[u8; 4], out: &mut [u8; 8]) -> Option<usize> {
         let child = self.child(node, *name)?;
-        let value = self.read_node(child).ok()?;
+        let outer = self.begin();
+        let value = self.read_node(child);
+        self.end(outer);
+        let value = value.ok()?;
         match value {
             Value::Integer(number) => {
                 let bytes = (number as u32).to_le_bytes();

@@ -2,34 +2,12 @@
 //! section 7.1). Only SHA-256 suites are offered, so only SHA-256 is needed
 //! for keys; SHA-384 and SHA-512 appear only in certificate signatures.
 
-use crate::auth::{Sha256, sha256};
+use crate::auth::sha256;
 
 pub const HASH_LEN: usize = 32;
 
 pub fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    if key.len() > 64 {
-        block[..32].copy_from_slice(&sha256(key));
-    } else {
-        block[..key.len()].copy_from_slice(key);
-    }
-    let mut pad = [0u8; 64];
-    for (slot, byte) in pad.iter_mut().zip(block.iter()) {
-        *slot = byte ^ 0x36;
-    }
-    let mut inner = Sha256::new();
-    inner.update(&pad);
-    for part in parts {
-        inner.update(part);
-    }
-    let inner_digest = inner.finish();
-    for (slot, byte) in pad.iter_mut().zip(block.iter()) {
-        *slot = byte ^ 0x5c;
-    }
-    let mut outer = Sha256::new();
-    outer.update(&pad);
-    outer.update(&inner_digest);
-    outer.finish()
+    crate::auth::Hmac::new(key).mac(parts)
 }
 
 pub fn hkdf_extract(salt: &[u8], input: &[u8]) -> [u8; 32] {

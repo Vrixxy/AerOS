@@ -62,16 +62,22 @@ pub fn set_brightness(percent: u8) {
     let percent = percent.clamp(5, 100) as u32;
     BRIGHTNESS_WANTED.store(percent, core::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "linux-drivers")]
-    let percent = if crate::linux::set_backlight(percent) { 100 } else { percent };
+    let percent = if crate::linux::set_backlight(percent) {
+        100
+    } else {
+        percent
+    };
     BRIGHTNESS.store(percent, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// True while brightness is applied to pixels as they are copied out.
+#[cfg_attr(not(feature = "linux-drivers"), allow(dead_code))]
 pub fn software_dimming() -> bool {
     BRIGHTNESS.load(core::sync::atomic::Ordering::Relaxed) < 100
 }
 
 /// Applies the brightness again, after a display driver took the screen.
+#[cfg_attr(not(feature = "linux-drivers"), allow(dead_code))]
 pub fn reapply_brightness() {
     set_brightness(BRIGHTNESS_WANTED.load(core::sync::atomic::Ordering::Relaxed) as u8);
 }
@@ -217,6 +223,18 @@ impl FrameBuffer {
         out: &mut [u8],
         stride: usize,
     ) {
+        // Only a region on screen, into an `out` that holds it.
+        let fits_out = height == 0
+            || (height - 1)
+                .checked_mul(stride)
+                .and_then(|start| start.checked_add(width.checked_mul(4)?))
+                .is_some_and(|end| end <= out.len());
+        if x.saturating_add(width) > self.width
+            || y.saturating_add(height) > self.height
+            || !fits_out
+        {
+            return;
+        }
         for row in 0..height {
             let base = (y + row) * self.stride + x;
             let line = &mut out[row * stride..row * stride + width * 4];
@@ -236,8 +254,11 @@ impl FrameBuffer {
     }
 
     /// Writes B,G,R,_ pixels (`source.len() / 4` of them) at (`x`, `y`);
-    /// the run must be on screen.
+    /// a run that isn't wholly on screen is not drawn.
     pub fn write_bgra_row(&mut self, x: usize, y: usize, source: &[u8]) {
+        if y >= self.height || x.saturating_add(source.len() / 4) > self.width {
+            return;
+        }
         let base = y * self.stride + x;
         for (col, pixel) in source.chunks_exact(4).enumerate() {
             let value = match self.format {
@@ -374,7 +395,10 @@ impl FrameBuffer {
                 if shadow[index] != value {
                     shadow[index] = value;
                     unsafe {
-                        core::ptr::write_volatile(self.address.add(index), dim_pixel(value, percent));
+                        core::ptr::write_volatile(
+                            self.address.add(index),
+                            dim_pixel(value, percent),
+                        );
                     }
                 }
             }
@@ -554,7 +578,9 @@ impl FrameBuffer {
         }
         let start = x.max(0) as usize;
         let end = (x.saturating_add(length).max(0) as usize).min(self.width);
-        let row_start = (y as usize).saturating_mul(self.stride).saturating_add(start);
+        let row_start = (y as usize)
+            .saturating_mul(self.stride)
+            .saturating_add(start);
         if start >= end || row_start.saturating_add(end - start) > self.pixels {
             return;
         }
@@ -568,7 +594,8 @@ impl FrameBuffer {
         // blend can work on the packed value whatever the order.
         let packed = self.pack(color);
         // SAFETY: checked against `pixels` above.
-        let row = unsafe { core::slice::from_raw_parts_mut(self.address.add(row_start), end - start) };
+        let row =
+            unsafe { core::slice::from_raw_parts_mut(self.address.add(row_start), end - start) };
         if alpha == 255 {
             row.fill(packed);
             return;
@@ -593,12 +620,17 @@ impl FrameBuffer {
     pub fn read_xrgb_row(&self, x: i32, y: i32, out: &mut [u32]) {
         let n = out.len();
         let inside = x >= 0 && y >= 0 && (y as usize) < self.height && x as usize + n <= self.width;
-        let start = (y.max(0) as usize).saturating_mul(self.stride).saturating_add(x.max(0) as usize);
-        if !inside || start.saturating_add(n) > self.pixels || matches!(self.format, PixelFormat::Bitmask { .. }) {
+        let start = (y.max(0) as usize)
+            .saturating_mul(self.stride)
+            .saturating_add(x.max(0) as usize);
+        if !inside
+            || start.saturating_add(n) > self.pixels
+            || matches!(self.format, PixelFormat::Bitmask { .. })
+        {
             for (index, value) in out.iter_mut().enumerate() {
-                *value = self
-                    .color_at(x + index as i32, y)
-                    .map_or(0, |c| (c.red as u32) << 16 | (c.green as u32) << 8 | c.blue as u32);
+                *value = self.color_at(x + index as i32, y).map_or(0, |c| {
+                    (c.red as u32) << 16 | (c.green as u32) << 8 | c.blue as u32
+                });
             }
             return;
         }
@@ -620,8 +652,13 @@ impl FrameBuffer {
     pub fn put_coverage_row(&mut self, x: i32, y: i32, values: &[u32]) {
         let n = values.len();
         let inside = x >= 0 && y >= 0 && (y as usize) < self.height && x as usize + n <= self.width;
-        let start = (y.max(0) as usize).saturating_mul(self.stride).saturating_add(x.max(0) as usize);
-        if !inside || start.saturating_add(n) > self.pixels || matches!(self.format, PixelFormat::Bitmask { .. }) {
+        let start = (y.max(0) as usize)
+            .saturating_mul(self.stride)
+            .saturating_add(x.max(0) as usize);
+        if !inside
+            || start.saturating_add(n) > self.pixels
+            || matches!(self.format, PixelFormat::Bitmask { .. })
+        {
             for (index, value) in values.iter().enumerate() {
                 let coverage = (value >> 24) as u8;
                 let color = Color::rgb((value >> 16) as u8, (value >> 8) as u8, *value as u8);

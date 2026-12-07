@@ -34,7 +34,10 @@ struct CpuLocal {
     iret: [UnsafeCell<u64>; 5],
 }
 
+// SAFETY: each processor only uses its own entry (indexed by its logical
+// number), from its own syscall path or while it is being brought up.
 unsafe impl Sync for SyscallStack {}
+// SAFETY: as for `SyscallStack`.
 unsafe impl Sync for CpuLocal {}
 
 static SYSCALL_STACKS: [SyscallStack; MAX_CPUS] =
@@ -81,17 +84,21 @@ pub fn init_for_cpu(logical: usize, cpu: &CpuInfo) -> SyscallEntryState {
             verified: false,
         };
     }
+    // SAFETY: only the address is taken; `add` stays one past the array.
     let stack_top = unsafe {
         (*SYSCALL_STACKS[logical].0.get())
             .as_ptr()
             .add(SYSCALL_STACK_SIZE) as u64
     } & !15;
+    // SAFETY: this processor's own entry, before its `syscall` path is armed.
     unsafe {
         *CPU_LOCALS[logical].kernel_rsp.get() = stack_top;
         *CPU_LOCALS[logical].user_rsp.get() = 0;
         *CPU_LOCALS[logical].logical.get() = logical as u64;
     }
     let star = (USER_STAR_BASE << 48) | (KERNEL_CODE << 32);
+    // SAFETY: points `syscall` at `syscall_entry` with this processor's own
+    // `CpuLocal` in KERNEL_GS_BASE, which the entry swaps in first.
     unsafe {
         write_msr(GS_BASE, 0);
         write_msr(
@@ -133,11 +140,14 @@ pub fn set_syscall_stack(logical: usize, top: Option<u64>) {
     if logical >= MAX_CPUS {
         return;
     }
+    // SAFETY: only the address is taken, as in `init_for_cpu`.
     let top = top.unwrap_or_else(|| unsafe {
         (*SYSCALL_STACKS[logical].0.get())
             .as_ptr()
             .add(SYSCALL_STACK_SIZE) as u64
     }) & !15;
+    // SAFETY: called by this processor for itself, with interrupts off, so its
+    // syscall entry isn't reading the slot.
     unsafe {
         *CPU_LOCALS[logical].kernel_rsp.get() = top;
     }
@@ -158,6 +168,7 @@ pub fn set_iret_return(rcx: u64, r11: u64, rip: u64, rsp: u64, rflags: u64) {
         return;
     };
     for (slot, value) in local.iret.iter().zip([rcx, r11, rip, rsp, rflags]) {
+        // SAFETY: this processor's own entry, read only by its own return path.
         unsafe { *slot.get() = value };
     }
 }
@@ -167,6 +178,8 @@ pub fn ready_mask() -> u64 {
 }
 
 pub fn set_user_gs_base(address: u64) {
+    // SAFETY: the user's GS base sits in KERNEL_GS_BASE while in the kernel;
+    // `swapgs` on the way out makes it live.
     unsafe {
         write_msr(KERNEL_GS_BASE, address);
     }
@@ -177,12 +190,15 @@ pub fn user_gs_base() -> u64 {
 }
 
 pub fn reset_user_bases() {
+    // SAFETY: the kernel doesn't use FS, and GS is 0 while in the kernel.
     unsafe {
         write_msr(FS_BASE, 0);
         write_msr(GS_BASE, 0);
     }
 }
 
+/// # Safety
+/// Only entered by the `syscall` instruction (LSTAR), from user mode.
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_entry() -> ! {
     naked_asm!(
@@ -264,6 +280,8 @@ unsafe extern "C" fn syscall_entry() -> ! {
     )
 }
 
+/// # Safety
+/// Only jumped to from `syscall_entry`, with the user's GS still live.
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_process_exit() -> ! {
     naked_asm!("swapgs", "jmp {}", sym user::return_from_user)
@@ -272,6 +290,7 @@ unsafe extern "C" fn syscall_process_exit() -> ! {
 fn read_msr(register: u32) -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: only called with MSRs every x86-64 processor has.
     unsafe {
         asm!(
             "rdmsr",
@@ -284,7 +303,10 @@ fn read_msr(register: u32) -> u64 {
     low as u64 | (high as u64) << 32
 }
 
+/// # Safety
+/// The caller knows what the new value of `register` does to the processor.
 unsafe fn write_msr(register: u32, value: u64) {
+    // SAFETY: the caller's.
     unsafe {
         asm!(
             "wrmsr",

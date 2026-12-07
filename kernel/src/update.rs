@@ -24,7 +24,115 @@ const DIRECTORY: &[u8] = b"/EFI/BOOT";
 const MAX_IMAGE: u64 = 256 << 20;
 const CHUNK: usize = 64 * 1024;
 
+/// This image's release number: set by the build (`AEROS_RELEASE`, digits
+/// only), else the date of this source. An update must not be older than
+/// the running image or than any image this machine has accepted
+/// (`/data/RELEASE.DAT`), so an old signed image with a known hole can't be
+/// put back by whoever holds a copy of it.
+pub const RELEASE: u64 = match option_env!("AEROS_RELEASE") {
+    Some(text) => parse_release(text),
+    // YYYYMMDDNN
+    None => 2_026_120_600,
+};
+
+const fn parse_release(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let mut value = 0u64;
+    let mut index = 0;
+    while index < bytes.len() {
+        let digit = bytes[index];
+        assert!(digit.is_ascii_digit(), "AEROS_RELEASE must be digits");
+        value = value * 10 + (digit - b'0') as u64;
+        index += 1;
+    }
+    value
+}
+
+const RELEASE_MAGIC: [u8; 16] = *b"AEROS-RELEASE-NO";
+
+/// Where the release number sits in the image, for the next update to read:
+/// the magic, the number and its complement (so the magic alone, which the
+/// comparing code also holds, is never taken for a mark).
+#[used]
+static RELEASE_MARK: [u8; 32] = {
+    let mut mark = [0u8; 32];
+    let mut index = 0;
+    while index < 16 {
+        mark[index] = RELEASE_MAGIC[index];
+        index += 1;
+    }
+    let number = RELEASE.to_le_bytes();
+    let check = (!RELEASE).to_le_bytes();
+    while index < 24 {
+        mark[index] = number[index - 16];
+        mark[index + 8] = check[index - 16];
+        index += 1;
+    }
+    mark
+};
+
+const RELEASE_RECORD: &str = "/data/RELEASE.DAT";
+
+/// The newest release this machine has run or accepted.
+fn highest_release() -> u64 {
+    let mut stored = [0u8; 8];
+    let recorded = vfs::as_system(|| pkg::read_all(RELEASE_RECORD, &mut stored).ok())
+        .filter(|&length| length == 8)
+        .map_or(0, |_| u64::from_le_bytes(stored));
+    recorded.max(RELEASE)
+}
+
+fn record_release(release: u64) {
+    vfs::as_system(|| {
+        if let Ok(descriptor) = vfs::open_file(RELEASE_RECORD, true, false, true, 0o644, true) {
+            let _ = vfs::write(descriptor, &release.to_le_bytes(), false);
+            let _ = vfs::close(descriptor);
+        }
+    });
+}
+
+/// The release number carried by the image file `path` (0 when it has none,
+/// as images before this did).
+type ReleaseReader<'a> = dyn FnMut(u64, &mut [u8]) -> Result<usize, Failure> + 'a;
+
+/// The release number marked in an image read through `read`, 0 if none.
+fn image_release(read: &mut ReleaseReader, buffer: &mut [u8]) -> Result<u64, Failure> {
+    let mut offset = 0usize;
+    let mut found = 0u64;
+    loop {
+        // Overlap reads so a mark across two pieces is still seen.
+        let mut count = 0;
+        while count < buffer.len() {
+            match read((offset + count) as u64, &mut buffer[count..])? {
+                0 => break,
+                read => count += read,
+            }
+        }
+        if count < RELEASE_MARK.len() {
+            break;
+        }
+        let mark = buffer[..count]
+            .windows(RELEASE_MARK.len())
+            .find_map(|window| {
+                let number = u64::from_le_bytes(window[16..24].try_into().ok()?);
+                let check = u64::from_le_bytes(window[24..32].try_into().ok()?);
+                (window[..16] == RELEASE_MAGIC && check == !number).then_some(number)
+            });
+        if let Some(number) = mark {
+            found = number;
+            break;
+        }
+        // A short read is the end of the file.
+        if count < buffer.len() {
+            break;
+        }
+        offset += count - RELEASE_MARK.len();
+    }
+    Ok(found)
+}
+
 pub struct Applied {
+    pub release: u64,
     pub bytes: u64,
     pub digest: [u8; 32],
     pub kept_previous: bool,
@@ -95,12 +203,13 @@ pub fn boot_image_digest(fs: &mut Fs) -> Option<[u8; 32]> {
 }
 
 /// Installs `image` on the volume if `signature` is valid for a trusted key
-/// under `key_root`.
+/// under `key_root` and its release is at least `minimum_release`.
 pub fn apply_to_volume(
     fs: &mut Fs,
     key_root: &str,
     image: &str,
     signature: &str,
+    minimum_release: u64,
 ) -> Result<Applied, Failure> {
     let mut keys = [[0u8; 32]; 8];
     let key_count = pkg::trusted_keys(key_root, &mut keys);
@@ -119,12 +228,16 @@ pub fn apply_to_volume(
     let Some(signed) = pkg::signature_valid(image, &signature_bytes, &keys[..key_count])? else {
         return Err(Failure::BadSignature);
     };
+    #[cfg(feature = "boot-test")]
+    race_step(image, false);
     let directory = fs.resolve(DIRECTORY).map_err(storage)?;
     if !directory.is_directory() {
         return Err(Failure::Missing);
     }
     let dir = directory.as_dir();
     let mut buffer = PageBuffer::new(CHUNK).ok_or(Failure::TooLarge)?;
+    #[cfg(feature = "boot-test")]
+    race_step(image, true);
     let source = vfs::open_file(image, false, false, false, 0, false)?;
     let staged = copy_into(
         fs,
@@ -145,6 +258,16 @@ pub fn apply_to_volume(
         let _ = fs.remove(&staged);
         return Err(Failure::HashMismatch);
     }
+    // The release is read from the checked copy, never from the source file,
+    // which could be swapped for one with a higher number in between.
+    let release = image_release(
+        &mut |offset, out| fs.read_at(&mut staged, offset, out).map_err(storage),
+        buffer.as_mut_slice(),
+    )?;
+    if release < minimum_release {
+        let _ = fs.remove(&staged);
+        return Err(Failure::Older);
+    }
     let mut kept_previous = false;
     if let Ok(mut current) = fs.find(dir, IMAGE) {
         copy_into(
@@ -158,6 +281,7 @@ pub fn apply_to_volume(
     }
     fs.rename(&staged, dir, IMAGE, true).map_err(storage)?;
     Ok(Applied {
+        release,
         bytes,
         digest,
         kept_previous,
@@ -200,10 +324,11 @@ pub fn apply_to_boot_volume(
     signature: &str,
 ) -> Result<Applied, Failure> {
     let mut volume = boot_volume()?;
-    let result = apply_to_volume(&mut volume, key_root, image, signature);
+    let result = apply_to_volume(&mut volume, key_root, image, signature, highest_release());
     drop(volume);
     settle(result.as_ref().ok().map(|applied| &applied.digest));
     if let Ok(applied) = &result {
+        record_release(applied.release.max(RELEASE));
         crate::audit::record(
             "UPDATE",
             format_args!(
@@ -233,6 +358,27 @@ pub fn rollback_boot_volume() -> Result<[u8; 32], Failure> {
     result
 }
 
+/// The boot test's stand-in for a program racing an update: after the
+/// signature check it replaces the image with a file marked with a high
+/// release, and just before the copy puts the signed (old) image back.
+#[cfg(feature = "boot-test")]
+static RACE: crate::sync::TicketLock<Option<&'static [u8]>> = crate::sync::TicketLock::new(None);
+
+#[cfg(feature = "boot-test")]
+fn race_step(image: &str, copying: bool) {
+    let Some(real) = *RACE.lock() else {
+        return;
+    };
+    let content: &[u8] = if copying { real } else { &RELEASE_MARK };
+    if let Ok(handle) = vfs::open_file(image, true, false, true, 0o644, true) {
+        let _ = vfs::write(handle, content, false);
+        let _ = vfs::close(handle);
+    }
+    if copying {
+        *RACE.lock() = None;
+    }
+}
+
 #[cfg(feature = "boot-test")]
 pub struct TestReport {
     pub applied: bool,
@@ -243,6 +389,8 @@ pub struct TestReport {
     pub rollback: bool,
     pub crash_cases: u32,
     pub torn: u32,
+    /// An old signed image swapped around the checks is still refused.
+    pub race_refused: bool,
 }
 
 #[cfg(feature = "boot-test")]
@@ -307,13 +455,29 @@ pub fn self_test() -> TestReport {
         rollback: false,
         crash_cases: 0,
         torn: 0,
+        race_refused: false,
     };
     if ready && fresh().is_some() {
         let mut volume = Fs::mount(Disk::Ram, 0).ok();
+        // S19: a properly signed image older than the system is refused.
+        let older = volume
+            .as_mut()
+            .map(|volume| apply_to_volume(volume, keys, image, good_signature, 1));
+        let older_refused = matches!(older, Some(Err(Failure::Older)));
+        // S19 with a race: the release mark read from a swapped file must
+        // not let the old signed image in.
+        *RACE.lock() = Some(vectors::UPDATE_IMAGE);
+        let raced = volume
+            .as_mut()
+            .map(|volume| apply_to_volume(volume, keys, image, good_signature, 1));
+        *RACE.lock() = None;
+        report.race_refused = matches!(raced, Some(Err(Failure::Older)))
+            && digest_of(IMAGE) == Some(old_digest)
+            && !exists(STAGED);
         let mut run = |key_root: &str, image: &str, signature: &str| {
             volume
                 .as_mut()
-                .map(|volume| apply_to_volume(volume, key_root, image, signature))
+                .map(|volume| apply_to_volume(volume, key_root, image, signature, 0))
         };
         report.untrusted_rejected = matches!(
             run(empty, image, good_signature),
@@ -328,7 +492,7 @@ pub fn self_test() -> TestReport {
             Some(Err(Failure::BadSignature))
         );
         let untouched = digest_of(IMAGE) == Some(old_digest) && !exists(STAGED);
-        report.bad_signature_rejected &= untouched;
+        report.bad_signature_rejected &= untouched && older_refused;
         let outcome = run(keys, image, good_signature);
         drop(volume);
         report.applied = outcome.as_ref().is_some_and(|result| {
@@ -356,7 +520,7 @@ pub fn self_test() -> TestReport {
         }
         crate::blockdev::inject_power_loss_after(limit);
         if let Ok(mut volume) = Fs::mount(Disk::Ram, 0) {
-            let _ = apply_to_volume(&mut volume, keys, image, good_signature);
+            let _ = apply_to_volume(&mut volume, keys, image, good_signature, 0);
         }
         let dropped = crate::blockdev::clear_power_loss();
         report.crash_cases += 1;

@@ -74,13 +74,11 @@ impl Binding {
 
 struct Table {
     bindings: [Binding; BINDINGS],
-    next_port: u16,
     dropped: u64,
 }
 
 static TABLE: TicketLock<Table> = TicketLock::new(Table {
     bindings: [Binding::EMPTY; BINDINGS],
-    next_port: EPHEMERAL_FIRST,
     dropped: 0,
 });
 
@@ -109,7 +107,10 @@ fn claim(table: &mut Table, port: u16, owner: Owner) -> Result<usize, u64> {
     let chosen = if port != 0 {
         port
     } else {
-        let mut candidate = table.next_port;
+        // RFC 6056: a random start, so a program's DNS queries (and the
+        // like) don't go out from a port an off-path sender can guess.
+        let span = u64::from(65_535 - EPHEMERAL_FIRST) + 1;
+        let mut candidate = EPHEMERAL_FIRST + (crate::random::next_u64() % span) as u16;
         let mut tries = 0;
         while port_taken(table, candidate) {
             candidate = if candidate == 65_535 {
@@ -122,11 +123,6 @@ fn claim(table: &mut Table, port: u16, owner: Owner) -> Result<usize, u64> {
                 return Err(EADDRINUSE);
             }
         }
-        table.next_port = if candidate == 65_535 {
-            EPHEMERAL_FIRST
-        } else {
-            candidate + 1
-        };
         candidate
     };
     let binding = &mut table.bindings[slot];
@@ -229,7 +225,6 @@ pub fn reset() {
     for binding in table.bindings.iter_mut() {
         binding.release();
     }
-    table.next_port = EPHEMERAL_FIRST;
     table.dropped = 0;
 }
 
@@ -372,7 +367,15 @@ pub fn self_test() -> bool {
     };
     let busy = bind_socket(6001) == Err(EADDRINUSE);
     let ephemeral = bind_socket(0).ok().and_then(port_of);
-    let ephemeral_ok = ephemeral.is_some_and(|port| port >= EPHEMERAL_FIRST);
+    let more: [Option<u16>; 3] = core::array::from_fn(|_| bind_socket(0).ok().and_then(port_of));
+    let next = |port: Option<u16>| port.map(|port| port.wrapping_add(1));
+    let counted =
+        more[0] == next(ephemeral) && more[1] == next(more[0]) && more[2] == next(more[1]);
+    let ephemeral_ok = ephemeral.is_some_and(|port| port >= EPHEMERAL_FIRST)
+        && more
+            .iter()
+            .all(|port| port.is_some_and(|port| port >= EPHEMERAL_FIRST))
+        && !counted;
 
     let sent = crate::net::send_udp([127, 0, 0, 1], 6001, 6002, b"hello udp");
     let mut buffer = [0u8; 64];

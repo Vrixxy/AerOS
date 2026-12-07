@@ -304,6 +304,26 @@ impl Volume {
         }
     }
 
+    pub fn is_fat(&self) -> bool {
+        matches!(self, Volume::Fat(_))
+    }
+
+    /// `Fs::unlink`: false where the volume can't keep a nameless file
+    /// (AerFS), so an open file there can't be removed.
+    pub fn unlink(&mut self, node: &Node) -> Result<bool, FsError> {
+        match self {
+            Volume::Fat(fs) => fs.unlink(node).map(|()| true),
+            Volume::Aer(_) => Ok(false),
+        }
+    }
+
+    pub fn release(&mut self, node: &Node) -> Result<(), FsError> {
+        match self {
+            Volume::Fat(fs) => fs.release(node.first_cluster),
+            Volume::Aer(_) => Ok(()),
+        }
+    }
+
     pub fn remove(&mut self, node: &Node) -> Result<(), FsError> {
         match self {
             Volume::Fat(fs) => fs.remove(node),

@@ -128,7 +128,7 @@ fn encode_header(volume: &Volume, slot: usize) -> [u8; SECTOR] {
             bits | (u8::from(*failed) << index)
         });
     sector[48] = failed;
-    let check = crate::aerfs::crc32(&sector[..56]);
+    let check = crate::crc32::checksum(&sector[..56]);
     sector[56..60].copy_from_slice(&check.to_le_bytes());
     sector
 }
@@ -138,7 +138,7 @@ fn decode_header(sector: &[u8; SECTOR]) -> Option<Header> {
         return None;
     }
     let check = u32::from_le_bytes([sector[56], sector[57], sector[58], sector[59]]);
-    if check != crate::aerfs::crc32(&sector[..56]) {
+    if check != crate::crc32::checksum(&sector[..56]) {
         return None;
     }
     let level = match sector[24] {
@@ -434,7 +434,9 @@ pub fn assemble() -> usize {
     for index in 0..crate::ahci::disk_count() {
         add(Disk::Ahci(index));
     }
-    for disk in [Disk::Nvme, Disk::Usb, Disk::Sd, Disk::Virtio] {
+    // Internal disks only: a stick carrying a copied header with a higher
+    // event count would otherwise outrank the real members.
+    for disk in [Disk::Nvme, Disk::Virtio] {
         add(disk);
     }
     let mut taken = [false; 8];

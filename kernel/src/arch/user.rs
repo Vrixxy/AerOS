@@ -88,6 +88,8 @@ pub fn run_scheduled_task(entry: u64, stack: u64, user_start: u64, user_end: u64
     SMAP_ACTIVE.store(smap_enabled as u64, Ordering::Release);
     USER_EXIT_CODE.store(u64::MAX, Ordering::Release);
     let release = crate::scheduler::user_entry_lock();
+    // SAFETY: the task's address space is active and its window bounds are
+    // set above; `enter_user` returns here when the program exits or faults.
     let exit_code = unsafe { enter_user(entry, stack, release) };
     super::syscall_entry::reset_user_bases();
     ACTIVE_USER_START.store(0, Ordering::Release);
@@ -155,6 +157,8 @@ pub fn resume_forked_child(
     SMAP_ACTIVE.store(smap_enabled as u64, Ordering::Release);
     USER_EXIT_CODE.store(u64::MAX, Ordering::Release);
     let release = crate::scheduler::user_entry_lock();
+    // SAFETY: as in `run_scheduled_task`; the snapshot is the forked task's
+    // own saved user registers.
     let exit_code = unsafe { enter_user_from_snapshot(snapshot, release) };
     super::syscall_entry::reset_user_bases();
     ACTIVE_USER_START.store(0, Ordering::Release);
@@ -203,6 +207,7 @@ fn run(
     ACTIVE_USER_END.store(user_end, Ordering::Release);
     SMAP_ACTIVE.store(smap_enabled as u64, Ordering::Release);
     USER_EXIT_CODE.store(u64::MAX, Ordering::Release);
+    // SAFETY: the probe's mapping is active and its bounds are set above.
     let exit_code = unsafe { enter_user(entry, stack, core::ptr::null_mut()) };
     crate::syscall::finish_process();
     super::syscall_entry::reset_user_bases();
@@ -271,6 +276,8 @@ pub fn set_thread_base(gs: bool, address: u64) -> bool {
     if gs {
         super::syscall_entry::set_user_gs_base(address);
     } else {
+        // SAFETY: a canonical user address (checked above); the kernel never
+        // uses FS.
         unsafe {
             write_msr(FS_BASE_MSR, address);
         }
@@ -320,6 +327,8 @@ pub fn copy_from_user(address: u64, destination: &mut [u8]) -> bool {
         return false;
     }
     set_user_access(true);
+    // SAFETY: `range_accessible` checked the whole range is inside the
+    // running process's window and mapped readable; the destination is ours.
     unsafe {
         core::ptr::copy_nonoverlapping(
             address as usize as *const u8,
@@ -336,6 +345,8 @@ pub fn copy_to_user(address: u64, source: &[u8]) -> bool {
         return false;
     }
     set_user_access(true);
+    // SAFETY: `range_accessible` checked the whole range is inside the
+    // running process's window and mapped writable.
     unsafe {
         core::ptr::copy_nonoverlapping(source.as_ptr(), address as usize as *mut u8, source.len());
     }
@@ -362,6 +373,8 @@ fn set_user_access(enabled: bool) {
     if SMAP_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
     }
+    // SAFETY: STAC/CLAC only toggle SMAP's user-access flag, which is set
+    // (CR4.SMAP is on).
     unsafe {
         if enabled {
             asm!("stac", options(nomem, nostack, preserves_flags));
@@ -401,6 +414,8 @@ pub fn fault_stats() -> UserFaultStats {
 
 fn enable_user_protections(cpu: &CpuInfo) -> (bool, bool) {
     let mut value: u64;
+    // SAFETY: turns on SMEP/SMAP only where the processor has them; both
+    // only restrict what the kernel may touch.
     unsafe {
         asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
         if cpu.smep {
@@ -418,6 +433,7 @@ fn enable_user_protections(cpu: &CpuInfo) -> (bool, bool) {
 fn read_msr(register: u32) -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: only called with MSRs every x86-64 processor has (FS base).
     unsafe {
         asm!(
             "rdmsr",
@@ -430,7 +446,10 @@ fn read_msr(register: u32) -> u64 {
     low as u64 | (high as u64) << 32
 }
 
+/// # Safety
+/// The caller knows what the new value of `register` does to the processor.
 unsafe fn write_msr(register: u32, value: u64) {
+    // SAFETY: the caller's (see `unsafe fn`).
     unsafe {
         asm!(
             "wrmsr",

@@ -24,8 +24,6 @@ try {
         & cargo build --release --target x86_64-unknown-uefi --target-dir $targetDir --features $features
         if ($LASTEXITCODE -ne 0) { throw "kernel build failed (exit $LASTEXITCODE)" }
     }
-    & dotnet build installer\AerOSSetup.csproj -c Release -nologo -v q
-    if ($LASTEXITCODE -ne 0) { throw "installer build failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
 }
@@ -90,11 +88,22 @@ function Add-Entry([string]$Name, [object[]]$Parts) {
 # Firmware for the MediaTek MT7921 Wi-Fi card (redistributable, from linux-firmware).
 $firmware = Join-Path $root "build\firmware\mediatek"
 $firmwareFiles = @{ "MT7961P.BIN" = "WIFI_MT7961_patch_mcu_1_2_hdr.bin"; "MT7961R.BIN" = "WIFI_RAM_CODE_MT7961_1.bin"; "MT7961B.BIN" = "BT_RAM_CODE_MT7961_1_2_hdr.bin" }
+# The firmware AerOS was tested with; a download that differs is refused
+# (update these together with the firmware on purpose).
+$firmwareHashes = @{
+    "WIFI_MT7961_patch_mcu_1_2_hdr.bin" = "a276c06c2b772adb50b86639d33c82824ff4c21d617feb78caea74c040b873f6"
+    "WIFI_RAM_CODE_MT7961_1.bin" = "b94217a951518a9c14095765f367bc5dd7698f2dc033941d6f18fc2ebd6a2ab9"
+    "BT_RAM_CODE_MT7961_1_2_hdr.bin" = "7a440a0f7404c73a2f03d8cc0475ac9f7fdc931b494dce37705e7d578153dbae"
+}
 New-Item -ItemType Directory -Force $firmware | Out-Null
 foreach ($source in $firmwareFiles.Values) {
     $path = Join-Path $firmware $source
     if (-not (Test-Path $path)) {
         Invoke-WebRequest -UseBasicParsing -OutFile $path "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/mediatek/$source"
+    }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $firmwareHashes[$source]) {
+        Remove-Item -Force -LiteralPath $path
+        throw "$source doesn't match the firmware AerOS was tested with"
     }
 }
 try {
@@ -123,6 +132,21 @@ try {
     Set-Content -LiteralPath $marker -Value "AerOS, installed next to Windows by AerOS Setup." -Encoding ascii
     Add-Entry "INSTALL.TXT" @(, @($marker, -1))
 } finally { $archive.Dispose() }
+
+# The program carries the archive's hash, so signing the program covers the
+# archive appended after it (installer\Payload.cs `Verify`).
+$payloadHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLower()
+$hashSource = Join-Path $root "installer\PayloadHash.cs"
+$hashTemplate = Get-Content -Raw -LiteralPath $hashSource
+Push-Location $root
+try {
+    Set-Content -LiteralPath $hashSource -Value ($hashTemplate -replace 'Expected = "[0-9a-f]*"', "Expected = `"$payloadHash`"") -NoNewline -Encoding utf8
+    & dotnet build installer\AerOSSetup.csproj -c Release -nologo -v q
+    if ($LASTEXITCODE -ne 0) { throw "installer build failed (exit $LASTEXITCODE)" }
+} finally {
+    Set-Content -LiteralPath $hashSource -Value $hashTemplate -NoNewline -Encoding utf8
+    Pop-Location
+}
 
 $exe = [IO.File]::Create($out)
 try {

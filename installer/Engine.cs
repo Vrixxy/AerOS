@@ -246,6 +246,9 @@ namespace AerOSSetup
 
         public static void Install(SystemInfo info, long wanted, Action<int, string> progress)
         {
+            // Before any disk changes: the files must be the ones signed.
+            if (!DryRun)
+                Payload.Verify((done, total, name) => progress(1, name));
             Log("install " + wanted + " bytes, disk " + info.DiskNumber + " partition " + info.PartitionNumber);
             long newWindowsSize = (info.PartitionSize - wanted) / MiB * MiB;
             long aerosSize = info.PartitionSize - newWindowsSize;
@@ -489,10 +492,16 @@ namespace AerOSSetup
         public static void MakeUsb(UsbDrive drive, Action<int, string> progress)
         {
             Log("usb disk " + drive.Number + " " + drive.Name + " " + drive.Size);
+            if (!DryRun)
+                Payload.Verify((done, total, name) => progress(1, name));
+            // Disk numbers are reused: the disk erased must still be the stick
+            // the user picked (same size and name), not one plugged in since.
+            string expectedName = drive.Name.Replace("'", "''");
             progress(3, "Erasing " + drive.Name);
             long size = Math.Min(drive.Size - 4 * MiB, 32 * GiB) / MiB * MiB;
             var fields = Fields(PowerShell(
                 "$d = Get-Disk -Number " + drive.Number + "; if ($d.BusType -ne 'USB' -or $d.IsSystem -or $d.IsBoot) { throw 'not a USB stick' }; " +
+                "if ($d.Size -ne " + drive.Size + " -or $d.FriendlyName -ne '" + expectedName + "') { throw 'the USB stick changed' }; " +
                 "if ($d.PartitionStyle -ne 'RAW') { Clear-Disk -Number " + drive.Number + " -RemoveData -RemoveOEM -Confirm:$false }; " +
                 "Initialize-Disk -Number " + drive.Number + " -PartitionStyle GPT; " +
                 "$p = New-Partition -DiskNumber " + drive.Number + " -Size " + size + " -GptType '" + BasicDataGuid + "' -AssignDriveLetter; " +

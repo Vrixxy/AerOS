@@ -16,6 +16,28 @@ const KERNEL_GS_BASE_MSR: u32 = 0xc000_0102;
 const TSC_AUX_MSR: u32 = 0xc000_0103;
 
 pub(crate) const PAGE_SIZE: u64 = 4096;
+
+/// Whether `port` is in the `size`-port window at `base`. The guest programs
+/// `base` (all ones during a BAR size probe), so `base + size` may not fit.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn port_in_window(port: u16, base: u32, size: u32) -> bool {
+    (port as u32)
+        .checked_sub(base)
+        .is_some_and(|offset| offset < size)
+}
+
+/// A device window the guest moved to the top of the port space (a BAR size
+/// probe writes all ones) holds no port and doesn't overflow.
+#[cfg(feature = "boot-test")]
+pub fn port_window_self_test() -> bool {
+    port_in_window(0xc020, 0xc020, 0x20)
+        && port_in_window(0xc03f, 0xc020, 0x20)
+        && !port_in_window(0xc040, 0xc020, 0x20)
+        && !port_in_window(0xc01f, 0xc020, 0x20)
+        && !port_in_window(0xffff, 0xffff_ffe0, 0x20)
+        && !port_in_window(0, 0xffff_ffe0, 0x20)
+        && !port_in_window(0xffff, 0xffff_ffff, 0x20)
+}
 const PAGE_2M: u64 = 0x20_0000;
 pub(crate) const GUEST_RAM_PAGES: u64 = 8192;
 const NPT_PAGES: u64 = 3;
@@ -138,8 +160,11 @@ fn prepare_svm() -> bool {
         return false;
     }
     if vm_cr & VM_CR_SVMDIS != 0 {
+        // SAFETY: clears the firmware's SVM-disable bit (not locked, checked
+        // above); nothing else in VM_CR changes.
         unsafe { write_msr(VM_CR_MSR, vm_cr & !VM_CR_SVMDIS) };
     }
+    // SAFETY: only sets EFER.SVME, which enables the SVM instructions.
     unsafe { write_msr(EFER_MSR, read_msr(EFER_MSR) | EFER_SVME) };
     read_msr(EFER_MSR) & EFER_SVME != 0
 }
@@ -187,6 +212,7 @@ fn run_mode(frames: &mut FrameAllocator, mode: GuestMode, npt_supported: bool) -
     let host_fs = read_msr(FS_BASE_MSR);
     let host_gs = read_msr(GS_BASE_MSR);
     let host_kernel_gs = read_msr(KERNEL_GS_BASE_MSR);
+    // SAFETY: `vm.hsave` is this VM's own host-save page.
     unsafe { write_msr(VM_HSAVE_PA_MSR, vm.hsave) };
     match mode {
         GuestMode::Real => crate::serial::line("AEROS_VM_LAUNCH guest=aeros-smoke"),
@@ -206,15 +232,18 @@ fn run_mode(frames: &mut FrameAllocator, mode: GuestMode, npt_supported: bool) -
         }
     }
     crate::serial::text("\n");
+    // SAFETY: puts back the host's own FS/GS bases, read before the run.
     unsafe {
         write_msr(FS_BASE_MSR, host_fs);
         write_msr(GS_BASE_MSR, host_gs);
         write_msr(KERNEL_GS_BASE_MSR, host_kernel_gs);
     }
 
+    // SAFETY: inside the VM's own guest RAM (`GUEST_RAM_PAGES` pages).
     let marker = unsafe {
         core::ptr::read_volatile((vm.guest_ram + GUEST_MARKER_ADDR) as usize as *const u32)
     };
+    // SAFETY: as above.
     let high_marker = unsafe {
         core::ptr::read_volatile((vm.guest_ram + GUEST_HIGH_MARKER_ADDR) as usize as *const u32)
     };
@@ -286,6 +315,411 @@ const fn make_linux_probe() -> [u8; 2048] {
     img
 }
 
+/// How the Linux guest's last starts went, kept in `/data/LINUXCPU.DAT`:
+/// boots in a row where its agent never came up, and how many more boots
+/// run it on two vCPUs.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct LinuxStartRecord {
+    pub failures: u8,
+    pub fallback_boots: u8,
+}
+
+const START_RECORD_PATH: &str = "/data/LINUXCPU.DAT";
+const START_RECORD_MAGIC: &[u8; 2] = b"LC";
+/// Boots on two vCPUs after two failed starts, before the full count is
+/// tried again (so a fix, or a passing fault, is picked up by itself).
+const FALLBACK_BOOTS: u8 = 5;
+
+impl LinuxStartRecord {
+    fn decode(bytes: &[u8]) -> Self {
+        match bytes {
+            [b'L', b'C', failures, fallback] => Self {
+                failures: *failures,
+                fallback_boots: (*fallback).min(FALLBACK_BOOTS),
+            },
+            _ => Self::default(),
+        }
+    }
+
+    fn encode(self) -> [u8; 4] {
+        [
+            START_RECORD_MAGIC[0],
+            START_RECORD_MAGIC[1],
+            self.failures,
+            self.fallback_boots,
+        ]
+    }
+}
+
+/// This boot's vCPU count (of `full`) and the record to keep until the
+/// guest's agent comes up: two failed starts in a row put the guest on two
+/// vCPUs for `FALLBACK_BOOTS` boots, then the full count is tried again.
+pub fn linux_start_plan(record: LinuxStartRecord, full: usize) -> (usize, LinuxStartRecord) {
+    let mut next = record;
+    if next.fallback_boots == 0 && next.failures >= 2 {
+        next.fallback_boots = FALLBACK_BOOTS;
+        next.failures = 0;
+    }
+    let count = if next.fallback_boots > 0 {
+        full.min(2)
+    } else {
+        full
+    };
+    next.fallback_boots = next.fallback_boots.saturating_sub(1);
+    next.failures = next.failures.saturating_add(1);
+    (count, next)
+}
+
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn load_start_record() -> LinuxStartRecord {
+    crate::vfs::as_system(|| {
+        let mut bytes = [0u8; 5];
+        let Ok(descriptor) =
+            crate::vfs::open_file(START_RECORD_PATH, false, false, false, 0, false)
+        else {
+            return LinuxStartRecord::default();
+        };
+        let read = crate::vfs::read(descriptor, &mut bytes);
+        let _ = crate::vfs::close(descriptor);
+        read.ok()
+            .and_then(|length| bytes.get(..length))
+            .map_or_else(LinuxStartRecord::default, LinuxStartRecord::decode)
+    })
+}
+
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn save_start_record(record: LinuxStartRecord) {
+    crate::vfs::as_system(|| {
+        if let Ok(descriptor) =
+            crate::vfs::open_file(START_RECORD_PATH, true, false, true, 0o644, true)
+        {
+            let _ = crate::vfs::write(descriptor, &record.encode(), false);
+            let _ = crate::vfs::close(descriptor);
+        }
+    });
+}
+
+/// How many vCPUs to give the guest this boot, out of `full`, after its
+/// last starts; this start counts as failed until `linux_start_succeeded`.
+#[cfg(feature = "linux-guest")]
+pub fn linux_start_vcpus(full: usize) -> usize {
+    let record = load_start_record();
+    let (count, next) = linux_start_plan(record, full);
+    save_start_record(next);
+    crate::serial::format(format_args!(
+        "AEROS_VM_START failures={} fallback_boots={} vcpus={count} of {full}\n",
+        record.failures, record.fallback_boots
+    ));
+    count
+}
+
+/// The guest's agent came up: its start record forgets the failures (once
+/// per boot).
+#[cfg(feature = "linux-guest")]
+pub fn linux_start_succeeded() {
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let mut record = load_start_record();
+    record.failures = 0;
+    save_start_record(record);
+}
+
+/// Two failed starts put the guest on two vCPUs for five boots and then
+/// back on all of them; a start that comes up clears the count; a damaged
+/// record reads as a fresh one. `(plan, record)`.
+pub fn start_fallback_self_test() -> (bool, bool) {
+    let mut record = LinuxStartRecord::default();
+    let mut counts = [0usize; 9];
+    for (boot, count) in counts.iter_mut().enumerate() {
+        let (planned, next) = linux_start_plan(record, 8);
+        *count = planned;
+        record = next;
+        // Boots 0 and 1 fail; the fallback boots come up.
+        if boot >= 2 {
+            record.failures = 0;
+        }
+    }
+    let plan = counts == [8, 8, 2, 2, 2, 2, 2, 8, 8];
+    let (fresh, _) = linux_start_plan(
+        LinuxStartRecord {
+            failures: 1,
+            fallback_boots: 0,
+        },
+        8,
+    );
+    let kept = LinuxStartRecord::decode(
+        &LinuxStartRecord {
+            failures: 3,
+            fallback_boots: 2,
+        }
+        .encode(),
+    );
+    let parse = fresh == 8
+        && kept
+            == (LinuxStartRecord {
+                failures: 3,
+                fallback_boots: 2,
+            })
+        && LinuxStartRecord::decode(b"LC\x01\xff").fallback_boots == FALLBACK_BOOTS
+        && LinuxStartRecord::decode(b"XX\x09\x01") == LinuxStartRecord::default()
+        && LinuxStartRecord::decode(b"LC\x01") == LinuxStartRecord::default();
+    (plan, parse)
+}
+
+/// Bytes of an SVM MSR permission map that cover its three MSR ranges.
+const MSR_MAP_BYTES: usize = 0x1800;
+
+/// MSRs the Linux guest may write itself: the processor keeps the guest's own
+/// copy of each (VMRUN and #VMEXIT, VMLOAD and VMSAVE, the guest PAT under
+/// nested paging), so no such write reaches AerOS. PRED_CMD keeps no state:
+/// it only flushes branch predictors, the guest's own IBPB.
+const GUEST_WRITABLE_MSRS: [u32; 13] = [
+    0x49,
+    0x174,
+    0x175,
+    0x176,
+    0x277,
+    0xc000_0080,
+    0xc000_0081,
+    0xc000_0082,
+    0xc000_0083,
+    0xc000_0084,
+    0xc000_0100,
+    0xc000_0101,
+    0xc000_0102,
+];
+
+/// SVM and SMM control MSRs, which the guest may not even read.
+const GUEST_UNREADABLE_MSRS: [u32; 6] = [
+    0xc001_0112,
+    0xc001_0113,
+    0xc001_0114,
+    0xc001_0116,
+    0xc001_0117,
+    0xc001_0118,
+];
+
+/// Where `msr`'s two bits (read, write) sit in a permission map: the byte
+/// and the read bit's shift. `None` outside the map's ranges (those MSRs
+/// always exit).
+fn msr_slot(msr: u32) -> Option<(usize, u32)> {
+    let (base, index) = match msr {
+        0..=0x1fff => (0usize, msr),
+        0xc000_0000..=0xc000_1fff => (0x800, msr - 0xc000_0000),
+        0xc001_0000..=0xc001_1fff => (0x1000, msr - 0xc001_0000),
+        _ => return None,
+    };
+    Some((base + index as usize / 4, (index % 4) * 2))
+}
+
+/// Fills a guest MSR permission map, deny by default: every write exits (and
+/// `handle_msr` drops or emulates it) except `GUEST_WRITABLE_MSRS`, since a
+/// guest write to any other MSR would change AerOS's own processor state
+/// (shadow stacks, XSS, TSC scaling, performance counters...). Reads stay
+/// direct except the SVM and SMM controls.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn build_msr_permissions(map: &mut [u8; MSR_MAP_BYTES]) {
+    map.fill(0xaa);
+    for msr in GUEST_WRITABLE_MSRS {
+        if let Some((byte, bit)) = msr_slot(msr) {
+            map[byte] &= !(2 << bit);
+        }
+    }
+    for msr in GUEST_UNREADABLE_MSRS {
+        if let Some((byte, bit)) = msr_slot(msr) {
+            map[byte] |= 3 << bit;
+        }
+    }
+}
+
+/// The guest's writes are refused unless listed: XSS, the CET MSRs, DEBUGCTL,
+/// TSC_AUX (emulated), TSC scaling and the L3 counters exit; the
+/// processor-kept ones don't; reads stay direct but for the SVM controls.
+/// `(denied, allowed, reads)`.
+pub fn msr_permission_self_test() -> (bool, bool, bool) {
+    let mut map = [0u8; MSR_MAP_BYTES];
+    build_msr_permissions(&mut map);
+    let bits = |msr: u32| msr_slot(msr).map_or(3, |(byte, bit)| (map[byte] >> bit) & 3);
+    let denied = [
+        0xda0,
+        0x6a0,
+        0x6a2,
+        0x6a4,
+        0x1d9,
+        0x10,
+        0x48,
+        0xe7,
+        0xc000_0103,
+        0xc000_0104,
+        0xc001_0015,
+        0xc001_0230,
+    ]
+    .iter()
+    .all(|&msr| bits(msr) & 2 != 0);
+    let allowed = GUEST_WRITABLE_MSRS.iter().all(|&msr| bits(msr) == 0);
+    let reads = bits(0xc001_0117) == 3 && bits(0xda0) & 1 == 0 && bits(0x8b) & 1 == 0;
+    (denied, allowed, reads)
+}
+
+/// The time-stamp counter's rate the guest is told and timed by: the one
+/// AerOS measured, else 3.3 GHz.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn guest_tsc_hz() -> u64 {
+    crate::time::tsc_hz()
+        .filter(|hz| (100_000_000..=10_000_000_000).contains(hz))
+        .unwrap_or(3_300_000_000)
+}
+
+/// The pvclock scale for a `hz` counter: nanoseconds are
+/// `(ticks << shift) * mul >> 32`.
+fn pvclock_scale(hz: u64) -> (u32, i8) {
+    let mut mul = ((1u128 << 32) * 1_000_000_000 / u128::from(hz.max(1))) as u64;
+    let mut shift = 0i8;
+    while mul > u64::from(u32::MAX) && shift < 8 {
+        mul >>= 1;
+        shift += 1;
+    }
+    (mul.min(u64::from(u32::MAX)) as u32, shift)
+}
+
+/// The Linux guest's answer to CPUID `leaf`/`subleaf`, from the host's own
+/// `raw` answer: for vCPU `vcpu` of `vcpus`, whose APIC ids number the core
+/// in `core_bits` bits (`smp`: the monitor emulates their x2APICs), with a
+/// time-stamp counter of `tsc_khz`.
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub(crate) fn linux_guest_cpuid(
+    leaf: u32,
+    subleaf: u32,
+    raw: [u32; 4],
+    vcpu: u32,
+    vcpus: u32,
+    core_bits: u32,
+    smp: bool,
+    tsc_khz: u32,
+) -> [u32; 4] {
+    let [mut a, mut b, mut c, mut d] = raw;
+    match leaf {
+        0x0 if a < 0x16 => a = 0x16,
+        // Single-thread cores: each vCPU reports its APIC id and the
+        // logical-processor count; the TSC-deadline timer is hidden (the
+        // guest uses the APIC timer this monitor emulates) and HTT is off.
+        // x2APIC is reported whatever the host says: it is the only APIC
+        // emulated (firmware that hides the host's left Linux on the
+        // undecoded MMIO APIC: no IPIs, so no second CPU, and no timer).
+        // The hypervisor bit sends Linux down its guest paths (kvmclock, no
+        // microcode loading, x2APIC without interrupt remapping).
+        0x1 => {
+            c |= 1 << 31;
+            if smp {
+                b = (b & 0x0000_ffff) | (vcpu << 24) | (vcpus << 16);
+                c = (c | (1 << 21)) & !(1 << 24);
+                d &= !(1 << 28);
+            }
+        }
+        0xb if smp => {
+            let (level_a, level_b, level_c) = match subleaf {
+                0 => (0, 1, 0x100),
+                1 => (core_bits, vcpus, 0x201),
+                other => (0, 0, other & 0xff),
+            };
+            a = level_a;
+            b = level_b;
+            c = level_c;
+            d = vcpu;
+        }
+        0x8000_0001 if smp => c |= 1 << 1,
+        0x8000_0008 if smp => c = (c & !0xf0ff) | (core_bits << 12) | vcpus.saturating_sub(1),
+        0x8000_001e if smp => {
+            a = vcpu;
+            b = vcpu;
+            c = 0;
+            d = 0;
+        }
+        0x6 => a &= !(1 << 2),
+        // No shadow stacks or supervisor XSAVE state: they live in MSRs
+        // (CET, XSS) that the processor would share with AerOS.
+        0x7 if subleaf == 0 => {
+            c &= !(1 << 7);
+            d &= !(1 << 20);
+        }
+        0xd if subleaf == 1 => (c, d) = (0, 0),
+        0x15 => (a, b, c, d) = (0, 0, 0, 0),
+        0x16 => (a, b, c, d) = (tsc_khz / 1000, tsc_khz / 1000, 100, 0),
+        0x4000_0000 => (a, b, c, d) = (0x4000_0010, 0x4b4d_564b, 0x564b_4d56, 0x0000_004d),
+        0x4000_0001 => (a, b, c, d) = ((1 << 0) | (1 << 3) | (1 << 24), 0, 0, 0),
+        0x4000_0010 => (a, b, c, d) = (tsc_khz, 1_000_000, 0, 0),
+        0x4000_0002..=0x4000_00ff => (a, b, c, d) = (0, 0, 0, 0),
+        _ => {}
+    }
+    // The guest gets no SVM of its own (its instructions are intercepted).
+    if leaf == 0x8000_0001 {
+        c &= !(1 << 2);
+    } else if leaf == 0x8000_000a {
+        (a, b, c, d) = (0, 0, 0, 0);
+    }
+    [a, b, c, d]
+}
+
+/// The guest's CPUID on a host whose firmware hides x2APIC and that is not
+/// itself a guest (the laptop's case): x2APIC and the hypervisor bit must be
+/// reported; the TSC-deadline timer, SVM, shadow stacks and supervisor
+/// XSAVE state hidden.
+pub fn cpuid_self_test() -> (bool, bool, bool, bool) {
+    let host = [
+        0x00a5_0f00,
+        0x0010_0800,
+        0x7ed8_320b & !(1 << 21),
+        0x178b_fbff,
+    ];
+    let [_, b, c, _] = linux_guest_cpuid(1, 0, host, 3, 8, 4, true, 3_293_870);
+    let x2apic = c & (1 << 21) != 0 && b >> 24 == 3 && (b >> 16) & 0xff == 8;
+    let hypervisor = c & (1 << 31) != 0 && c & (1 << 24) == 0;
+    let [_, _, ext, _] = linux_guest_cpuid(
+        0x8000_0001,
+        0,
+        [0, 0, 0x0040_0004, 0],
+        3,
+        8,
+        4,
+        true,
+        3_293_870,
+    );
+    let svm = linux_guest_cpuid(0x8000_000a, 0, [1, 2, 3, 4], 3, 8, 4, true, 3_293_870);
+    let [_, _, cet_c, cet_d] = linux_guest_cpuid(
+        7,
+        0,
+        [0, 0, 0x0040_0684, 0x0010_0000],
+        3,
+        8,
+        4,
+        true,
+        3_293_870,
+    );
+    let [_, _, xss_c, xss_d] =
+        linux_guest_cpuid(0xd, 1, [0xf, 0x340, 0x1800, 0], 3, 8, 4, true, 3_293_870);
+    let hidden = ext & (1 << 2) == 0
+        && svm == [0; 4]
+        && cet_c & (1 << 7) == 0
+        && cet_d & (1 << 20) == 0
+        && xss_c == 0
+        && xss_d == 0;
+    // The laptop's counter: the guest's clocks run at its measured rate.
+    let [khz, _, _, _] = linux_guest_cpuid(0x4000_0010, 0, [0; 4], 3, 8, 4, true, 3_293_870);
+    let [mhz, _, _, _] = linux_guest_cpuid(0x16, 0, [0; 4], 3, 8, 4, true, 3_293_870);
+    let (mul, shift) = pvclock_scale(3_293_870_298);
+    let one_second = ((3_293_870_298u128 << shift) * u128::from(mul)) >> 32;
+    let (slow_mul, slow_shift) = pvclock_scale(500_000_000);
+    let slow_second = ((500_000_000u128 << slow_shift) * u128::from(slow_mul)) >> 32;
+    let clock = khz == 3_293_870
+        && mhz == 3293
+        && one_second.abs_diff(1_000_000_000) < 2
+        && slow_second.abs_diff(1_000_000_000) < 4;
+    (x2apic, hypervisor, hidden, clock)
+}
+
 pub(crate) fn linux_image() -> (&'static [u8], &'static str) {
     match crate::vfs::file("/boot/vmlinuz") {
         Ok(view) if view.data.len() >= 0x268 => (view.data, "/boot/vmlinuz"),
@@ -312,18 +746,22 @@ fn run_linux(frames: &mut FrameAllocator) {
     let host_fs = read_msr(FS_BASE_MSR);
     let host_gs = read_msr(GS_BASE_MSR);
     let host_kernel_gs = read_msr(KERNEL_GS_BASE_MSR);
+    // SAFETY: `vm.hsave` is this VM's own host-save page.
     unsafe { write_msr(VM_HSAVE_PA_MSR, vm.hsave) };
     crate::serial::line("AEROS_VM_LAUNCH guest=linux-boot-protocol");
     vm.run();
+    // SAFETY: puts back the host's own FS/GS bases, read before the run.
     unsafe {
         write_msr(FS_BASE_MSR, host_fs);
         write_msr(GS_BASE_MSR, host_gs);
         write_msr(KERNEL_GS_BASE_MSR, host_kernel_gs);
     }
 
+    // SAFETY: inside the VM's own guest RAM.
     let marker = unsafe {
         core::ptr::read_volatile((vm.guest_ram + GUEST_MARKER_ADDR) as usize as *const u32)
     };
+    // SAFETY: as above.
     let boot_flag = unsafe {
         core::ptr::read_volatile((vm.guest_ram + GUEST_HIGH_MARKER_ADDR) as usize as *const u32)
     };
@@ -456,6 +894,27 @@ pub fn linux_memory_bytes() -> u64 {
     linux::memory_bytes()
 }
 
+/// How far the guest's boot has got: 0 nothing yet, 1 kernel running,
+/// 2 kernel done, 3 init running, 4 input ready, 5 X server up.
+#[cfg(feature = "linux-guest")]
+pub fn linux_boot_stage() -> u8 {
+    linux::boot_stage()
+}
+
+/// Saves GUEST.LOG (the guest's console and a line per vCPU) on the boot
+/// partition, for machines without a serial port.
+#[cfg(feature = "screen-log")]
+pub fn linux_save_console() {
+    #[cfg(feature = "linux-guest")]
+    linux::save_console();
+}
+
+/// Frames the guest's network card received, sent, and failed to send.
+#[cfg(feature = "linux-guest")]
+pub fn linux_net_counters() -> (u64, u64, u64) {
+    linux::net_counters()
+}
+
 /// Hands back the guest's boot-time reserve once the main allocator is in.
 #[cfg(feature = "linux-guest")]
 pub fn linux_release_early() {
@@ -586,6 +1045,9 @@ pub fn linux_agent_ready() -> bool {
     false
 }
 
+#[cfg(not(feature = "linux-guest"))]
+pub fn linux_start_succeeded() {}
+
 /// Puts `text` on the guest's X clipboard (the agent takes it over).
 #[cfg(feature = "linux-guest")]
 pub fn linux_clipboard_set(text: &[u8]) {
@@ -595,7 +1057,9 @@ pub fn linux_clipboard_set(text: &[u8]) {
 /// Copies the guest's newest clipboard text into `out` when it changed since
 /// `seen` (updated); returns the length.
 #[cfg(feature = "linux-guest")]
-pub fn linux_clipboard_take(seen: &mut u32, out: &mut [u8]) -> Option<usize> {
+/// New text the Linux side copied: its length in `out`, and whether it was
+/// longer than `out` (cut to fit).
+pub fn linux_clipboard_take(seen: &mut u32, out: &mut [u8]) -> Option<(usize, bool)> {
     linux::clipboard_take(seen, out)
 }
 
@@ -603,7 +1067,7 @@ pub fn linux_clipboard_take(seen: &mut u32, out: &mut [u8]) -> Option<usize> {
 pub fn linux_clipboard_set(_text: &[u8]) {}
 
 #[cfg(not(feature = "linux-guest"))]
-pub fn linux_clipboard_take(_seen: &mut u32, _out: &mut [u8]) -> Option<usize> {
+pub fn linux_clipboard_take(_seen: &mut u32, _out: &mut [u8]) -> Option<(usize, bool)> {
     None
 }
 
@@ -627,6 +1091,11 @@ pub fn linux_memory_bytes() -> u64 {
 
 #[cfg(not(feature = "linux-guest"))]
 pub fn linux_release_early() {}
+
+#[cfg(not(feature = "linux-guest"))]
+pub fn linux_boot_stage() -> u8 {
+    0
+}
 
 #[cfg(not(feature = "linux-guest"))]
 pub fn linux_ready() -> bool {
@@ -696,10 +1165,12 @@ mod linux {
     const HEARTBEAT_TSC: u64 = 30_000_000_000;
     const MSR_KVM_WALL_CLOCK: u32 = 0x4b56_4d00;
     const MSR_KVM_SYSTEM_TIME: u32 = 0x4b56_4d01;
-    const PVCLOCK_MUL: u32 = 1_301_505_241;
     const MAX_SERIAL: u64 = 4 * 1024 * 1024;
     const GUEST_LIMIT: u64 = 0x1_0000_0000;
-    const TSC_PER_PIT: u64 = 2766;
+    /// Counter ticks per tick of the emulated 1.193182 MHz PIT.
+    fn tsc_per_pit() -> u64 {
+        (super::guest_tsc_hz() / 1_193_182).max(1)
+    }
 
     // Legacy (pre-1.0) virtio-blk-pci: a single PCI function at 00:01.0,
     // I/O-port register bank (fits the same EXIT_IOIO trap already used for
@@ -872,6 +1343,7 @@ mod linux {
     static CHUNKS: [core::sync::atomic::AtomicU64; CHUNK_COUNT] =
         [const { core::sync::atomic::AtomicU64::new(0) }; CHUNK_COUNT];
     static RESIDENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    static BOOT_STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     /// Memory kept back for AerOS when sizing the guest, since the guest's
     /// pieces come out of what is free.
     const HOST_MARGIN: u64 = 384 * MIB;
@@ -889,8 +1361,7 @@ mod linux {
             returned += crate::memory::primary_release(host, PAGE_2M / PAGE_SIZE) as usize;
         }
         crate::serial::format(format_args!(
-            "AEROS_VM_RAM early_left={} returned={}
-",
+            "AEROS_VM_RAM early_left={} returned={}\n",
             *count, returned
         ));
         *count = 0;
@@ -910,7 +1381,11 @@ mod linux {
     /// the region grows to 80 MiB so the agent has a pool (from 16 MiB in)
     /// for each window's own pixels.
     fn fb_reserved(ram_bytes: u64) -> u64 {
-        if ram_bytes >= 512 * MIB { 0x500_0000 } else { 0xC0_0000 }
+        if ram_bytes >= 512 * MIB {
+            0x500_0000
+        } else {
+            0xC0_0000
+        }
     }
     const FB_WIDTH: u64 = 2048;
     const FB_HEIGHT: u64 = 1152;
@@ -919,6 +1394,12 @@ mod linux {
     const VIRTIO_QUEUE_SIZE: u16 = 32;
     const NET_IO_BASE: u32 = 0xc040;
     const NET_IRQ_LINE: u8 = 10;
+    // Legacy virtio-9p at 00:03.0: AerOS's home folder for Linux apps
+    // (`ninep`), mount tag "aeroshome", one request queue.
+    const P9_IO_BASE: u32 = 0xc080;
+    const P9_IRQ_LINE: u8 = 11;
+    const P9_QUEUE_SIZE: u16 = 128;
+    const P9_TAG: &[u8] = b"aeroshome";
     const NET_QUEUE_SIZE: u16 = 64;
     const NET_HDR_LEN: usize = 10;
     // VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS. No checksum/GSO offload is
@@ -957,6 +1438,8 @@ mod linux {
         pci_addr: u32,
         exits: u64,
         serial_bytes: u64,
+        serial_line: [u8; 96],
+        serial_line_len: usize,
         io_reads: u64,
         io_writes: u64,
         msr_exits: u64,
@@ -1060,6 +1543,16 @@ mod linux {
         net_tx_frames: u64,
         net_tx_dropped: u64,
         last_net_poll_tsc: u64,
+        p9_bar_raw: u32,
+        p9_pci_command: u16,
+        p9_status: u8,
+        p9_isr: u8,
+        p9_features: u32,
+        p9_queue_select: u16,
+        p9_queue_pfn: u32,
+        p9_last_avail: u16,
+        p9_used_idx: u16,
+        p9_irq_pending: bool,
     }
 
     /// The one guest VM. It lives here between `pump()` slices so the
@@ -1094,7 +1587,10 @@ mod linux {
     /// How many vCPUs the guest is given (2 up to `NUM_VCPUS`); set before
     /// the guest is built, from the cores free to run them.
     pub fn set_vcpu_count(count: usize) {
-        ACTIVE_VCPUS.store(count.clamp(2, NUM_VCPUS), core::sync::atomic::Ordering::Release);
+        ACTIVE_VCPUS.store(
+            count.clamp(2, NUM_VCPUS),
+            core::sync::atomic::Ordering::Release,
+        );
     }
 
     /// Runs vCPU `index` on the calling CPU until the guest stops: one core
@@ -1105,14 +1601,19 @@ mod linux {
     pub fn run_vcpu_core(index: u64) {
         use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
         let index = index as usize;
-        let pages = VCPU_CORE_PAGES.get(index).map_or(0, |page| page.load(Acquire));
+        let pages = VCPU_CORE_PAGES
+            .get(index)
+            .map_or(0, |page| page.load(Acquire));
         let cpu = crate::smp::current_logical();
         if pages == 0 || cpu.is_none() || guest().is_none() || !super::prepare_svm() {
-            crate::serial::format(format_args!("AEROS_VM_VCPU_CORE vcpu={index} started=false\n"));
+            crate::serial::format(format_args!(
+                "AEROS_VM_VCPU_CORE vcpu={index} started=false\n"
+            ));
             return;
         }
         let cpu = cpu.unwrap_or(0);
         let (hsave, host_vmcb) = (pages, pages + PAGE_SIZE);
+        // SAFETY: `hsave` is this VM's own host-save page.
         unsafe { write_msr(VM_HSAVE_PA_MSR, hsave) };
         crate::arch::interrupts::TICK_ONLY_CPUS.fetch_or(1 << cpu, AcqRel);
         let ticking = crate::arch::apic::start_timer(1000);
@@ -1123,6 +1624,7 @@ mod linux {
             let Some(machine) = guest() else {
                 return;
             };
+            // SAFETY: the vCPU's own FPU save area (allocated with it, right size and alignment).
             unsafe { crate::arch::fpu::restore_context(machine.vcpus[index].fpu as *const u8) };
             if index == 0 && machine.last_tick_tsc == 0 {
                 machine.last_tick_tsc = rdtsc();
@@ -1180,11 +1682,14 @@ mod linux {
             };
             // 2. The guest runs with nothing held.
             if swap_aux {
+                // SAFETY: this vCPU's own TSC_AUX value for the guest; the host's is put back after the run.
                 unsafe { write_msr(TSC_AUX_MSR, guest_aux) };
             }
+            // SAFETY: this vCPU's own VMCB, host-save page and registers (see `vmentry`).
             unsafe { vmentry(vmcb, host_vmcb, gpr.as_mut_ptr()) };
             let aux = if swap_aux { read_msr(TSC_AUX_MSR) } else { 0 };
             if swap_aux {
+                // SAFETY: puts back the host's TSC_AUX, read before the run.
                 unsafe { write_msr(TSC_AUX_MSR, host_aux) };
             }
             // 3. Under the lock again: why it stopped.
@@ -1197,6 +1702,7 @@ mod linux {
             machine.gpr = gpr;
             machine.vcpus[index].tsc_aux = aux;
             machine.exits += 1;
+            machine.vcpus[index].exits = machine.vcpus[index].exits.wrapping_add(1);
             let now = rdtsc();
             if machine.tick_pending
                 && now.wrapping_sub(machine.last_tick_tsc) > 20 * machine.tick_period()
@@ -1211,7 +1717,9 @@ mod linux {
                 break;
             }
         }
-        crate::serial::format(format_args!("AEROS_VM_VCPU_CORE vcpu={index} stopped=true\n"));
+        crate::serial::format(format_args!(
+            "AEROS_VM_VCPU_CORE vcpu={index} stopped=true\n"
+        ));
     }
     /// How long the dedicated core runs the guest before letting the desktop
     /// at it (about a millisecond).
@@ -1226,6 +1734,7 @@ mod linux {
             crate::serial::line("AEROS_VM_CORE started=false");
             return;
         }
+        // SAFETY: `hsave` is this VM's own host-save page.
         unsafe { write_msr(VM_HSAVE_PA_MSR, hsave) };
         // A 1 kHz tick on this core makes the guest exit at least every
         // millisecond: that is when its timers fire and pending interrupts
@@ -1238,8 +1747,10 @@ mod linux {
         crate::arch::interrupts::TICK_ONLY_CPUS
             .fetch_or(1 << cpu, core::sync::atomic::Ordering::AcqRel);
         let ticking = crate::arch::apic::start_timer(1000);
-        crate::serial::format(format_args!("AEROS_VM_CORE_TICK started={ticking}
-"));
+        crate::serial::format(format_args!(
+            "AEROS_VM_CORE_TICK started={ticking}
+"
+        ));
         DEDICATED.store(true, core::sync::atomic::Ordering::Release);
         crate::serial::line("AEROS_VM_CORE started=true");
         loop {
@@ -1343,15 +1854,19 @@ mod linux {
         // slices, so it can't be clobbered by (or clobber) host code that
         // runs in between; the host's registers are put back afterwards.
         let host_area = core::ptr::addr_of_mut!(HOST_FPU) as *mut u8;
+        // SAFETY: `HOST_FPU` and each vCPU's area are FPU save areas of the
+        // right size and alignment, used only by this core around a slice.
         unsafe {
             crate::arch::fpu::save_context(host_area);
             crate::arch::fpu::restore_context(machine.vcpus[machine.cur].fpu as *const u8);
         }
         let alive = machine.run_for(budget_tsc);
+        // SAFETY: as above.
         unsafe {
             crate::arch::fpu::save_context(machine.vcpus[machine.cur].fpu as *mut u8);
             crate::arch::fpu::restore_context(host_area);
         }
+        // SAFETY: puts back the host's own FS/GS bases, read before the run.
         unsafe {
             write_msr(FS_BASE_MSR, host_fs);
             write_msr(GS_BASE_MSR, host_gs);
@@ -1359,11 +1874,18 @@ mod linux {
         }
         if !alive {
             machine.dead = true;
+            crate::ninep::reset();
         }
         alive
     }
 
     // Above the 2048x1152x4 pixels (0x90_0000) at the top of the 12 MiB region.
+    // The agent's mailboxes (window table, commands, clipboard, web, apps,
+    // surfaces) all lie in guest RAM below `FB_BASE + 0xC0_0000`, inside the
+    // contiguous host block `machine.ram ..+ low_bytes` that backs low guest
+    // RAM from the start. Every access below relies on that. The guest can
+    // change these bytes at any time, so each is read once (volatile) and
+    // checked before use; offsets the guest supplies are bounds-checked.
     const TABLE_OFFSET: u64 = 0xA0_0000;
     const COMMAND_OFFSET: u64 = 0xA0_1000;
     const TABLE_MAGIC: u32 = 0x5457_4541;
@@ -1377,6 +1899,7 @@ mod linux {
     pub fn windows() -> Option<GuestWindows> {
         let machine = guest()?;
         let base = machine.ram + FB_BASE + TABLE_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != TABLE_MAGIC {
             return None;
@@ -1403,6 +1926,7 @@ mod linux {
                 slot.height = word(at + 16);
                 slot.flags = word(at + 20);
                 for (i, byte) in slot.title.iter_mut().enumerate() {
+                    // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
                     *byte = unsafe {
                         core::ptr::read_volatile((base + at + 24 + i as u64) as *const u8)
                     };
@@ -1425,6 +1949,7 @@ mod linux {
     pub fn surface(id: u32) -> Option<super::GuestSurface> {
         let machine = guest()?;
         let base = machine.ram + FB_BASE + SURFACE_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != SURFACE_MAGIC {
             return None;
@@ -1443,8 +1968,11 @@ mod linux {
                     continue;
                 }
                 let offset = word(at + 4) as u64;
-                let (width, height, stride) =
-                    (word(at + 8) as u64, word(at + 12) as u64, word(at + 16) as u64);
+                let (width, height, stride) = (
+                    word(at + 8) as u64,
+                    word(at + 12) as u64,
+                    word(at + 16) as u64,
+                );
                 let end = stride
                     .checked_mul(height)
                     .and_then(|pixels| pixels.checked_mul(4))
@@ -1453,12 +1981,13 @@ mod linux {
                     || height == 0
                     || width > stride
                     || offset < SURFACE_POOL
-                    || offset % 4 != 0
+                    || !offset.is_multiple_of(4)
                     || end.is_none_or(|end| end > limit)
                 {
                     break;
                 }
-                static SEEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+                static SEEN: core::sync::atomic::AtomicBool =
+                    core::sync::atomic::AtomicBool::new(false);
                 if !SEEN.swap(true, core::sync::atomic::Ordering::Relaxed) {
                     crate::serial::format(format_args!(
                         "AEROS_VM_SURFACE first id={id:#x} {width}x{height} offset={offset:#x}
@@ -1538,6 +2067,7 @@ mod linux {
             return false;
         };
         let base = machine.ram + FB_BASE + COMMAND_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != COMMAND_MAGIC {
             return false;
@@ -1547,6 +2077,7 @@ mod linux {
             return false;
         }
         let slot = base + 16 + (queued % COMMAND_SLOTS) as u64 * COMMAND_STRIDE;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`); `slot` is one of `COMMAND_SLOTS`.
         let put = |offset: u64, value: u32| unsafe {
             core::ptr::write_volatile((slot + offset) as *mut u32, value)
         };
@@ -1556,9 +2087,11 @@ mod linux {
         }
         for i in 0..128usize {
             let byte = text.get(i).copied().unwrap_or(0);
+            // SAFETY: as above; `i` < 128, the slot's text field.
             unsafe { core::ptr::write_volatile((slot + 20 + i as u64) as *mut u8, byte) };
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         unsafe { core::ptr::write_volatile((base + 4) as *mut u32, queued.wrapping_add(1)) };
         true
     }
@@ -1577,6 +2110,7 @@ mod linux {
             return false;
         };
         let base = machine.ram + FB_BASE + WEB_REQ_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         unsafe { core::ptr::read_volatile(base as *const u32) == WEB_REQ_MAGIC }
     }
 
@@ -1586,6 +2120,7 @@ mod linux {
             return false;
         };
         let base = machine.ram + FB_BASE + WEB_REQ_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         if unsafe { core::ptr::read_volatile(base as *const u32) } != WEB_REQ_MAGIC {
             return false;
         }
@@ -1593,11 +2128,15 @@ mod linux {
         let len = url.len().min(511);
         padded[..len].copy_from_slice(&url[..len]);
         for (i, byte) in padded.iter().enumerate() {
+            // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
             unsafe { core::ptr::write_volatile((base + 16 + i as u64) as *mut u8, *byte) };
         }
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         unsafe { core::ptr::write_volatile((base + 12) as *mut u32, cols) };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let seq = unsafe { core::ptr::read_volatile((base + 4) as *const u32) };
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         unsafe { core::ptr::write_volatile((base + 4) as *mut u32, seq.wrapping_add(1)) };
         true
     }
@@ -1606,6 +2145,7 @@ mod linux {
         let _engine = ENGINE.lock();
         let machine = guest()?;
         let base = machine.ram + FB_BASE + WEB_RES_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != WEB_RES_MAGIC {
             return None;
@@ -1617,6 +2157,7 @@ mod linux {
         let status = word(8);
         let len = (word(12) as usize).min(WEB_MAX).min(out.len());
         for (i, slot) in out[..len].iter_mut().enumerate() {
+            // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
             *slot = unsafe { core::ptr::read_volatile((base + 16 + i as u64) as *const u8) };
         }
         if word(4) != before {
@@ -1633,6 +2174,7 @@ mod linux {
         let _engine = ENGINE.lock();
         let machine = guest()?;
         let base = machine.ram + FB_BASE + APPS_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != APPS_MAGIC {
             return None;
@@ -1646,12 +2188,15 @@ mod linux {
         for (index, app) in out.iter_mut().take(count).enumerate() {
             let at = base + 16 + index as u64 * 184;
             for (i, byte) in app.name.iter_mut().enumerate() {
+                // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`), at a fixed record offset.
                 *byte = unsafe { core::ptr::read_volatile((at + i as u64) as *const u8) };
             }
             for (i, byte) in app.exec.iter_mut().enumerate() {
+                // SAFETY: as above.
                 *byte = unsafe { core::ptr::read_volatile((at + 48 + i as u64) as *const u8) };
             }
             for (i, byte) in app.category.iter_mut().enumerate() {
+                // SAFETY: as above.
                 *byte = unsafe { core::ptr::read_volatile((at + 160 + i as u64) as *const u8) };
             }
         }
@@ -1676,24 +2221,30 @@ mod linux {
             return;
         };
         let base = machine.ram + FB_BASE + CLIP_IN_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         if unsafe { core::ptr::read_volatile(base as *const u32) } != CLIP_IN_MAGIC {
             return;
         }
         let len = text.len().min(CLIP_MAX);
         for (i, byte) in text[..len].iter().enumerate() {
+            // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
             unsafe { core::ptr::write_volatile((base + 16 + i as u64) as *mut u8, *byte) };
         }
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         unsafe { core::ptr::write_volatile((base + 12) as *mut u32, len as u32) };
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let seq = unsafe { core::ptr::read_volatile((base + 4) as *const u32) };
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         unsafe { core::ptr::write_volatile((base + 4) as *mut u32, seq.wrapping_add(1)) };
     }
 
     /// Guest -> host clipboard (a seqlock: odd = being written).
-    pub fn clipboard_take(seen: &mut u32, out: &mut [u8]) -> Option<usize> {
+    pub fn clipboard_take(seen: &mut u32, out: &mut [u8]) -> Option<(usize, bool)> {
         let _engine = ENGINE.lock();
         let machine = guest()?;
         let base = machine.ram + FB_BASE + CLIP_OUT_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != CLIP_OUT_MAGIC {
             return None;
@@ -1702,18 +2253,94 @@ mod linux {
         if before & 1 != 0 || before == *seen {
             return None;
         }
-        let len = (word(8) as usize).min(CLIP_MAX).min(out.len());
+        let sent = (word(8) as usize).min(CLIP_MAX);
+        let len = sent.min(out.len());
         for (i, slot) in out[..len].iter_mut().enumerate() {
+            // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
             *slot = unsafe { core::ptr::read_volatile((base + 16 + i as u64) as *const u8) };
         }
         if word(4) != before {
             return None; // raced a publish; try again next frame
         }
         *seen = before;
-        (len > 0).then_some(len)
+        (len > 0).then_some((len, sent > len))
     }
     pub fn is_ready() -> bool {
         guest().is_some_and(|machine| !machine.dead)
+    }
+
+    pub fn boot_stage() -> u8 {
+        BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The guest's console from its start, for GUEST.LOG: a laptop has no
+    /// serial port, and the screen log's tail soon loses Linux's boot.
+    #[cfg(feature = "screen-log")]
+    const CONSOLE_BYTES: usize = 128 * 1024;
+    #[cfg(feature = "screen-log")]
+    static CONSOLE: crate::sync::TicketLock<([u8; CONSOLE_BYTES], usize)> =
+        crate::sync::TicketLock::new(([0; CONSOLE_BYTES], 0));
+
+    #[cfg(feature = "screen-log")]
+    fn keep_console(bytes: &[u8]) {
+        let mut console = CONSOLE.lock();
+        let (buffer, length) = &mut *console;
+        let take = bytes.len().min(CONSOLE_BYTES.saturating_sub(*length));
+        if let (Some(to), Some(from)) = (buffer.get_mut(*length..*length + take), bytes.get(..take))
+        {
+            to.copy_from_slice(from);
+            *length += take;
+        }
+    }
+
+    /// A line per vCPU: started, halted, exits and where it is.
+    #[cfg(feature = "screen-log")]
+    fn report_vcpus() {
+        let _engine = ENGINE.lock();
+        let Some(machine) = guest() else {
+            return;
+        };
+        for (index, vcpu) in machine.vcpus.iter().enumerate().take(active_vcpus()) {
+            // SAFETY: fields of this vCPU's own VMCB page, read as data (a
+            // vCPU running meanwhile only makes them a little stale).
+            let (exit, rip, cr0, cs) = unsafe {
+                (
+                    read_u64(vcpu.vmcb, 0x070),
+                    read_u64(vcpu.vmcb, 0x578),
+                    read_u64(vcpu.vmcb, 0x558),
+                    read_u16(vcpu.vmcb, 0x410),
+                )
+            };
+            let line = alloc::format!(
+                "AEROS_VM_AP vcpu={index} started={} halted={} sipi_wait={} sipis={} exits={} last_exit={exit:#x} rip={rip:#x} cr0={cr0:#x} cs={cs:#x}\n",
+                vcpu.started,
+                vcpu.halted,
+                vcpu.sipi_wait,
+                vcpu.sipis,
+                vcpu.exits
+            );
+            crate::serial::text(&line);
+            keep_console(line.as_bytes());
+        }
+    }
+
+    /// Writes GUEST.LOG on the boot partition: the guest's console so far,
+    /// then the vCPU report.
+    #[cfg(feature = "screen-log")]
+    pub fn save_console() {
+        report_vcpus();
+        let mut out = alloc::vec::Vec::new();
+        {
+            let console = CONSOLE.lock();
+            out.extend_from_slice(console.0.get(..console.1).unwrap_or(&[]));
+        }
+        let _ = fat::try_write_root_file(b"GUEST   LOG", &out);
+    }
+
+    pub fn net_counters() -> (u64, u64, u64) {
+        guest().map_or((0, 0, 0), |m| {
+            (m.net_rx_frames, m.net_tx_frames, m.net_tx_dropped)
+        })
     }
 
     /// The guest's RAM as booted (0 before it is).
@@ -1900,12 +2527,14 @@ mod linux {
         // and with a core per vCPU each of those a save area and a host
         // VMCB.
         if let Some(page) = frames.allocate_contiguous(1, 1).map(|f| f.address()) {
-            zero_region(page, PAGE_SIZE);
+            // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+            unsafe { zero_region(page, PAGE_SIZE) };
             CORE_HSAVE.store(page, core::sync::atomic::Ordering::Release);
         }
         for index in 0..NUM_VCPUS {
             if let Some(block) = frames.allocate_contiguous(2, 1).map(|f| f.address()) {
-                zero_region(block, 2 * PAGE_SIZE);
+                // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+                unsafe { zero_region(block, 2 * PAGE_SIZE) };
                 VCPU_CORE_PAGES[index].store(block, core::sync::atomic::Ordering::Release);
             }
         }
@@ -1930,30 +2559,43 @@ mod linux {
             let Some(fpu) = frames.allocate_contiguous(1, 1).map(|f| f.address()) else {
                 return false;
             };
-            zero_region(fpu, PAGE_SIZE);
+            // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+            unsafe { zero_region(fpu, PAGE_SIZE) };
             fpus[index] = fpu;
             if index > 0 {
                 let Some(page) = frames.allocate_contiguous(1, 1).map(|f| f.address()) else {
                     return false;
                 };
-                zero_region(page, PAGE_SIZE);
+                // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+                unsafe { zero_region(page, PAGE_SIZE) };
                 vmcbs[index] = page;
             }
         }
 
-        zero_region(npt, 6 * PAGE_SIZE);
-        zero_region(hsave, PAGE_SIZE);
-        zero_region(host_vmcb, PAGE_SIZE);
-        zero_region(vmcb, PAGE_SIZE);
-        fill_region(iopm, 3 * PAGE_SIZE, 0xff);
-        zero_region(msrpm, 2 * PAGE_SIZE);
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(npt, 6 * PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(hsave, PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(host_vmcb, PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(vmcb, PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { fill_region(iopm, 3 * PAGE_SIZE, 0xff) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(msrpm, 2 * PAGE_SIZE) };
         protect_host_msrs(msrpm);
-        zero_region(ram, 0x20_0000);
-        zero_region(scratch, PAGE_2M);
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(ram, 0x20_0000) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(scratch, PAGE_2M) };
 
         let low = low_bytes(chosen);
         for index in 0..(low / PAGE_2M) as usize {
-            CHUNKS[index].store(ram + index as u64 * PAGE_2M, core::sync::atomic::Ordering::Release);
+            CHUNKS[index].store(
+                ram + index as u64 * PAGE_2M,
+                core::sync::atomic::Ordering::Release,
+            );
         }
         RESIDENT.store(low, core::sync::atomic::Ordering::Relaxed);
         {
@@ -1961,7 +2603,8 @@ mod linux {
             let (list, count) = &mut *early;
             let wanted = ((chosen - low) / PAGE_2M).min(EARLY_CHUNKS as u64);
             while (*count as u64) < wanted {
-                let Some(frame) = frames.allocate_contiguous(PAGE_2M / PAGE_SIZE, PAGE_2M / PAGE_SIZE)
+                let Some(frame) =
+                    frames.allocate_contiguous(PAGE_2M / PAGE_SIZE, PAGE_2M / PAGE_SIZE)
                 else {
                     break;
                 };
@@ -1970,7 +2613,9 @@ mod linux {
             }
         }
         let staging_pages = align_up(vmlinuz_bytes, PAGE_SIZE) / PAGE_SIZE;
-        let Some(staging) = frames.allocate_contiguous(staging_pages, 1).map(|f| f.address())
+        let Some(staging) = frames
+            .allocate_contiguous(staging_pages, 1)
+            .map(|f| f.address())
         else {
             crate::serial::line("AEROS_VM_LINUX_KERNEL stage=staging-alloc");
             return false;
@@ -1980,14 +2625,18 @@ mod linux {
             return false;
         }
 
-        let boot_flag = read_u16(staging, 0x1fe);
-        let hdrs = read_u32(staging, 0x202);
+        // SAFETY: `staging` holds the kernel image just read into it (more
+        // than one page).
+        let boot_flag = unsafe { read_u16(staging, 0x1fe) };
+        // SAFETY: as above.
+        let hdrs = unsafe { read_u32(staging, 0x202) };
         if boot_flag != 0xaa55 || hdrs != u32::from_le_bytes(*b"HdrS") {
             crate::serial::line("AEROS_VM_LINUX_KERNEL stage=bad-bzimage-header");
             return false;
         }
         let setup_sects = {
-            let raw = read_u8(staging, 0x1f1);
+            // SAFETY: as above.
+            let raw = unsafe { read_u8(staging, 0x1f1) };
             if raw == 0 { 4u64 } else { raw as u64 }
         };
         let pm_offset = (setup_sects + 1) * 512;
@@ -2011,6 +2660,7 @@ mod linux {
         build_zero_page(ram, staging, chosen, initrd_bytes);
         frames.release_contiguous(staging, staging_pages);
         for (index, byte) in CMDLINE_TEXT.iter().enumerate() {
+            // SAFETY: the command-line page in the VM's own low RAM.
             unsafe { write_u8(ram, CMDLINE + index as u64, *byte) };
         }
         let npt_pd = build_linux_npt(npt, ram, low, chosen, scratch);
@@ -2020,12 +2670,15 @@ mod linux {
         // shared ASID the TLB could hand one vCPU another's translations.
         for (index, other) in vmcbs.iter().enumerate().skip(1) {
             for offset in (0..0x400u64).step_by(8) {
+                // SAFETY: both are this VM's own VMCB pages; `offset` stays inside them.
                 unsafe { write_u64(*other, offset, read_u64(vmcb, offset)) };
             }
+            // SAFETY: as above.
             unsafe { write_u32(*other, 0x058, index as u32 + 1) };
         }
         // Every vCPU starts from the host's current FPU state.
         for fpu in fpus {
+            // SAFETY: the vCPU's own FPU save area, just allocated.
             unsafe { crate::arch::fpu::save_context(fpu as *mut u8) };
         }
         if SMP {
@@ -2059,6 +2712,8 @@ mod linux {
             pci_addr: 0,
             exits: 0,
             serial_bytes: 0,
+            serial_line: [0; 96],
+            serial_line_len: 0,
             io_reads: 0,
             io_writes: 0,
             msr_exits: 0,
@@ -2143,10 +2798,22 @@ mod linux {
             net_tx_frames: 0,
             net_tx_dropped: 0,
             last_net_poll_tsc: 0,
+            p9_bar_raw: P9_IO_BASE,
+            p9_pci_command: 0,
+            p9_status: 0,
+            p9_isr: 0,
+            p9_features: 0,
+            p9_queue_select: 0,
+            p9_queue_pfn: 0,
+            p9_last_avail: 0,
+            p9_used_idx: 0,
+            p9_irq_pending: false,
         };
         machine.gpr[3] = ZERO_PAGE;
         // vCPU 0's own copy too: a core per vCPU starts from that copy.
         machine.vcpus[0].gpr = machine.gpr;
+
+        // SAFETY: `hsave` is this VM's own host-save page.
 
         unsafe { write_msr(VM_HSAVE_PA_MSR, hsave) };
         crate::serial::format(format_args!(
@@ -2160,6 +2827,7 @@ mod linux {
         ));
         // A visible "no signal" colour until the guest's fbdev driver draws.
         for pixel in 0..(FB_PITCH * FB_HEIGHT / 4) {
+            // SAFETY: the framebuffer in the VM's own low RAM (`pixel` < its size).
             unsafe { write_u32(ram, FB_BASE + pixel * 4, 0x0010_1418) };
         }
         unsafe { *core::ptr::addr_of_mut!(GUEST) = Some(machine) };
@@ -2220,12 +2888,15 @@ mod linux {
     }
 
     fn build_zero_page(ram: u64, staging: u64, ram_bytes: u64, initrd_bytes: u64) {
-        zero_region(ram + ZERO_PAGE, PAGE_SIZE);
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(ram + ZERO_PAGE, PAGE_SIZE) };
         for offset in 0x1f1..0x270u64 {
-            let byte = read_u8(staging, offset);
+            // SAFETY: the image's setup header in `staging` (offset < 0x270).
+            let byte = unsafe { read_u8(staging, offset) };
             unsafe { write_u8(ram, ZERO_PAGE + offset, byte) };
         }
-        let loadflags = (read_u8(ram, ZERO_PAGE + 0x211) | 0x01) & !0xa0;
+        // SAFETY: the zero page in the VM's own low RAM, written just above.
+        let loadflags = (unsafe { read_u8(ram, ZERO_PAGE + 0x211) } | 0x01) & !0xa0;
         unsafe {
             write_u8(ram, ZERO_PAGE + 0x210, 0xff);
             write_u8(ram, ZERO_PAGE + 0x211, loadflags);
@@ -2276,62 +2947,14 @@ mod linux {
         }
     }
 
-    /// MSRs a guest touching directly would reach the host machine through:
-    /// where the processor keeps the host's state across a VM run, SVM and SMM
-    /// control, memory map and caching, microcode, the TSC, machine-check
-    /// banks, power states and the local APIC. Accesses exit instead (reads
-    /// see 0, writes are dropped - see `handle_msr`); the guest still runs
-    /// everything it needs, since every MSR in the VMCB is its own copy.
+    /// The guest's MSR permission map (see `build_msr_permissions`).
     fn protect_host_msrs(msrpm: u64) {
-        let mark = |msr: u32, read: bool| {
-            let (base, index) = match msr {
-                0..=0x1fff => (0u64, msr),
-                0xc000_0000..=0xc000_1fff => (0x800 * 8, msr - 0xc000_0000),
-                0xc001_0000..=0xc001_1fff => (0x1000 * 8, msr - 0xc001_0000),
-                _ => return,
-            };
-            let bit = base + index as u64 * 2;
-            let mask = if read { 3u8 } else { 2u8 } << (bit % 8);
-            let byte = bit / 8;
-            unsafe { write_u8(msrpm, byte, read_u8(msrpm, byte) | mask) };
-        };
-        for msr in [
-            0xc001_0112,
-            0xc001_0113,
-            0xc001_0114,
-            0xc001_0116,
-            0xc001_0117,
-            0xc001_0118,
-        ] {
-            mark(msr, true);
-        }
-        let written_only = [
-            0x10..=0x10,
-            0x1b..=0x1b,
-            0x3a..=0x3b,
-            // SPEC_CTRL and PRED_CMD are the host's: a guest setting them would
-            // stay set once the host runs again.
-            0x48..=0x49,
-            0x79..=0x79,
-            0x17a..=0x17b,
-            0x1a0..=0x1a0,
-            // The MTRRs, but not PAT (0x277), which the VMCB keeps per guest.
-            0x200..=0x276,
-            0x278..=0x2ff,
-            0x400..=0x4ff,
-            0x800..=0x8ff,
-            0xc001_0000..=0xc001_0007,
-            0xc001_0200..=0xc001_020b,
-            0xc001_0010..=0xc001_0020,
-            0xc001_0058..=0xc001_0058,
-            0xc001_0060..=0xc001_0071,
-            0xc001_0140..=0xc001_0141,
-            0xc001_1000..=0xc001_10ff,
-        ];
-        for range in written_only {
-            for msr in range {
-                mark(msr, false);
-            }
+        let mut map = [0u8; MSR_MAP_BYTES];
+        super::build_msr_permissions(&mut map);
+        for (offset, byte) in map.iter().enumerate() {
+            // SAFETY: the VM's own MSR permission map (two pages, more than
+            // `MSR_MAP_BYTES`).
+            unsafe { write_u8(msrpm, offset as u64, *byte) };
         }
     }
 
@@ -2393,6 +3016,26 @@ mod linux {
     }
 
     impl Machine {
+        /// A 64-bit field of this VM's VMCB (0 past the page).
+        fn vmcb_read(&self, offset: u64) -> u64 {
+            if offset > PAGE_SIZE - 8 {
+                return 0;
+            }
+            // SAFETY: `vmcb` is this VM's own VMCB page (identity-mapped, set
+            // when it was built) and `offset` is inside it.
+            unsafe { read_u64(self.vmcb, offset) }
+        }
+
+        /// Sets a 64-bit field of this VM's VMCB (nothing past the page).
+        fn vmcb_write(&self, offset: u64, value: u64) {
+            if offset > PAGE_SIZE - 8 {
+                return;
+            }
+            // SAFETY: as in `vmcb_read`; the processor reads the VMCB only
+            // during `vmentry`, which isn't running now.
+            unsafe { write_u64(self.vmcb, offset, value) }
+        }
+
         /// Runs the guest for roughly `budget_tsc` cycles. True means the
         /// slice ended normally (budget spent or the guest went idle in a
         /// HLT); false means the guest is finished (power-off, reset, or an
@@ -2460,11 +3103,14 @@ mod linux {
                 // The guest writes TSC_AUX (its CPU number), which the host
                 // reads through RDTSCP to know which processor it is on.
                 if swap_aux {
+                    // SAFETY: this vCPU's own TSC_AUX value for the guest; the host's is put back after the run.
                     unsafe { write_msr(TSC_AUX_MSR, self.vcpus[self.cur].tsc_aux) };
                 }
+                // SAFETY: this VM's own VMCB, host-save page and registers (see `vmentry`).
                 unsafe { vmentry(self.vmcb, self.host_vmcb, ctx) };
                 if swap_aux {
                     self.vcpus[self.cur].tsc_aux = read_msr(TSC_AUX_MSR);
+                    // SAFETY: puts back the host's TSC_AUX, read before the run.
                     unsafe { write_msr(TSC_AUX_MSR, host_aux) };
                 }
                 self.exits += 1;
@@ -2479,9 +3125,9 @@ mod linux {
                 }
                 if now.wrapping_sub(self.heartbeat_tsc) > HEARTBEAT_TSC {
                     self.heartbeat_tsc = now;
-                    let rflags = unsafe { read_u64(self.vmcb, 0x570) };
-                    let int_state = unsafe { read_u64(self.vmcb, 0x068) };
-                    let vintr = unsafe { read_u64(self.vmcb, 0x060) };
+                    let rflags = self.vmcb_read(0x570);
+                    let int_state = self.vmcb_read(0x068);
+                    let vintr = self.vmcb_read(0x060);
                     crate::serial::format(format_args!(
                         "\n[aeros-vm exits={} rip={:#x} exit={:#x} port={:#x} ticks={} serial={} blk_requests={} blk_errors={} avail={} used={} irq_pending={} status={:#x} rflags_if={} int_shadow={} vintr={:#x} pic0={:#x} pic1={:#x} pic_icw={} net_rx={} net_tx={} net_drop={} mouse_reporting={} mouse_epoch={} mouse_packets={} out_len={} cfg={:#x} cur={} ap_started={} ap_halted={} ap_rip={:#x} bsp_halted={} bsp_irr={:?} bsp_isr={:?} bsp_lvt_timer={:#x} bsp_deadline_in={} bsp_sivr={:#x} bsp_tpr={}]\n",
                         self.exits,
@@ -2513,6 +3159,7 @@ mod linux {
                         self.cur,
                         self.vcpus[1].started,
                         self.vcpus[1].halted,
+                        // SAFETY: a field of the second vCPU's own VMCB page.
                         unsafe { read_u64(self.vcpus[1].vmcb, 0x578) },
                         self.vcpus[0].halted,
                         Apic::highest(&self.vcpus[0].apic.irr),
@@ -2542,9 +3189,9 @@ mod linux {
         /// Handles the exit the current vCPU just took (its VMCB and
         /// registers are the machine's current ones).
         fn handle_exit(&mut self) -> Flow {
-            let exit = unsafe { read_u64(self.vmcb, 0x070) };
+            let exit = self.vmcb_read(0x070);
             self.last_exit = exit;
-            self.last_rip = unsafe { read_u64(self.vmcb, 0x578) };
+            self.last_rip = self.vmcb_read(0x578);
             match exit {
                 EXIT_IOIO => self.handle_io(),
                 EXIT_CPUID => self.handle_cpuid(),
@@ -2579,7 +3226,7 @@ mod linux {
                     return Flow::Stop;
                 }
                 EXIT_HLT => {
-                    let rflags = unsafe { read_u64(self.vmcb, 0x570) };
+                    let rflags = self.vmcb_read(0x570);
                     if rflags & (1 << 9) == 0 {
                         // HLT with interrupts off never wakes: an AP going
                         // offline is fine, the BSP doing it is the end.
@@ -2595,16 +3242,16 @@ mod linux {
                         // Clear the STI interrupt shadow (see below), park
                         // this vCPU until something wakes it, and let the
                         // scheduler pick who runs next.
-                        let int_state = unsafe { read_u64(self.vmcb, 0x068) };
-                        unsafe { write_u64(self.vmcb, 0x068, int_state & !1) };
+                        let int_state = self.vmcb_read(0x068);
+                        self.vmcb_write(0x068, int_state & !1);
                         self.vcpus[self.cur].halted = true;
                         return Flow::Continue;
                     }
                     // The STI that preceded this HLT left an interrupt shadow
                     // in the VMCB; the HLT is done now, so drop it or a
                     // pending device interrupt could never be injected.
-                    let int_state = unsafe { read_u64(self.vmcb, 0x068) };
-                    unsafe { write_u64(self.vmcb, 0x068, int_state & !1) };
+                    let int_state = self.vmcb_read(0x068);
+                    self.vmcb_write(0x068, int_state & !1);
                     // A device interrupt is waiting to be delivered (e.g. the
                     // next byte of a mouse packet): keep running so it goes
                     // in right away - drivers drop packets whose bytes
@@ -2621,11 +3268,11 @@ mod linux {
                     }
                 }
                 EXIT_VMMCALL => {
-                    unsafe { write_u64(self.vmcb, 0x5f8, 2) };
+                    self.vmcb_write(0x5f8, 2);
                     self.advance(3);
                 }
                 EXIT_NPF => {
-                    let gpa = unsafe { read_u64(self.vmcb, 0x080) };
+                    let gpa = self.vmcb_read(0x080);
                     self.npf_gpa = gpa;
                     if !self.map_fault(gpa) {
                         return Flow::Stop;
@@ -2640,7 +3287,7 @@ mod linux {
         }
 
         fn virq_pending(&self) -> bool {
-            let int_ctl = unsafe { read_u64(self.vmcb, 0x060) };
+            let int_ctl = self.vmcb_read(0x060);
             int_ctl & (1 << 8) != 0
         }
 
@@ -2675,8 +3322,8 @@ mod linux {
             // tick, so it goes first; the timer simply waits for the next
             // window, same as it already tolerates via `tick_pending`.
             if self.virtio_irq_pending {
-                let rflags = unsafe { read_u64(self.vmcb, 0x570) };
-                let int_state = unsafe { read_u64(self.vmcb, 0x068) };
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
                 if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
                     self.inject_irq(VIRTIO_IRQ_LINE);
                     self.virtio_irq_pending = false;
@@ -2690,11 +3337,20 @@ mod linux {
             }
             // The NIC's line is on the slave PIC (IRQ 10 = slave line 2).
             if self.net_irq_pending && self.pic[1] & (1 << 2) == 0 {
-                let rflags = unsafe { read_u64(self.vmcb, 0x570) };
-                let int_state = unsafe { read_u64(self.vmcb, 0x068) };
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
                 if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
                     self.inject_irq(NET_IRQ_LINE);
                     self.net_irq_pending = false;
+                    return;
+                }
+            }
+            if self.p9_irq_pending && self.pic[1] & (1 << 3) == 0 {
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
+                if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
+                    self.inject_irq(P9_IRQ_LINE);
+                    self.p9_irq_pending = false;
                     return;
                 }
             }
@@ -2702,8 +3358,8 @@ mod linux {
                 self.poll_keyboard();
             }
             if self.kbd_wants_irq() && !self.kbd_irq_injected {
-                let rflags = unsafe { read_u64(self.vmcb, 0x570) };
-                let int_state = unsafe { read_u64(self.vmcb, 0x068) };
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
                 if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
                     self.inject_irq(KBD_IRQ_LINE);
                     self.kbd_irq_injected = true;
@@ -2711,8 +3367,8 @@ mod linux {
                 }
             }
             if self.aux_wants_irq() && !self.aux_irq_injected {
-                let rflags = unsafe { read_u64(self.vmcb, 0x570) };
-                let int_state = unsafe { read_u64(self.vmcb, 0x068) };
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
                 if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
                     self.inject_irq(AUX_IRQ_LINE);
                     self.aux_irq_injected = true;
@@ -2720,8 +3376,8 @@ mod linux {
                 }
             }
             if self.uart_wants_irq() && !self.uart_irq_injected {
-                let rflags = unsafe { read_u64(self.vmcb, 0x570) };
-                let int_state = unsafe { read_u64(self.vmcb, 0x068) };
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
                 if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
                     self.inject_irq(UART_IRQ_LINE);
                     self.uart_irq_injected = true;
@@ -2732,8 +3388,8 @@ mod linux {
                 && rdtsc().wrapping_sub(self.last_tick_tsc) >= self.tick_period()
                 && self.pit_ticking()
             {
-                let rflags = unsafe { read_u64(self.vmcb, 0x570) };
-                let int_state = unsafe { read_u64(self.vmcb, 0x068) };
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
                 if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
                     self.inject_timer();
                     self.tick_pending = true;
@@ -2747,6 +3403,7 @@ mod linux {
                 || (self.uart_wants_irq() && !self.uart_irq_injected)
                 || self.net_irq_pending
                 || self.virtio_irq_pending
+                || self.p9_irq_pending
         }
 
         fn irq_unmasked(&self, line: u8) -> bool {
@@ -3096,7 +3753,7 @@ mod linux {
             } else {
                 self.pit_latch as u64
             };
-            (latch * TSC_PER_PIT).max(2 * TICK_TSC)
+            (latch * tsc_per_pit()).max(2 * TICK_TSC)
         }
 
         /// Whether the legacy timer tick should still run. The single-CPU guest
@@ -3122,100 +3779,31 @@ mod linux {
 
         /// Raises virtual interrupt `vector` in the current vCPU (V_IRQ).
         fn inject_vector(&mut self, vector: u8) {
-            let mut vintr = unsafe { read_u64(self.vmcb, 0x060) };
+            let mut vintr = self.vmcb_read(0x060);
             vintr &= !0x0000_00ff_001f_0100;
             vintr |= 1 << 8;
             vintr |= 0xf << 16;
             vintr |= 1 << 20;
             vintr |= (vector as u64) << 32;
-            unsafe { write_u64(self.vmcb, 0x060, vintr) };
+            self.vmcb_write(0x060, vintr);
         }
 
         fn handle_cpuid(&mut self) {
             self.cpuid_exits += 1;
-            let leaf = unsafe { read_u64(self.vmcb, 0x5f8) } as u32;
+            let leaf = self.vmcb_read(0x5f8) as u32;
             let subleaf = self.gpr[1] as u32;
-            let result = __cpuid_count(leaf, subleaf);
-            let (mut a, mut b, mut c, mut d) = (result.eax, result.ebx, result.ecx, result.edx);
-            let vcpu_id = self.cur as u32;
-            match leaf {
-                0x0 if a < 0x16 => a = 0x16,
-                // Two single-thread cores: each vCPU reports its APIC id and
-                // the logical-processor count, x2APIC stays available, the
-                // TSC-deadline timer is hidden (the guest uses the APIC timer
-                // this monitor emulates) and HTT is off.
-                0x1 if self.smp => {
-                    b = (b & 0x0000_ffff) | (vcpu_id << 24) | ((active_vcpus() as u32) << 16);
-                    c &= !(1 << 24);
-                    d &= !(1 << 28);
-                }
-                0xb if self.smp => {
-                    let (level_a, level_b, level_c) = match subleaf {
-                        0 => (0, 1, 0x100),
-                        1 => (CORE_ID_BITS, active_vcpus() as u32, 0x201),
-                        other => (0, 0, other & 0xff),
-                    };
-                    a = level_a;
-                    b = level_b;
-                    c = level_c;
-                    d = vcpu_id;
-                }
-                0x8000_0001 if self.smp => c |= 1 << 1,
-                0x8000_0008 if self.smp => {
-                    c = (c & !0xf0ff) | (CORE_ID_BITS << 12) | (active_vcpus() as u32 - 1)
-                }
-                0x8000_001e if self.smp => {
-                    a = vcpu_id;
-                    b = vcpu_id;
-                    c = 0;
-                    d = 0;
-                }
-                0x6 => a &= !(1 << 2),
-                0x15 => {
-                    a = 0;
-                    b = 0;
-                    c = 0;
-                    d = 0;
-                }
-                0x16 => {
-                    a = 3300;
-                    b = 3300;
-                    c = 100;
-                    d = 0;
-                }
-                0x4000_0000 => {
-                    a = 0x4000_0010;
-                    b = 0x4b4d_564b;
-                    c = 0x564b_4d56;
-                    d = 0x0000_004d;
-                }
-                0x4000_0001 => {
-                    a = (1 << 0) | (1 << 3) | (1 << 24);
-                    b = 0;
-                    c = 0;
-                    d = 0;
-                }
-                0x4000_0010 => {
-                    a = 3_300_000;
-                    b = 1_000_000;
-                    c = 0;
-                    d = 0;
-                }
-                0x4000_0002..=0x4000_00ff => {
-                    a = 0;
-                    b = 0;
-                    c = 0;
-                    d = 0;
-                }
-                _ => {}
-            }
-            // The guest gets no SVM of its own (its instructions are intercepted).
-            if leaf == 0x8000_0001 {
-                c &= !(1 << 2);
-            } else if leaf == 0x8000_000a {
-                (a, b, c, d) = (0, 0, 0, 0);
-            }
-            unsafe { write_u64(self.vmcb, 0x5f8, a as u64) };
+            let host = __cpuid_count(leaf, subleaf);
+            let [a, b, c, d] = super::linux_guest_cpuid(
+                leaf,
+                subleaf,
+                [host.eax, host.ebx, host.ecx, host.edx],
+                self.cur as u32,
+                active_vcpus() as u32,
+                CORE_ID_BITS,
+                self.smp,
+                (super::guest_tsc_hz() / 1000) as u32,
+            );
+            self.vmcb_write(0x5f8, a as u64);
             self.gpr[0] = b as u64;
             self.gpr[1] = c as u64;
             self.gpr[2] = d as u64;
@@ -3224,16 +3812,16 @@ mod linux {
 
         fn handle_msr(&mut self) {
             self.msr_exits += 1;
-            let info1 = unsafe { read_u64(self.vmcb, 0x078) };
+            let info1 = self.vmcb_read(0x078);
             let msr = self.gpr[1] as u32;
-            let rax = unsafe { read_u64(self.vmcb, 0x5f8) };
+            let rax = self.vmcb_read(0x5f8);
             if self.smp && is_apic_msr(msr) {
                 if info1 & 1 != 0 {
                     let value = (self.gpr[2] << 32) | (rax & 0xffff_ffff);
                     self.apic_msr_write(msr, value);
                 } else {
                     let value = self.apic_msr_read(msr);
-                    unsafe { write_u64(self.vmcb, 0x5f8, value & 0xffff_ffff) };
+                    self.vmcb_write(0x5f8, value & 0xffff_ffff);
                     self.gpr[2] = value >> 32;
                 }
                 self.advance(2);
@@ -3244,10 +3832,12 @@ mod linux {
                 match msr {
                     MSR_KVM_SYSTEM_TIME => self.pvclock_enable(value),
                     MSR_KVM_WALL_CLOCK => self.wallclock_write(value),
+                    // The vCPU's own value, loaded around each of its runs.
+                    TSC_AUX_MSR => self.vcpus[self.cur].tsc_aux = value & 0xffff_ffff,
                     _ => {}
                 }
             } else {
-                unsafe { write_u64(self.vmcb, 0x5f8, 0) };
+                self.vmcb_write(0x5f8, 0);
                 self.gpr[2] = 0;
             }
             self.advance(2);
@@ -3266,13 +3856,15 @@ mod linux {
             let Some(base) = self.backing(gpa) else {
                 return;
             };
+            let (mul, shift) = super::pvclock_scale(super::guest_tsc_hz());
+            // SAFETY: the guest's pvclock page, inside its RAM (checked above).
             unsafe {
                 write_u32(base, 0, 0);
                 write_u32(base, 4, 0);
                 write_u64(base, 8, rdtsc());
                 write_u64(base, 16, 0);
-                write_u32(base, 24, PVCLOCK_MUL);
-                write_u8(base, 28, 0);
+                write_u32(base, 24, mul);
+                write_u8(base, 28, shift as u8);
                 write_u8(base, 29, 1);
                 write_u8(base, 30, 0);
                 write_u8(base, 31, 0);
@@ -3301,10 +3893,10 @@ mod linux {
         }
 
         fn advance(&self, insn_len: u64) {
-            let rip = unsafe { read_u64(self.vmcb, 0x578) };
-            let n_rip = unsafe { read_u64(self.vmcb, 0x0c8) };
+            let rip = self.vmcb_read(0x578);
+            let n_rip = self.vmcb_read(0x0c8);
             let next = if n_rip > rip { n_rip } else { rip + insn_len };
-            unsafe { write_u64(self.vmcb, 0x578, next) };
+            self.vmcb_write(0x578, next);
         }
 
         fn map_fault(&mut self, gpa: u64) -> bool {
@@ -3340,8 +3932,8 @@ mod linux {
         }
 
         fn handle_io(&mut self) {
-            let info1 = unsafe { read_u64(self.vmcb, 0x078) };
-            let next_rip = unsafe { read_u64(self.vmcb, 0x080) };
+            let info1 = self.vmcb_read(0x078);
+            let next_rip = self.vmcb_read(0x080);
             let is_in = info1 & 1 != 0;
             let port = ((info1 >> 16) & 0xffff) as u16;
             self.last_port = port;
@@ -3352,7 +3944,7 @@ mod linux {
             } else {
                 4
             };
-            let rax = unsafe { read_u64(self.vmcb, 0x5f8) };
+            let rax = self.vmcb_read(0x5f8);
             if is_in {
                 self.io_reads += 1;
                 let value = self.pio_in(port, size);
@@ -3361,19 +3953,54 @@ mod linux {
                     2 => 0xffff,
                     _ => 0xffff_ffff,
                 };
-                unsafe { write_u64(self.vmcb, 0x5f8, (rax & !mask) | (value as u64 & mask)) };
+                self.vmcb_write(0x5f8, (rax & !mask) | (value as u64 & mask));
             } else {
                 self.io_writes += 1;
                 self.pio_out(port, rax as u32, size);
             }
-            unsafe { write_u64(self.vmcb, 0x578, next_rip) };
+            self.vmcb_write(0x578, next_rip);
+        }
+
+        /// Follows the guest's console for the milestones of its boot (for
+        /// the boot screen's progress bar).
+        fn watch_boot(&mut self, byte: u8) {
+            if BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed) >= 5 {
+                return;
+            }
+            if byte != 10 {
+                if self.serial_line_len < self.serial_line.len() {
+                    self.serial_line[self.serial_line_len] = byte;
+                    self.serial_line_len += 1;
+                }
+                return;
+            }
+            let line = &self.serial_line[..self.serial_line_len];
+            let has = |marker: &[u8]| line.windows(marker.len()).any(|window| window == marker);
+            let stage = if has(b"AEROS_LINUX_X_OK") {
+                5
+            } else if has(b"AEROS_LINUX_INPUT") {
+                4
+            } else if has(b"AEROS_LINUX_INIT_OK") {
+                3
+            } else if has(b"Freeing unused kernel") {
+                2
+            } else if has(b"Linux version") {
+                1
+            } else {
+                0
+            };
+            BOOT_STAGE.fetch_max(stage, core::sync::atomic::Ordering::Relaxed);
+            self.serial_line_len = 0;
         }
 
         fn pio_out(&mut self, port: u16, value: u32, size: u8) {
             match port {
                 0x3f8 | 0x3f9 if self.uart_lcr & 0x80 != 0 => {}
                 0x3f8 => {
+                    self.watch_boot(value as u8);
                     if self.serial_bytes < MAX_SERIAL {
+                        #[cfg(feature = "screen-log")]
+                        keep_console(&[value as u8]);
                         crate::serial::byte(value as u8);
                         self.serial_bytes += 1;
                     }
@@ -3446,6 +4073,14 @@ mod linux {
                 p if self.net_port_in_range(p) => {
                     self.net_reg_write(p as u32 - self.net_io_base(), value, size)
                 }
+                p if self.p9_port_in_range(p) => {
+                    for i in 0..size as u16 {
+                        self.p9_reg_write_byte(
+                            p - self.p9_io_base() as u16 + i,
+                            (value >> (8 * i)) as u8,
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -3515,6 +4150,14 @@ mod linux {
                 p if self.net_port_in_range(p) => {
                     self.net_reg_read(p as u32 - self.net_io_base(), size)
                 }
+                p if self.p9_port_in_range(p) => {
+                    let mut result = 0u32;
+                    for i in 0..size as u16 {
+                        result |= (self.p9_reg_read_byte(p - self.p9_io_base() as u16 + i) as u32)
+                            << (8 * i);
+                    }
+                    result
+                }
                 0x92 => 0x02,
                 _ => 0xff,
             }
@@ -3537,9 +4180,7 @@ mod linux {
         }
 
         fn virtio_port_in_range(&self, port: u16) -> bool {
-            let base = self.virtio_io_base();
-            let port = port as u32;
-            port >= base && port < base + VIRTIO_IO_SIZE
+            super::port_in_window(port, self.virtio_io_base(), VIRTIO_IO_SIZE)
         }
 
         /// `None` when CONFIG_ADDRESS targets nothing this hypervisor
@@ -3555,7 +4196,7 @@ mod linux {
             let bus = (self.pci_addr >> 16) & 0xff;
             let device = (self.pci_addr >> 11) & 0x1f;
             let function = (self.pci_addr >> 8) & 0x7;
-            if bus != 0 || function != 0 || device > 2 {
+            if bus != 0 || function != 0 || device > 3 {
                 return None;
             }
             Some((device as u8, (self.pci_addr & 0xfc) as u16))
@@ -3571,10 +4212,10 @@ mod linux {
             let lane = port - 0xcfc;
             for i in 0..size as u16 {
                 let byte = (value >> (8 * i)) as u8;
-                if device == 1 {
-                    self.pci_cfg_write_byte(reg + lane + i, byte);
-                } else {
-                    self.net_pci_write_byte(reg + lane + i, byte);
+                match device {
+                    1 => self.pci_cfg_write_byte(reg + lane + i, byte),
+                    2 => self.net_pci_write_byte(reg + lane + i, byte),
+                    _ => self.p9_pci_write_byte(reg + lane + i, byte),
                 }
             }
         }
@@ -3589,7 +4230,8 @@ mod linux {
                 let byte = match device {
                     0 => Self::host_bridge_read_byte(reg + lane + i),
                     1 => self.pci_cfg_read_byte(reg + lane + i),
-                    _ => self.net_pci_read_byte(reg + lane + i),
+                    2 => self.net_pci_read_byte(reg + lane + i),
+                    _ => self.p9_pci_read_byte(reg + lane + i),
                 };
                 result |= (byte as u32) << (8 * i);
             }
@@ -3747,9 +4389,7 @@ mod linux {
         }
 
         fn net_port_in_range(&self, port: u16) -> bool {
-            let base = self.net_io_base();
-            let port = port as u32;
-            port >= base && port < base + VIRTIO_IO_SIZE
+            super::port_in_window(port, self.net_io_base(), VIRTIO_IO_SIZE)
         }
 
         /// PCI header for the virtio-net function: vendor 0x1af4, legacy
@@ -3865,6 +4505,190 @@ mod linux {
             }
         }
 
+        fn p9_io_base(&self) -> u32 {
+            self.p9_bar_raw & !(VIRTIO_IO_SIZE - 1) & !1
+        }
+
+        fn p9_port_in_range(&self, port: u16) -> bool {
+            super::port_in_window(port, self.p9_io_base(), VIRTIO_IO_SIZE)
+        }
+
+        /// Vendor 0x1af4, legacy device 0x1009, subsystem 9 (VIRTIO_ID_9P).
+        fn p9_pci_read_byte(&self, offset: u16) -> u8 {
+            match offset {
+                0 => 0xf4,
+                1 => 0x1a,
+                2 => 0x09,
+                3 => 0x10,
+                4 => self.p9_pci_command as u8,
+                5 => (self.p9_pci_command >> 8) as u8,
+                10 => 0x80,
+                11 => 0x01,
+                16..=19 => {
+                    (((self.p9_bar_raw & !(VIRTIO_IO_SIZE - 1)) | 1) >> (8 * (offset - 16))) as u8
+                }
+                44 => 0xf4,
+                45 => 0x1a,
+                46 => 0x09,
+                60 => P9_IRQ_LINE,
+                61 => 0x01,
+                _ => 0,
+            }
+        }
+
+        fn p9_pci_write_byte(&mut self, offset: u16, value: u8) {
+            match offset {
+                4 => self.p9_pci_command = (self.p9_pci_command & 0xff00) | value as u16,
+                5 => self.p9_pci_command = (self.p9_pci_command & 0x00ff) | ((value as u16) << 8),
+                16..=19 => {
+                    let shift = 8 * (offset - 16) as u32;
+                    self.p9_bar_raw =
+                        (self.p9_bar_raw & !(0xff << shift)) | ((value as u32) << shift);
+                }
+                _ => {}
+            }
+        }
+
+        fn p9_reg_read_byte(&mut self, offset: u16) -> u8 {
+            match offset {
+                0 => 1, // VIRTIO_9P_MOUNT_TAG
+                4..=7 => (self.p9_features >> (8 * (offset - 4))) as u8,
+                8..=11 if self.p9_queue_select == 0 => {
+                    (self.p9_queue_pfn >> (8 * (offset - 8))) as u8
+                }
+                12 if self.p9_queue_select == 0 => P9_QUEUE_SIZE as u8,
+                13 if self.p9_queue_select == 0 => (P9_QUEUE_SIZE >> 8) as u8,
+                14 => self.p9_queue_select as u8,
+                15 => (self.p9_queue_select >> 8) as u8,
+                18 => self.p9_status,
+                19 => core::mem::take(&mut self.p9_isr),
+                20 => P9_TAG.len() as u8,
+                21 => 0,
+                offset if offset >= 22 => P9_TAG.get(offset as usize - 22).copied().unwrap_or(0),
+                _ => 0,
+            }
+        }
+
+        fn p9_reg_write_byte(&mut self, offset: u16, value: u8) {
+            match offset {
+                4..=7 => {
+                    let shift = 8 * (offset - 4) as u32;
+                    self.p9_features =
+                        (self.p9_features & !(0xff << shift)) | ((value as u32) << shift);
+                }
+                8..=11 if self.p9_queue_select == 0 => {
+                    let shift = 8 * (offset - 8) as u32;
+                    self.p9_queue_pfn =
+                        (self.p9_queue_pfn & !(0xff << shift)) | ((value as u32) << shift);
+                }
+                14 => self.p9_queue_select = (self.p9_queue_select & 0xff00) | value as u16,
+                15 => {
+                    self.p9_queue_select = (self.p9_queue_select & 0x00ff) | ((value as u16) << 8)
+                }
+                16 if value == 0 => self.p9_process(),
+                18 => {
+                    self.p9_status = value;
+                    if value == 0 {
+                        self.p9_features = 0;
+                        self.p9_queue_pfn = 0;
+                        self.p9_last_avail = 0;
+                        self.p9_used_idx = 0;
+                        self.p9_isr = 0;
+                        self.p9_irq_pending = false;
+                        crate::ninep::reset();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        /// Answers every posted 9p request: the chain's device-readable
+        /// buffers hold the request, the reply goes into its writable ones.
+        fn p9_process(&mut self) {
+            if self.p9_queue_pfn == 0 {
+                return;
+            }
+            let num = P9_QUEUE_SIZE as u64;
+            let desc = (self.p9_queue_pfn as u64) << 12;
+            let avail = desc + 16 * num;
+            let used = align_up(avail + 2 * (3 + num), PAGE_SIZE);
+            if used + 6 + 8 * num > self.ram_bytes {
+                return;
+            }
+            let avail_idx = self.gread_u16(avail + 2);
+            let mut request = alloc::vec::Vec::new();
+            let mut reply = alloc::vec::Vec::new();
+            let mut writable = alloc::vec::Vec::new();
+            let mut served = 0u64;
+            while self.p9_last_avail != avail_idx && served < num {
+                let head = self
+                    .gread_u16(avail + 4 + 2 * (self.p9_last_avail % P9_QUEUE_SIZE) as u64)
+                    as u64;
+                request.clear();
+                writable.clear();
+                let mut current = head;
+                for _ in 0..num {
+                    if current >= num {
+                        break;
+                    }
+                    let entry = desc + 16 * current;
+                    let (addr, len) = (self.gread_u64(entry), self.gread_u32(entry + 8));
+                    let flags = self.gread_u16(entry + 12);
+                    if flags & 2 != 0 {
+                        writable.push((addr, len));
+                    } else if request.len() + len as usize <= crate::ninep::MAX_MSIZE as usize + 64
+                    {
+                        let start = request.len();
+                        request.resize(start + len as usize, 0);
+                        self.read_guest(addr, &mut request[start..]);
+                    }
+                    if flags & 1 == 0 {
+                        break;
+                    }
+                    current = self.gread_u16(entry + 14) as u64;
+                }
+                crate::ninep::serve(&request, &mut reply);
+                let mut written = 0usize;
+                for &(addr, len) in &writable {
+                    let piece = (len as usize).min(reply.len() - written);
+                    if piece == 0 {
+                        break;
+                    }
+                    self.write_guest(addr, &reply[written..written + piece]);
+                    written += piece;
+                }
+                let slot = (self.p9_used_idx % P9_QUEUE_SIZE) as u64;
+                self.gwrite_u32(used + 4 + 8 * slot, head as u32);
+                self.gwrite_u32(used + 8 + 8 * slot, written as u32);
+                self.p9_used_idx = self.p9_used_idx.wrapping_add(1);
+                self.gwrite_u16(used + 2, self.p9_used_idx);
+                self.p9_last_avail = self.p9_last_avail.wrapping_add(1);
+                served += 1;
+            }
+            if served > 0 {
+                self.p9_isr |= 1;
+                self.p9_irq_pending = true;
+            }
+        }
+
+        fn write_guest(&mut self, gpa: u64, data: &[u8]) {
+            if !self.in_ram(gpa, data.len() as u64) {
+                return;
+            }
+            let mut done = 0usize;
+            while done < data.len() {
+                let at = gpa + done as u64;
+                let piece = ((PAGE_2M - at % PAGE_2M) as usize).min(data.len() - done);
+                let Some(host) = self.backing(at) else {
+                    return;
+                };
+                unsafe {
+                    core::ptr::copy_nonoverlapping(data.as_ptr().add(done), host as *mut u8, piece)
+                };
+                done += piece;
+            }
+        }
+
         /// (descriptor table, avail ring, used ring) guest addresses for
         /// net queue `queue`, once the driver has programmed it.
         fn net_ring(&self, queue: usize) -> Option<(u64, u64, u64)> {
@@ -3927,7 +4751,10 @@ mod linux {
                             remaining -= skip;
                         }
                         let copy = remaining.min(frame.len() - len);
-                        self.read_guest(addr + offset as u64, &mut frame[len..len + copy]);
+                        self.read_guest(
+                            addr.wrapping_add(offset as u64),
+                            &mut frame[len..len + copy],
+                        );
                         len += copy;
                     }
                     if flags & 1 == 0 {
@@ -3993,7 +4820,7 @@ mod linux {
                             } else {
                                 frame[index - NET_HDR_LEN]
                             };
-                            self.gwrite_u8(addr + i as u64, byte);
+                            self.gwrite_u8(addr.wrapping_add(i as u64), byte);
                         }
                         written += count;
                     }
@@ -4032,13 +4859,13 @@ mod linux {
             if host == 0 {
                 let pages = PAGE_2M / PAGE_SIZE;
                 host = take_early().or_else(|| crate::memory::primary_allocate(pages, pages))?;
-                zero_region(host, PAGE_2M);
+                // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+                unsafe { zero_region(host, PAGE_2M) };
                 CHUNKS[index].store(host, Release);
                 let resident = RESIDENT.fetch_add(PAGE_2M, Relaxed) + PAGE_2M;
-                if resident % (128 * MIB) == 0 {
+                if resident.is_multiple_of(128 * MIB) {
                     crate::serial::format(format_args!(
-                        "AEROS_VM_RAM resident_mib={}
-",
+                        "AEROS_VM_RAM resident_mib={}\n",
                         resident / MIB
                     ));
                 }
@@ -4084,11 +4911,18 @@ mod linux {
         }
 
         fn read_guest(&self, gpa: u64, out: &mut [u8]) {
+            // The address is the guest's: out of its memory reads as zeros
+            // (checked first, so `gpa + done` below can't overflow).
+            if !self.in_ram(gpa, out.len() as u64) {
+                out.fill(0);
+                return;
+            }
             let mut done = 0usize;
             while done < out.len() {
                 let at = gpa + done as u64;
                 let piece = ((PAGE_2M - at % PAGE_2M) as usize).min(out.len() - done);
                 match self.resident(at) {
+                    // SAFETY: `host..+piece` lies inside one 2 MiB piece (`piece` stops at its end).
                     Some(host) => unsafe {
                         core::ptr::copy_nonoverlapping(
                             host as *const u8,
@@ -4102,49 +4936,38 @@ mod linux {
             }
         }
 
+        // The guest picks these addresses, unaligned ones included: one that
+        // straddles two 2 MiB pieces must not run off the end of the first
+        // piece's host memory, so every access goes through `read_guest` /
+        // `write_guest`, which split at piece boundaries.
         fn gread_u16(&self, gpa: u64) -> u16 {
-            if !self.in_ram(gpa, 2) {
-                return 0;
-            }
-            self.resident(gpa).map_or(0, |host| read_u16(host, 0))
+            let mut bytes = [0u8; 2];
+            self.read_guest(gpa, &mut bytes);
+            u16::from_le_bytes(bytes)
         }
 
         fn gread_u32(&self, gpa: u64) -> u32 {
-            if !self.in_ram(gpa, 4) {
-                return 0;
-            }
-            self.resident(gpa).map_or(0, |host| read_u32(host, 0))
+            let mut bytes = [0u8; 4];
+            self.read_guest(gpa, &mut bytes);
+            u32::from_le_bytes(bytes)
         }
 
         fn gread_u64(&self, gpa: u64) -> u64 {
-            if !self.in_ram(gpa, 8) {
-                return 0;
-            }
-            self.resident(gpa).map_or(0, |host| unsafe { read_u64(host, 0) })
+            let mut bytes = [0u8; 8];
+            self.read_guest(gpa, &mut bytes);
+            u64::from_le_bytes(bytes)
         }
 
         fn gwrite_u8(&mut self, gpa: u64, value: u8) {
-            if self.in_ram(gpa, 1) {
-                if let Some(host) = self.backing(gpa) {
-                    unsafe { write_u8(host, 0, value) };
-                }
-            }
+            self.write_guest(gpa, &[value]);
         }
 
         fn gwrite_u16(&mut self, gpa: u64, value: u16) {
-            if self.in_ram(gpa, 2) {
-                if let Some(host) = self.backing(gpa) {
-                    unsafe { write_u16(host, 0, value) };
-                }
-            }
+            self.write_guest(gpa, &value.to_le_bytes());
         }
 
         fn gwrite_u32(&mut self, gpa: u64, value: u32) {
-            if self.in_ram(gpa, 4) {
-                if let Some(host) = self.backing(gpa) {
-                    unsafe { write_u32(host, 0, value) };
-                }
-            }
+            self.write_guest(gpa, &value.to_le_bytes());
         }
 
         /// Walks the avail ring for however many new requests are pending
@@ -4238,7 +5061,7 @@ mod linux {
                         return None;
                     }
                     req_type = self.gread_u32(addr);
-                    sector = self.gread_u64(addr + 8);
+                    sector = self.gread_u64(addr.wrapping_add(8));
                 } else if has_next {
                     data_addr = addr;
                     data_len = len;
@@ -4537,7 +5360,7 @@ mod linux {
         }
 
         fn pit_ticks(&self) -> u64 {
-            rdtsc().wrapping_sub(self.pit_start) / TSC_PER_PIT
+            rdtsc().wrapping_sub(self.pit_start) / tsc_per_pit()
         }
 
         fn pit_counter(&self) -> u16 {
@@ -4583,12 +5406,18 @@ mod linux {
     fn copy_guest(ram: u64, src_off: u64, dst_off: u64, len: u64) {
         let mut offset = 0u64;
         while offset + 8 <= len {
+            // SAFETY: the one caller copies the protected-mode kernel from the
+            // staging buffer it was read into to its load address in the VM's
+            // own low RAM; both ranges are `len` bytes of identity-mapped memory.
             let word = unsafe { read_u64(ram, src_off + offset) };
+            // SAFETY: as above.
             unsafe { write_u64(ram, dst_off + offset, word) };
             offset += 8;
         }
         while offset < len {
-            let byte = read_u8(ram, src_off + offset);
+            // SAFETY: as for the words above.
+            let byte = unsafe { read_u8(ram, src_off + offset) };
+            // SAFETY: as above.
             unsafe { write_u8(ram, dst_off + offset, byte) };
             offset += 1;
         }
@@ -4679,6 +5508,26 @@ struct Vm {
 }
 
 impl Vm {
+    /// A 64-bit field of this VM's VMCB (0 past the page).
+    fn vmcb_read(&self, offset: u64) -> u64 {
+        if offset > PAGE_SIZE - 8 {
+            return 0;
+        }
+        // SAFETY: `vmcb` is this VM's own VMCB page (identity-mapped, set
+        // when it was built) and `offset` is inside it.
+        unsafe { read_u64(self.vmcb, offset) }
+    }
+
+    /// Sets a 64-bit field of this VM's VMCB (nothing past the page).
+    fn vmcb_write(&self, offset: u64, value: u64) {
+        if offset > PAGE_SIZE - 8 {
+            return;
+        }
+        // SAFETY: as in `vmcb_read`; the processor reads the VMCB only
+        // during `vmentry`, which isn't running now.
+        unsafe { write_u64(self.vmcb, offset, value) }
+    }
+
     /// Gives the guest's memory and control pages back (the boot checks run
     /// three guests one after another, each needing 32 MiB in one piece).
     fn release(self, frames: &mut FrameAllocator) {
@@ -4704,13 +5553,20 @@ impl Vm {
         let msrpm = frames.allocate_contiguous(MSRPM_PAGES, 1)?.address();
         let guest_ram = frames.allocate_contiguous(GUEST_RAM_PAGES, 512)?.address();
 
-        zero_region(hsave, PAGE_SIZE);
-        zero_region(host_vmcb, PAGE_SIZE);
-        zero_region(vmcb, PAGE_SIZE);
-        zero_region(npt, NPT_PAGES * PAGE_SIZE);
-        zero_region(guest_ram, GUEST_RAM_PAGES * PAGE_SIZE);
-        fill_region(iopm, IOPM_PAGES * PAGE_SIZE, 0xff);
-        fill_region(msrpm, MSRPM_PAGES * PAGE_SIZE, 0xff);
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(hsave, PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(host_vmcb, PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(vmcb, PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(npt, NPT_PAGES * PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { zero_region(guest_ram, GUEST_RAM_PAGES * PAGE_SIZE) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { fill_region(iopm, IOPM_PAGES * PAGE_SIZE, 0xff) };
+        // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+        unsafe { fill_region(msrpm, MSRPM_PAGES * PAGE_SIZE, 0xff) };
 
         build_npt(npt, guest_ram, GUEST_RAM_PAGES * PAGE_SIZE);
         if mode == GuestMode::Long {
@@ -4749,6 +5605,7 @@ impl Vm {
 
     fn load_linux(&mut self, image: &[u8]) -> Option<usize> {
         let pm_offset = load_linux_memory(self.guest_ram, image)?;
+        // SAFETY: fields of this VM's own VMCB.
         unsafe {
             write_u64(self.vmcb, 0x578, LINUX_LOAD + 0x200);
             write_u64(self.vmcb, 0x5d8, LINUX_STACK);
@@ -4760,6 +5617,7 @@ impl Vm {
     fn load_long_guest(&mut self) {
         let (code, written) = long_guest_code();
         for (offset, byte) in code.iter().take(written).enumerate() {
+            // SAFETY: the guest's entry code, a few bytes into its own RAM.
             unsafe {
                 core::ptr::write_volatile(
                     (self.guest_ram + LONG_ENTRY + offset as u64) as usize as *mut u8,
@@ -4772,6 +5630,7 @@ impl Vm {
     fn load_real_guest(&mut self) {
         let (code, written) = real_guest_code();
         for (offset, byte) in code.iter().take(written).enumerate() {
+            // SAFETY: the guest's entry code, a few bytes into its own RAM.
             unsafe {
                 core::ptr::write_volatile(
                     (self.guest_ram + GUEST_ENTRY + offset as u64) as usize as *mut u8,
@@ -4784,9 +5643,10 @@ impl Vm {
     fn run(&mut self) {
         while self.exits < MAX_EXITS {
             let ctx = self.gpr.as_mut_ptr();
+            // SAFETY: this VM's own pages and registers (see `vmentry`).
             unsafe { vmentry(self.vmcb, self.host_vmcb, ctx) };
             self.exits += 1;
-            let exit_code = unsafe { read_u64(self.vmcb, 0x070) };
+            let exit_code = self.vmcb_read(0x070);
             self.last_exit_code = exit_code;
             match exit_code {
                 EXIT_HLT | EXIT_VMMCALL => {
@@ -4807,7 +5667,7 @@ impl Vm {
                     self.skip_instruction(2);
                 }
                 EXIT_NPF => {
-                    let fault = unsafe { read_u64(self.vmcb, 0x080) };
+                    let fault = self.vmcb_read(0x080);
                     crate::serial::format(format_args!(
                         "AEROS_VM_NPF guest_physical={:#x}\n",
                         fault
@@ -4820,19 +5680,19 @@ impl Vm {
     }
 
     fn handle_io(&mut self) -> bool {
-        let info1 = unsafe { read_u64(self.vmcb, 0x078) };
-        let next_rip = unsafe { read_u64(self.vmcb, 0x080) };
+        let info1 = self.vmcb_read(0x078);
+        let next_rip = self.vmcb_read(0x080);
         let is_in = info1 & 1 != 0;
         let port = ((info1 >> 16) & 0xffff) as u16;
-        let rax = unsafe { read_u64(self.vmcb, 0x5f8) };
+        let rax = self.vmcb_read(0x5f8);
         if is_in {
             let value = self.pio_in(port);
-            unsafe { write_u64(self.vmcb, 0x5f8, (rax & !0xff) | value as u64) };
+            self.vmcb_write(0x5f8, (rax & !0xff) | value as u64);
         } else {
             self.pio_out(port, rax as u8);
         }
         let guest_rip = next_rip.saturating_sub(self.guest_cs_base());
-        unsafe { write_u64(self.vmcb, 0x578, guest_rip) };
+        self.vmcb_write(0x578, guest_rip);
         true
     }
 
@@ -4874,12 +5734,12 @@ impl Vm {
     }
 
     fn guest_cs_base(&self) -> u64 {
-        unsafe { read_u64(self.vmcb, 0x410 + 8) }
+        self.vmcb_read(0x410 + 8)
     }
 
     fn skip_instruction(&mut self, length: u64) {
-        let rip = unsafe { read_u64(self.vmcb, 0x578) };
-        unsafe { write_u64(self.vmcb, 0x578, rip + length) };
+        let rip = self.vmcb_read(0x578);
+        self.vmcb_write(0x578, rip + length);
     }
 }
 
@@ -5033,16 +5893,23 @@ pub(crate) fn load_linux_memory(ram: u64, image: &[u8]) -> Option<usize> {
         image[0x1f1] as usize
     };
     let pm_offset = (setup_sects + 1) * 512;
-    if pm_offset >= image.len() {
+    // The kernel proper goes in at `LINUX_LOAD` and must fit the VM's RAM.
+    let room = (GUEST_RAM_PAGES * PAGE_SIZE).saturating_sub(LINUX_LOAD) as usize;
+    if pm_offset >= image.len() || image.len() - pm_offset > room {
         return None;
     }
     for (index, byte) in image[pm_offset..].iter().enumerate() {
+        // SAFETY: inside the VM's own RAM (`ram`, `GUEST_RAM_PAGES` pages):
+        // the image fits above `LINUX_LOAD` (checked at the top).
         unsafe { write_u8(ram, LINUX_LOAD + index as u64, *byte) };
     }
-    zero_region(ram + LINUX_BOOT_PARAMS, PAGE_SIZE);
+    // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
+    unsafe { zero_region(ram + LINUX_BOOT_PARAMS, PAGE_SIZE) };
     for (index, byte) in image.iter().enumerate().take(0x268).skip(0x1f1) {
+        // SAFETY: the boot-parameter page in the VM's own low RAM.
         unsafe { write_u8(ram, LINUX_BOOT_PARAMS + index as u64, *byte) };
     }
+    // SAFETY: as above, plus the command line and stack pages below 1 MiB.
     unsafe {
         write_u8(ram, LINUX_BOOT_PARAMS + 0x210, 0xff);
         write_u8(ram, LINUX_BOOT_PARAMS + 0x211, image[0x211] | 0x81);
@@ -5054,6 +5921,7 @@ pub(crate) fn load_linux_memory(ram: u64, image: &[u8]) -> Option<usize> {
         write_u32(entry, 16, 1);
     }
     for (index, byte) in LINUX_CMDLINE_TEXT.iter().enumerate() {
+        // SAFETY: the command-line page in the VM's own low RAM.
         unsafe { write_u8(ram, LINUX_CMDLINE + index as u64, *byte) };
     }
     build_guest_paging(ram, GUEST_RAM_PAGES * PAGE_SIZE);
@@ -5065,6 +5933,7 @@ fn build_npt(npt: u64, guest_ram: u64, bytes: u64) {
     let pd = pdpt + PAGE_SIZE;
     let flags = 0b111u64;
     let entries = bytes.div_ceil(PAGE_2M).min(512);
+    // SAFETY: `npt` is the VM's own three table pages; at most 512 entries.
     unsafe {
         write_u64(npt, 0, pdpt | flags);
         write_u64(pdpt, 0, pd | flags);
@@ -5081,6 +5950,7 @@ fn build_npt(npt: u64, guest_ram: u64, bytes: u64) {
 pub(crate) fn build_guest_paging(guest_ram: u64, bytes: u64) {
     let flags = 0b11u64;
     let entries = bytes.div_ceil(PAGE_2M).min(512);
+    // SAFETY: the guest's own page tables, at fixed pages in its own RAM.
     unsafe {
         write_u64(guest_ram + LONG_PML4, 0, LONG_PDPT | flags);
         write_u64(guest_ram + LONG_PDPT, 0, LONG_PD | flags);
@@ -5095,6 +5965,8 @@ pub(crate) fn build_guest_paging(guest_ram: u64, bytes: u64) {
 }
 
 fn build_vmcb(vmcb: u64, npt: u64, iopm: u64, msrpm: u64, mode: GuestMode) {
+    // SAFETY: `vmcb` is the VM's own fresh VMCB page; every offset is a
+    // field inside it.
     unsafe {
         write_u32(
             vmcb,
@@ -5155,7 +6027,10 @@ fn build_vmcb(vmcb: u64, npt: u64, iopm: u64, msrpm: u64, mode: GuestMode) {
     }
 }
 
+/// # Safety
+/// `vmcb` is a VMCB page the caller owns; `offset` names a segment field.
 unsafe fn segment(vmcb: u64, offset: u64, selector: u16, attrib: u16, limit: u32, base: u64) {
+    // SAFETY: the caller's.
     unsafe {
         write_u16(vmcb, offset, selector);
         write_u16(vmcb, offset + 2, attrib);
@@ -5164,8 +6039,13 @@ unsafe fn segment(vmcb: u64, offset: u64, selector: u16, attrib: u16, limit: u32
     }
 }
 
+/// # Safety
+/// `vmcb` and `host_vmcb` are this VM's VMCB and host-save pages (EFER.SVME
+/// on, VM_HSAVE_PA set), and `ctx` points at its 14 saved guest registers.
 #[inline(never)]
 unsafe fn vmentry(vmcb: u64, host_vmcb: u64, ctx: *mut u64) {
+    // SAFETY: the caller's; the asm saves and restores every host register
+    // `vmrun` changes.
     unsafe {
         asm!(
             "push rsi",
@@ -5239,59 +6119,95 @@ unsafe fn vmentry(vmcb: u64, host_vmcb: u64, ctx: *mut u64) {
     }
 }
 
-pub(crate) fn zero_region(address: u64, bytes: u64) {
-    fill_u64(address, bytes, 0);
+/// # Safety
+/// `address..+bytes` is identity-mapped memory the caller owns and nothing
+/// else uses meanwhile (the helpers below share this contract).
+pub(crate) unsafe fn zero_region(address: u64, bytes: u64) {
+    // SAFETY: the caller's.
+    unsafe { fill_u64(address, bytes, 0) };
 }
 
-fn fill_region(address: u64, bytes: u64, byte: u8) {
+/// # Safety
+/// As for `zero_region`.
+unsafe fn fill_region(address: u64, bytes: u64, byte: u8) {
     let word = u64::from_ne_bytes([byte; 8]);
-    fill_u64(address, bytes, word);
+    // SAFETY: the caller's.
+    unsafe { fill_u64(address, bytes, word) };
 }
 
-fn fill_u64(address: u64, bytes: u64, value: u64) {
+/// # Safety
+/// As for `zero_region`.
+unsafe fn fill_u64(address: u64, bytes: u64, value: u64) {
     for offset in (0..bytes).step_by(8) {
+        // SAFETY: the caller's.
         unsafe { core::ptr::write_volatile((address + offset) as usize as *mut u64, value) };
     }
 }
 
+/// # Safety
+/// As for `zero_region`, for `base + offset ..+ size_of::<u8>()`.
 unsafe fn write_u8(base: u64, offset: u64, value: u8) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile((base + offset) as usize as *mut u8, value) };
 }
 
+/// # Safety
+/// As for `zero_region`, for `base + offset ..+ size_of::<u16>()`.
 unsafe fn write_u16(base: u64, offset: u64, value: u16) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile((base + offset) as usize as *mut u16, value) };
 }
 
+/// # Safety
+/// As for `zero_region`, for `base + offset ..+ size_of::<u32>()`.
 pub(crate) unsafe fn write_u32(base: u64, offset: u64, value: u32) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile((base + offset) as usize as *mut u32, value) };
 }
 
+/// # Safety
+/// As for `zero_region`, for `base + offset ..+ size_of::<u64>()`.
 pub(crate) unsafe fn write_u64(base: u64, offset: u64, value: u64) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile((base + offset) as usize as *mut u64, value) };
 }
 
+/// # Safety
+/// `base + offset ..+ 8` is identity-mapped memory the caller may read.
 unsafe fn read_u64(base: u64, offset: u64) -> u64 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base + offset) as usize as *const u64) }
 }
 
 #[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
-fn read_u8(base: u64, offset: u64) -> u8 {
+/// # Safety
+/// As for `read_u64`, for `size_of::<u8>()` bytes.
+unsafe fn read_u8(base: u64, offset: u64) -> u8 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base + offset) as usize as *const u8) }
 }
 
 #[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
-fn read_u16(base: u64, offset: u64) -> u16 {
+/// # Safety
+/// As for `read_u64`, for `size_of::<u16>()` bytes.
+unsafe fn read_u16(base: u64, offset: u64) -> u16 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base + offset) as usize as *const u16) }
 }
 
 #[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
-fn read_u32(base: u64, offset: u64) -> u32 {
+/// # Safety
+/// As for `read_u64`, for `size_of::<u32>()` bytes.
+unsafe fn read_u32(base: u64, offset: u64) -> u32 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base + offset) as usize as *const u32) }
 }
 
 pub(crate) fn read_msr(register: u32) -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: callers name MSRs this processor has (checked by CPUID first
+    // for the SVM ones).
     unsafe {
         asm!(
             "rdmsr",
@@ -5304,7 +6220,10 @@ pub(crate) fn read_msr(register: u32) -> u64 {
     low as u64 | (high as u64) << 32
 }
 
+/// # Safety
+/// The caller knows what the new value of `register` does.
 pub(crate) unsafe fn write_msr(register: u32, value: u64) {
+    // SAFETY: the caller's.
     unsafe {
         asm!(
             "wrmsr",

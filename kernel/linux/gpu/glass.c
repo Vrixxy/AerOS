@@ -41,24 +41,50 @@ static inline i32 min_i(i32 a, i32 b) { return a < b ? a : b; }
 static inline i32 max_i(i32 a, i32 b) { return a > b ? a : b; }
 static inline i32 clamp_i(i32 v, i32 lo, i32 hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-/* Box blur as a sliding window: each thread walks BLUR_SPAN pixels of one row
- * (hblur) or column (vblur), so a pixel costs a few loads whatever the radius.
- * Same sums and divisions as the CPU's horizontal_blur/vertical_blur. */
+/* Box blur as a sliding window: each thread walks BLUR_SPAN pixels of one
+ * column (vblur), so a pixel costs a few loads whatever the radius. Same sums
+ * and divisions as the CPU's horizontal_blur/vertical_blur. */
 #define BLUR_SPAN 64
+
+/* hblur: one 64-thread group per HBLUR_TILE pixels of a row. The row piece is
+ * read into LDS side by side (a thread per pixel, so reads coalesce), then
+ * each thread slides over HBLUR_RUN pixels of it; walking the row directly
+ * put every thread on its own cache line and was 12x slower than vblur. */
+#define HBLUR_RUN 8
+#define HBLUR_TILE (64 * HBLUR_RUN)
+#define HBLUR_MAX_RADIUS 64
+#define HBLUR_SPAN (HBLUR_TILE + 2 * HBLUR_MAX_RADIUS)
+#define HBLUR_SLOT(t) ((t) + ((t) >> 3))
+
+static __attribute__((address_space(3), loader_uninitialized)) u32 hblur_row[HBLUR_SLOT(HBLUR_SPAN)];
 
 __attribute__((amdgpu_kernel)) void hblur(const struct glass_args a)
 {
-	u32 spans = (u32)(a.width + BLUR_SPAN - 1) / BLUR_SPAN;
-	u32 i = thread_id();
-	if (i >= spans * (u32)a.height)
-		return;
-	i32 y = i / spans, from = (i32)(i % spans) * BLUR_SPAN, to = min_i(from + BLUR_SPAN, a.width);
+	u32 tiles = (u32)(a.width + HBLUR_TILE - 1) / HBLUR_TILE;
+	u32 group = __builtin_amdgcn_workgroup_id_x(), lane = __builtin_amdgcn_workitem_id_x();
+	i32 y = group / tiles, base = (i32)(group % tiles) * HBLUR_TILE - a.radius;
 	const u32 *row = a.in + y * a.width;
+	u32 piece[HBLUR_SPAN / 64];
+
+	/* Pixels past the row's ends are loaded clamped and never read. */
+#pragma unroll
+	for (i32 m = 0; m < HBLUR_SPAN / 64; m++)
+		piece[m] = row[clamp_i(base + (i32)lane + 64 * m, 0, a.width - 1)];
+#pragma unroll
+	for (i32 m = 0; m < HBLUR_SPAN / 64; m++)
+		hblur_row[HBLUR_SLOT((i32)lane + 64 * m)] = piece[m];
+	__builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+	__builtin_amdgcn_s_barrier();
+	__builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+
+	i32 from = base + a.radius + (i32)lane * HBLUR_RUN, to = min_i(from + HBLUR_RUN, a.width);
+	if (y >= a.height || from >= to)
+		return;
 	u32 *out = a.out + y * a.width;
 	i32 start = max_i(from - a.radius, 0), end = min_i(from + a.radius, a.width - 1);
 	u32 r = 0, g = 0, b = 0;
 	for (i32 k = start; k <= end; k++) {
-		u32 p = row[k];
+		u32 p = hblur_row[HBLUR_SLOT(k - base)];
 		r += p >> 16 & 255;
 		g += p >> 8 & 255;
 		b += p & 255;
@@ -66,14 +92,18 @@ __attribute__((amdgpu_kernel)) void hblur(const struct glass_args a)
 	for (i32 x = from; x < to; x++) {
 		u32 n = end - start + 1;
 		out[x] = (r / n) << 16 | (g / n) << 8 | (b / n);
+		if (x + 1 == to)
+			break;
 		if (x + 1 - a.radius > start) {
-			u32 p = row[start++];
+			i32 t = start++ - base;
+			u32 p = hblur_row[HBLUR_SLOT(t)];
 			r -= p >> 16 & 255;
 			g -= p >> 8 & 255;
 			b -= p & 255;
 		}
 		if (x + 1 + a.radius <= a.width - 1) {
-			u32 p = row[++end];
+			i32 t = ++end - base;
+			u32 p = hblur_row[HBLUR_SLOT(t)];
 			r += p >> 16 & 255;
 			g += p >> 8 & 255;
 			b += p & 255;

@@ -123,6 +123,10 @@ pub(super) fn add_watch(slot: usize, path: &str, mask: u32) -> Result<i32, u64> 
         .max()
         .unwrap_or(0)
         + 1;
+    let free = table.iter().filter(|watch| !watch.used).count();
+    if !super::may_take_shared(free, 8) {
+        return Err(28);
+    }
     let Some(entry) = table.iter_mut().find(|watch| !watch.used) else {
         return Err(28);
     };

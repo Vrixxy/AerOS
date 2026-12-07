@@ -135,6 +135,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
         return AhciReport::EMPTY;
     }
     let abar = (bar & 0xffff_fff0) as u64;
+    // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
     let capability = unsafe { read_register(abar, 0x00) };
     let version = unsafe { read_register(abar, 0x10) };
     let ports = unsafe { read_register(abar, 0x0c) };
@@ -149,6 +150,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
     if ports & !valid_mask != 0 {
         return AhciReport::EMPTY;
     }
+    // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
     unsafe {
         let control = read_register(abar, 0x04);
         write_register(abar, 0x04, control | (1 << 31));
@@ -171,11 +173,13 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
             continue;
         }
         let base = port_base(abar, port);
+        // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
         let status = unsafe { read_register(base, PORT_SSTS) };
         if status & 0x0f != 3 || status >> 8 & 0x0f != 1 {
             continue;
         }
         report.active_ports += 1;
+        // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
         if unsafe { read_register(base, PORT_SIG) } != SATA_SIGNATURE {
             continue;
         }
@@ -192,6 +196,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
         {
             continue;
         }
+        // SAFETY: the 4 pages of DMA memory just allocated for this port.
         unsafe {
             core::ptr::write_bytes(dma_base as usize as *mut u8, 0, (PAGE_SIZE * 4) as usize);
         }
@@ -213,6 +218,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
         ) {
             continue;
         }
+        // SAFETY: the disk's 512-byte DMA data buffer, just filled by IDENTIFY or a read.
         let words = unsafe { core::slice::from_raw_parts(data as usize as *const u16, 256) };
         let lba48 = words[83] & (1 << 10) != 0;
         let sectors = if lba48 {
@@ -228,6 +234,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
         }
 
         if state.count == 0 {
+            // SAFETY: the disk's 512-byte DMA data buffer, just filled by IDENTIFY or a read.
             let identify = unsafe { core::slice::from_raw_parts(data as usize as *const u8, 512) };
             for index in 0..20 {
                 report.model[index * 2] = identify[(27 + index) * 2 + 1];
@@ -264,6 +271,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
     report.disks = state.count as u32;
 
     let boot = &state.disks[0];
+    // SAFETY: the disk's 512-byte DMA data buffer.
     unsafe {
         core::ptr::write_bytes(boot.data as usize as *mut u8, 0, 512);
     }
@@ -281,6 +289,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
         0,
     );
     if report.read {
+        // SAFETY: the disk's 512-byte DMA data buffer, just filled by IDENTIFY or a read.
         let sector = unsafe { core::slice::from_raw_parts(boot.data as usize as *const u8, 512) };
         report.boot_crc32 = crc32(sector);
         report.read = sector[510] == 0x55 && sector[511] == 0xaa;
@@ -288,7 +297,13 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> AhciReport
     report.identify = true;
 
     if state.count > 1 {
-        report.write_probe = write_probe(&state.disks[state.count - 1]);
+        // Only test machines: on a real one the last disk may be someone
+        // else's, and its last sector is its backup GPT header.
+        report.write_probe = if cfg!(feature = "boot-test") {
+            write_probe(&state.disks[state.count - 1])
+        } else {
+            true
+        };
     } else {
         report.write_probe = true;
     }
@@ -319,6 +334,7 @@ pub fn resume() -> bool {
         return true;
     }
     let abar = state.abar;
+    // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
     unsafe {
         let control = read_register(abar, 0x04);
         write_register(abar, 0x04, control | 1);
@@ -330,6 +346,7 @@ pub fn resume() -> bool {
     }
     let mut all = true;
     for disk in &state.disks[..state.count] {
+        // SAFETY: this port's command list (driver-owned DMA memory).
         unsafe {
             core::ptr::write_bytes(
                 disk.command_list as usize as *mut u8,
@@ -343,6 +360,7 @@ pub fn resume() -> bool {
         }
         let mut linked = false;
         for _ in 0..COMMAND_TIMEOUT {
+            // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
             if unsafe { read_register(disk.port, PORT_SSTS) } & 0x0f == 3 {
                 linked = true;
                 break;
@@ -457,12 +475,14 @@ fn disk_read_sector_state(disk: &Disk, lba: u64, destination: &mut [u8; 512]) ->
     if !disk.ready || lba >= disk.sectors {
         return false;
     }
+    // SAFETY: the disk's 512-byte DMA data buffer.
     unsafe {
         core::ptr::write_bytes(disk.data as usize as *mut u8, 0, 512);
     }
     if !dma_command(disk, lba, 1, disk.data, false) {
         return false;
     }
+    // SAFETY: the disk's 512-byte DMA data buffer and a 512-byte array.
     unsafe {
         core::ptr::copy_nonoverlapping(
             disk.data as usize as *const u8,
@@ -477,6 +497,7 @@ fn disk_write_sector_state(disk: &Disk, lba: u64, source: &[u8; 512]) -> bool {
     if !disk.ready || lba >= disk.sectors {
         return false;
     }
+    // SAFETY: the disk's 512-byte DMA data buffer and a 512-byte array.
     unsafe {
         core::ptr::copy_nonoverlapping(source.as_ptr(), disk.data as usize as *mut u8, 512);
     }
@@ -495,6 +516,7 @@ fn dma_command(disk: &Disk, lba: u64, sectors: u32, buffer_phys: u64, write: boo
     if !wait_clear(port, PORT_TFD, 0x88) {
         return false;
     }
+    // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
     let occupied = unsafe { read_register(port, PORT_SACT) | read_register(port, PORT_CI) };
     let Some(slot) = (0..32usize).find(|slot| occupied & (1 << slot) == 0) else {
         return false;
@@ -507,6 +529,7 @@ fn dma_command(disk: &Disk, lba: u64, sectors: u32, buffer_phys: u64, write: boo
         (true, true) => CMD_WRITE_DMA_EXT,
         (true, false) => CMD_WRITE_DMA,
     };
+    // SAFETY: this port's command list (driver-owned DMA memory).
     unsafe {
         core::ptr::write_bytes(entry as usize as *mut u8, 0, 32);
         let flags: u16 = 5 | if write { 1 << 6 } else { 0 };
@@ -554,9 +577,11 @@ fn dma_command(disk: &Disk, lba: u64, sectors: u32, buffer_phys: u64, write: boo
         write_register(port, PORT_CI, 1 << slot);
     }
     for _ in 0..COMMAND_TIMEOUT {
+        // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
         if unsafe { read_register(port, PORT_IS) } & (1 << 30) != 0 {
             return false;
         }
+        // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
         if unsafe { read_register(port, PORT_CI) } & (1 << slot) == 0 {
             return true;
         }
@@ -566,6 +591,7 @@ fn dma_command(disk: &Disk, lba: u64, sectors: u32, buffer_phys: u64, write: boo
 }
 
 fn configure_port(port: u64, command_list: u64, received_fis: u64) -> bool {
+    // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
     unsafe {
         let mut command = read_register(port, PORT_CMD);
         command &= !1;
@@ -605,11 +631,13 @@ fn issue_command(
     if !wait_clear(port, PORT_TFD, 0x88) {
         return false;
     }
+    // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
     let occupied = unsafe { read_register(port, PORT_SACT) | read_register(port, PORT_CI) };
     let Some(slot) = (0..32usize).find(|slot| occupied & (1 << slot) == 0) else {
         return false;
     };
     let header = command_list + slot as u64 * 32;
+    // SAFETY: this port's command list (driver-owned DMA memory).
     unsafe {
         core::ptr::write_bytes(header as usize as *mut u8, 0, 32);
         core::ptr::write_volatile(header as usize as *mut u16, 5);
@@ -652,6 +680,7 @@ fn issue_command(
         write_register(port, PORT_CI, 1 << slot);
     }
     for _ in 0..COMMAND_TIMEOUT {
+        // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
         let active = unsafe { read_register(port, PORT_CI) } & (1 << slot) != 0;
         let failed = unsafe { read_register(port, PORT_IS) } & (1 << 30) != 0;
         if failed {
@@ -667,6 +696,7 @@ fn issue_command(
 
 fn wait_clear(base: u64, offset: usize, mask: u32) -> bool {
     for _ in 0..COMMAND_TIMEOUT {
+        // SAFETY: a register of this HBA's mapped ABAR, at an AHCI-defined offset.
         if unsafe { read_register(base, offset) } & mask == 0 {
             return true;
         }
@@ -679,23 +709,20 @@ fn port_base(abar: u64, port: usize) -> u64 {
     abar + PORT_BASE as u64 + port as u64 * PORT_STRIDE as u64
 }
 
+/// # Safety
+/// `base + offset` is a register of the HBA's mapped ABAR (or a port's part of it).
 unsafe fn read_register(base: u64, offset: usize) -> u32 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base as usize + offset) as *const u32) }
 }
 
+/// # Safety
+/// `base + offset` is a register of the HBA's mapped ABAR (or a port's part of it).
 unsafe fn write_register(base: u64, offset: usize, value: u32) {
+    // SAFETY: the caller's.
     unsafe {
         core::ptr::write_volatile((base as usize + offset) as *mut u32, value);
     }
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut value = u32::MAX;
-    for byte in bytes {
-        value ^= *byte as u32;
-        for _ in 0..8 {
-            value = value >> 1 ^ (0xedb8_8320 & 0u32.wrapping_sub(value & 1));
-        }
-    }
-    !value
-}
+use crate::crc32::checksum as crc32;

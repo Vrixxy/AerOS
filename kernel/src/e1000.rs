@@ -148,6 +148,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
         return NetworkReport::EMPTY;
     }
     let mmio = (device.bars[0] & 0xffff_fff0) as u64;
+    // SAFETY: a register of this card's mapped window.
     let address_low = unsafe { read_register(mmio, RAL) };
     let address_high = unsafe { read_register(mmio, RAH) };
     let mac = [
@@ -172,6 +173,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
     let receive_ring = descriptor_page + 1024;
     let receive_buffers = descriptor_page + PAGE_SIZE;
     let transmit_buffer = descriptor_page + PAGE_SIZE * 5;
+    // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
     unsafe {
         core::ptr::write_bytes(
             descriptor_page as usize as *mut u8,
@@ -188,6 +190,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
             errors: 0,
             special: 0,
         };
+        // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
         unsafe {
             core::ptr::write_volatile(
                 (receive_ring as usize as *mut ReceiveDescriptor).add(index),
@@ -195,6 +198,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
             );
         }
     }
+    // SAFETY: a register of this card's mapped window.
     let status = unsafe { read_register(mmio, STATUS) };
     let link = status & 2 != 0;
     let full_duplex = status & 1 != 0;
@@ -204,6 +208,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
         2 | 3 => 1000,
         _ => 0,
     };
+    // SAFETY: this card's registers and the rings just allocated.
     unsafe { program(mmio, transmit_ring, receive_ring) };
     let frame = unsafe { core::slice::from_raw_parts_mut(transmit_buffer as usize as *mut u8, 60) };
     frame[..6].fill(0xff);
@@ -228,15 +233,18 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
         checksum_start: 0,
         special: 0,
     };
+    // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
     unsafe {
         core::ptr::write_volatile(transmit_ring as usize as *mut TransmitDescriptor, transmit);
     }
     compiler_fence(Ordering::SeqCst);
+    // SAFETY: a register of this card's mapped window.
     unsafe {
         write_register(mmio, TDT, 1);
     }
     let mut tx = false;
     for _ in 0..WAIT_LIMIT {
+        // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
         let descriptor = unsafe {
             core::ptr::read_volatile(transmit_ring as usize as *const TransmitDescriptor)
         };
@@ -252,11 +260,14 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
     let mut gateway_mac = [0u8; 6];
     for _ in 0..WAIT_LIMIT {
         let descriptor =
+            // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
             unsafe { core::ptr::read_volatile(receive_ring as usize as *const ReceiveDescriptor) };
         if descriptor.status & 1 != 0 {
-            rx = descriptor.errors == 0 && descriptor.length >= 42;
+            rx = descriptor.errors == 0
+                && (42..=BUFFER_SIZE).contains(&(descriptor.length as usize));
             rx_bytes = descriptor.length;
             if rx {
+                // SAFETY: a 2 KiB DMA buffer of this card; the length is at most `BUFFER_SIZE` (checked above).
                 let packet = unsafe {
                     core::slice::from_raw_parts(
                         receive_buffers as usize as *const u8,
@@ -277,6 +288,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
     }
     let verified = link && tx && rx && arp_reply;
     if verified {
+        // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
         unsafe {
             (*(receive_ring as usize as *mut ReceiveDescriptor)).status = 0;
             compiler_fence(Ordering::SeqCst);
@@ -315,7 +327,10 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NetworkRep
 }
 
 /// Masks interrupts and loads the ring registers, receiver and transmitter.
+/// # Safety
+/// `mmio` is this card's mapped register window and the rings are its DMA memory.
 unsafe fn program(mmio: u64, transmit_ring: u64, receive_ring: u64) {
+    // SAFETY: the caller's.
     unsafe {
         write_register(mmio, IMC, u32::MAX);
         let _ = read_register(mmio, ICR);
@@ -355,6 +370,7 @@ pub fn resume() -> bool {
         return true;
     }
     let mmio = network.mmio;
+    // SAFETY: a register of this card's mapped window.
     unsafe {
         let control = read_register(mmio, CTRL);
         write_register(mmio, CTRL, control | (1 << 26));
@@ -407,6 +423,7 @@ pub fn transmit(packet: &[u8]) -> bool {
     }
     let index = network.transmit_tail;
     let descriptor_address = network.transmit_ring + index as u64 * 16;
+    // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
     let previous = unsafe {
         core::ptr::read_volatile(descriptor_address as usize as *const TransmitDescriptor)
     };
@@ -414,6 +431,7 @@ pub fn transmit(packet: &[u8]) -> bool {
         return false;
     }
     let buffer = network.transmit_buffers + (index * BUFFER_SIZE) as u64;
+    // SAFETY: the 2 KiB transmit buffer of slot `index`; `packet` is at most 1514 bytes (checked above).
     unsafe {
         core::ptr::copy_nonoverlapping(packet.as_ptr(), buffer as usize as *mut u8, packet.len());
         if packet.len() < 60 {
@@ -433,6 +451,7 @@ pub fn transmit(packet: &[u8]) -> bool {
         checksum_start: 0,
         special: 0,
     };
+    // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
     unsafe {
         core::ptr::write_volatile(
             descriptor_address as usize as *mut TransmitDescriptor,
@@ -441,10 +460,12 @@ pub fn transmit(packet: &[u8]) -> bool {
     }
     compiler_fence(Ordering::SeqCst);
     network.transmit_tail = (index + 1) % DESCRIPTORS;
+    // SAFETY: a register of this card's mapped window.
     unsafe {
         write_register(network.mmio, TDT, network.transmit_tail as u32);
     }
     for _ in 0..WAIT_LIMIT {
+        // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
         let observed = unsafe {
             core::ptr::read_volatile(descriptor_address as usize as *const TransmitDescriptor)
         };
@@ -474,6 +495,7 @@ pub fn try_receive(destination: &mut [u8]) -> Option<usize> {
     }
     let index = network.receive_head;
     let descriptor_address = network.receive_ring + index as u64 * 16;
+    // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
     let descriptor = unsafe {
         core::ptr::read_volatile(descriptor_address as usize as *const ReceiveDescriptor)
     };
@@ -481,9 +503,10 @@ pub fn try_receive(destination: &mut [u8]) -> Option<usize> {
         return None;
     }
     let count = descriptor.length as usize;
-    let usable = descriptor.errors == 0 && count <= destination.len();
+    let usable = descriptor.errors == 0 && count <= destination.len() && count <= BUFFER_SIZE;
     if usable {
         let buffer = network.receive_buffers + (index * BUFFER_SIZE) as u64;
+        // SAFETY: a 2 KiB DMA buffer of this card; the length is at most `BUFFER_SIZE` (checked above).
         unsafe {
             core::ptr::copy_nonoverlapping(
                 buffer as usize as *const u8,
@@ -493,10 +516,12 @@ pub fn try_receive(destination: &mut [u8]) -> Option<usize> {
         }
     }
     // Consume the descriptor either way so a bad frame can't wedge the ring.
+    // SAFETY: a descriptor or buffer of this card's DMA rings (driver-owned memory), at an index below `DESCRIPTORS`.
     unsafe {
         (*(descriptor_address as usize as *mut ReceiveDescriptor)).status = 0;
     }
     compiler_fence(Ordering::SeqCst);
+    // SAFETY: a register of this card's mapped window.
     unsafe {
         write_register(network.mmio, RDT, index as u32);
     }
@@ -504,39 +529,58 @@ pub fn try_receive(destination: &mut [u8]) -> Option<usize> {
     usable.then_some(count)
 }
 
-pub fn receive(destination: &mut [u8]) -> Option<usize> {
+/// A frame the card marks as bad is passed over: `receive` moves past it
+/// instead of stopping at it for good. Skipped (true) when the card isn't
+/// the one in use or a real frame is waiting.
+#[cfg(feature = "boot-test")]
+pub fn bad_frame_self_test() -> bool {
+    let (index, address) = {
+        let network = NETWORK.lock();
+        if !network.ready {
+            return true;
+        }
+        (
+            network.receive_head,
+            network.receive_ring + network.receive_head as u64 * 16,
+        )
+    };
+    // SAFETY: the descriptor at the software head of this card's receive
+    // ring (driver-owned DMA memory).
+    let current = unsafe { core::ptr::read_volatile(address as usize as *const ReceiveDescriptor) };
+    if current.status & 1 != 0 {
+        return true;
+    }
+    let bad = ReceiveDescriptor {
+        length: 64,
+        status: 1,
+        errors: 1,
+        ..current
+    };
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(address as usize as *mut ReceiveDescriptor, bad) };
+    let mut buffer = [0u8; BUFFER_SIZE];
+    let _ = receive(&mut buffer);
     let mut network = NETWORK.lock();
-    if !network.ready {
+    let moved = network.receive_head != index;
+    // The planted descriptor was never the card's: its next slot is still
+    // `index`, so the ring goes back to how it was (else the card would own
+    // no free slot and stop receiving).
+    network.receive_head = index;
+    let tail = (index + DESCRIPTORS - 1) % DESCRIPTORS;
+    // SAFETY: a register of this card's mapped window.
+    unsafe { write_register(network.mmio, RDT, tail as u32) };
+    moved
+}
+
+pub fn receive(destination: &mut [u8]) -> Option<usize> {
+    if !NETWORK.lock().ready {
         return None;
     }
-    let index = network.receive_head;
-    let descriptor_address = network.receive_ring + index as u64 * 16;
     for _ in 0..WAIT_LIMIT {
-        let descriptor = unsafe {
-            core::ptr::read_volatile(descriptor_address as usize as *const ReceiveDescriptor)
-        };
-        if descriptor.status & 1 != 0 {
-            if descriptor.errors != 0
-                || descriptor.length as usize > destination.len()
-                || descriptor.length as usize > BUFFER_SIZE
-            {
-                return None;
-            }
-            let count = descriptor.length as usize;
-            let buffer = network.receive_buffers + (index * BUFFER_SIZE) as u64;
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    buffer as usize as *const u8,
-                    destination.as_mut_ptr(),
-                    count,
-                );
-                (*(descriptor_address as usize as *mut ReceiveDescriptor)).status = 0;
-            }
-            compiler_fence(Ordering::SeqCst);
-            unsafe {
-                write_register(network.mmio, RDT, index as u32);
-            }
-            network.receive_head = (index + 1) % DESCRIPTORS;
+        // `try_receive` consumes a bad frame (errors, too long) and moves on;
+        // stopping at it would leave it at the head and block every later
+        // receive (rule 10).
+        if let Some(count) = try_receive(destination) {
             return Some(count);
         }
         spin_loop();
@@ -544,11 +588,17 @@ pub fn receive(destination: &mut [u8]) -> Option<usize> {
     None
 }
 
+/// # Safety
+/// `mmio` is this card's mapped register window; `offset` an e1000 register.
 unsafe fn read_register(base: u64, offset: usize) -> u32 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base as usize + offset) as *const u32) }
 }
 
+/// # Safety
+/// `mmio` is this card's mapped register window; `offset` an e1000 register.
 unsafe fn write_register(base: u64, offset: usize, value: u32) {
+    // SAFETY: the caller's.
     unsafe {
         core::ptr::write_volatile((base as usize + offset) as *mut u32, value);
     }

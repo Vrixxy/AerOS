@@ -1,27 +1,39 @@
 //! Writes a disk image (.img, .iso) from Files onto a USB drive, the way
-//! Rufus or Etcher do: opening the image asks first, opening it again within
-//! a few seconds erases the drive and writes it, a slice per desktop frame.
+//! Rufus or Etcher do: opening the image shows a card naming the drive that
+//! will be erased, and only its Erase button writes, a slice per desktop
+//! frame. Swapping the drive in between, or while writing, stops it.
 
 use super::*;
 use crate::block::Disk;
 
 const CHUNK: usize = 256 * 1024;
-const CONFIRM_NS: u64 = 8_000_000_000;
 
 struct Job {
     descriptor: u32,
     total: u64,
     done: u64,
     shown_percent: u64,
+    /// The drive's size when the user said yes: a different drive stops it.
+    sectors: u64,
+}
+
+/// What the confirmation card asks about.
+#[derive(Clone, Copy)]
+pub(super) struct UsbConfirm {
+    path: shell::Text<256>,
+    name: shell::Text<64>,
+    drive: shell::Text<64>,
+    sectors: u64,
+    bytes: u64,
 }
 
 static JOB: crate::sync::TicketLock<Option<Job>> = crate::sync::TicketLock::new(None);
-static CONFIRM: crate::sync::TicketLock<(u64, u64)> = crate::sync::TicketLock::new((0, 0));
 static BUFFER: crate::sync::TicketLock<[u8; CHUNK]> = crate::sync::TicketLock::new([0; CHUNK]);
 
 pub(super) fn is_image(name: &str) -> bool {
     let lower = |suffix: &str| {
-        name.len() > suffix.len() && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+        name.len() > suffix.len()
+            && name.as_bytes()[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
     };
     lower(".img") || lower(".iso") || lower(".raw")
 }
@@ -61,6 +73,57 @@ pub(super) fn writing() -> bool {
     JOB.lock().is_some()
 }
 
+/// The USB drive as the user knows it: its volume name and size.
+fn drive_description(sectors: u64, out: &mut shell::Text<64>) {
+    let device = crate::datafs::device_name(Disk::Usb);
+    let label = (0..16).find_map(|index| {
+        let info = crate::datafs::mount_info(index)?;
+        (info.device == device).then_some(info)
+    });
+    let mut size = ClockBuffer56::new();
+    drive_size(sectors * 512, &mut size);
+    match label {
+        Some(info) => {
+            let path = core::str::from_utf8(&info.path[..info.path_len]).unwrap_or("");
+            let name = path.strip_prefix("/media/").unwrap_or("USB drive");
+            let _ = write!(out, "\"{name}\" ({})", size.as_str());
+        }
+        None => {
+            let _ = write!(out, "The {} USB drive", size.as_str());
+        }
+    }
+}
+
+pub(super) fn draw_confirm(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    confirm: &UsbConfirm,
+    focus: u8,
+) {
+    let mut first: shell::Text<96> = shell::Text::new();
+    let _ = write!(first, "{} will be erased", confirm.drive.as_str());
+    let mut second: shell::Text<96> = shell::Text::new();
+    let _ = write!(second, "and {} written onto it.", confirm.name.as_str());
+    let mut size = ClockBuffer56::new();
+    drive_size(confirm.bytes, &mut size);
+    let mut third: shell::Text<96> = shell::Text::new();
+    let _ = write!(
+        third,
+        "Everything on it now is lost. Image: {}",
+        size.as_str()
+    );
+    super::flow::draw_card(
+        painter,
+        layout,
+        font,
+        "Erase the USB drive?",
+        &[first.as_str(), second.as_str(), third.as_str()],
+        "Erase",
+        focus,
+    );
+}
+
 impl DesktopState {
     /// Called when Files opens `name`; true when it was a disk image and this
     /// took care of it.
@@ -95,39 +158,86 @@ impl DesktopState {
             self.files_set_status("This image is bigger than the USB drive.");
             return true;
         }
-        let now = crate::time::monotonic_nanoseconds();
-        let key = text_hash(path.as_str());
-        let (asked, until) = *CONFIRM.lock();
-        if asked != key || now > until {
-            *CONFIRM.lock() = (key, now + CONFIRM_NS);
-            let mut size = ClockBuffer56::new();
-            drive_size(capacity, &mut size);
-            let mut message: shell::Text<128> = shell::Text::new();
-            let _ = message.push_str_checked("Open again to ERASE the ");
-            let _ = message.push_str_checked(size.as_str());
-            let _ = message.push_str_checked(" USB drive");
-            self.files_set_status(message.as_str());
-            return true;
+        let mut confirm = UsbConfirm {
+            path,
+            name: shell::Text::new(),
+            drive: shell::Text::new(),
+            sectors,
+            bytes: metadata.size,
+        };
+        let _ = confirm.name.push_str_checked(&name[..name.len().min(60)]);
+        drive_description(sectors, &mut confirm.drive);
+        self.usb_confirm = Some(confirm);
+        self.usb_confirm_focus = 0;
+        true
+    }
+
+    pub(super) fn usb_confirm_key(&mut self, key: DesktopKey) -> DesktopAction {
+        match key {
+            DesktopKey::Escape => self.usb_confirm = None,
+            DesktopKey::Left | DesktopKey::Right | DesktopKey::Tab => self.usb_confirm_focus ^= 1,
+            DesktopKey::Activate => {
+                if self.usb_confirm_focus == 1 {
+                    self.usb_start_write();
+                } else {
+                    self.usb_confirm = None;
+                }
+            }
+            _ => return DesktopAction::Idle,
         }
-        *CONFIRM.lock() = (0, 0);
+        DesktopAction::Redraw
+    }
+
+    pub(super) fn usb_confirm_click(&mut self, point: Point) -> DesktopAction {
+        if super::flow::RESET_OK.contains(point) {
+            self.usb_start_write();
+        } else if super::flow::RESET_CANCEL.contains(point)
+            || !super::flow::reset_card().contains(point)
+        {
+            self.usb_confirm = None;
+        }
+        DesktopAction::Redraw
+    }
+
+    /// The user pressed Erase: the drive must still be the one shown.
+    fn usb_start_write(&mut self) {
+        let Some(confirm) = self.usb_confirm.take() else {
+            return;
+        };
+        let path = confirm.path;
+        let Ok(metadata) = vfs::metadata(path.as_str()) else {
+            self.files_set_status("Could not read this image.");
+            return;
+        };
+        if Disk::Usb.sectors() != confirm.sectors || writing() {
+            self.files_set_status("The USB drive changed. Open the image again to choose.");
+            return;
+        }
         if !release_usb() {
             self.files_set_status("Close the files open on the USB drive first.");
-            return true;
+            return;
         }
         let Ok(descriptor) = vfs::open_file(path.as_str(), false, false, false, 0, false) else {
             self.files_set_status("Could not read this image.");
-            return true;
+            return;
         };
         *JOB.lock() = Some(Job {
             descriptor,
             total: metadata.size,
             done: 0,
             shown_percent: u64::MAX,
+            sectors: confirm.sectors,
         });
-        crate::serial::format(format_args!("AEROS_USB_WRITE start bytes={}\n", metadata.size));
-        crate::notify::push(1, "Writing to the USB drive", "Don't unplug it until AerOS says it's done.");
+        crate::serial::format(format_args!(
+            "AEROS_USB_WRITE start bytes={}\n",
+            metadata.size
+        ));
+        crate::notify::push(
+            1,
+            "Writing to the USB drive",
+            "Don't unplug it until AerOS says it's done.",
+        );
         self.files_set_status("Writing to the USB drive: 0%");
-        true
     }
 
     /// One slice of a running write; true when the progress shown changed.
@@ -138,20 +248,27 @@ impl DesktopState {
         };
         let mut buffer = BUFFER.lock();
         let offset = current.done;
+        let same_drive = Disk::Usb.sectors() == current.sectors;
         let wanted = ((current.total - offset) as usize).min(CHUNK);
         let read = vfs::read_at(current.descriptor, offset as usize, &mut buffer[..wanted]);
-        let ok = match read {
-            Ok(length) if length > 0 => {
-                let sectors = length.div_ceil(512);
-                buffer[length..sectors * 512].fill(0);
-                let written = crate::block::write(Disk::Usb, offset / 512, sectors, &buffer[..sectors * 512]);
-                if written {
-                    current.done += length as u64;
+        let ok = same_drive
+            && match read {
+                Ok(length) if length > 0 => {
+                    let sectors = length.div_ceil(512);
+                    buffer[length..sectors * 512].fill(0);
+                    let written = crate::block::write(
+                        Disk::Usb,
+                        offset / 512,
+                        sectors,
+                        &buffer[..sectors * 512],
+                    );
+                    if written {
+                        current.done += length as u64;
+                    }
+                    written
                 }
-                written
-            }
-            _ => false,
-        };
+                _ => false,
+            };
         let finished = ok && current.done >= current.total;
         if !ok || finished {
             let descriptor = current.descriptor;
@@ -161,12 +278,23 @@ impl DesktopState {
             drop(job);
             let _ = vfs::close(descriptor);
             crate::block::invalidate_disk(Disk::Usb);
-            crate::serial::format(format_args!("AEROS_USB_WRITE done ok={} bytes={}\n", finished, done));
+            crate::serial::format(format_args!(
+                "AEROS_USB_WRITE done ok={} bytes={}\n",
+                finished, done
+            ));
             if finished {
-                crate::notify::push(1, "USB drive ready", "The image is written. You can unplug the drive.");
+                crate::notify::push(
+                    1,
+                    "USB drive ready",
+                    "The image is written. You can unplug the drive.",
+                );
                 self.files_set_status("Done. You can unplug the USB drive.");
             } else {
-                crate::notify::push(0, "Writing to the USB drive failed", "Unplug it and try again.");
+                crate::notify::push(
+                    0,
+                    "Writing to the USB drive failed",
+                    "Unplug it and try again.",
+                );
                 self.files_set_status("Writing to the USB drive failed.");
             }
             return true;

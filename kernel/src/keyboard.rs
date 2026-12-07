@@ -1,5 +1,6 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+use crate::sync::TicketLock;
 use crate::{acpi::AcpiInfo, arch, ioapic};
 
 const DATA: u16 = 0x60;
@@ -7,7 +8,13 @@ const STATUS: u16 = 0x64;
 const COMMAND: u16 = 0x64;
 const QUEUE_SIZE: usize = 128;
 
-static mut QUEUE: [u8; QUEUE_SIZE] = [0; QUEUE_SIZE];
+/// Scancodes waiting for the desktop (or the Linux guest's console). Pushed
+/// from the keyboard and mouse interrupts, USB keyboards and the on-screen
+/// keyboard, and taken on more than one processor, so the ring is only
+/// touched under this lock, with interrupts off so an interrupt can't spin on
+/// a lock its own processor holds. `READ`/`WRITE` stay atomics so
+/// `has_pending` can peek without it.
+static QUEUE: TicketLock<[u8; QUEUE_SIZE]> = TicketLock::new([0; QUEUE_SIZE]);
 static READ: AtomicUsize = AtomicUsize::new(0);
 static WRITE: AtomicUsize = AtomicUsize::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -37,6 +44,7 @@ pub fn initialize(acpi: &AcpiInfo, destination: u32) -> KeyboardReport {
 /// the I/O APIC); queued scancodes are dropped.
 pub fn resume() -> bool {
     let flags: u64;
+    // SAFETY: reads RFLAGS through the stack; nothing else changes.
     unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
     arch::disable_interrupts();
     READ.store(0, Ordering::Release);
@@ -51,10 +59,12 @@ pub fn resume() -> bool {
 
 pub fn handle_interrupt() {
     for _ in 0..QUEUE_SIZE {
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         let status = unsafe { arch::inb(STATUS) };
         if status & 1 == 0 {
             return;
         }
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         let byte = unsafe { arch::inb(DATA) };
         if status & 0x20 != 0 {
             crate::mouse::feed_byte(byte);
@@ -65,16 +75,48 @@ pub fn handle_interrupt() {
 }
 
 pub fn push_scancode(byte: u8) {
+    push_scancodes(&[byte]);
+}
+
+/// Queues `bytes` together or not at all, so a prefixed key (`0xe0`, code)
+/// or a press and its release can't be split by another writer.
+pub fn push_scancodes(bytes: &[u8]) {
+    let _off = arch::InterruptsOff::new();
+    let mut queue = QUEUE.lock();
     let write = WRITE.load(Ordering::Relaxed);
-    let next = (write + 1) % QUEUE_SIZE;
-    if next == READ.load(Ordering::Acquire) {
+    let used = (write + QUEUE_SIZE - READ.load(Ordering::Acquire)) % QUEUE_SIZE;
+    if used + bytes.len() >= QUEUE_SIZE {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    unsafe {
-        core::ptr::write_volatile(core::ptr::addr_of_mut!(QUEUE[write]), byte);
+    for (offset, byte) in bytes.iter().enumerate() {
+        queue[(write + offset) % QUEUE_SIZE] = *byte;
     }
-    WRITE.store(next, Ordering::Release);
+    WRITE.store((write + bytes.len()) % QUEUE_SIZE, Ordering::Release);
+}
+
+/// A prefixed key comes out whole and in order, and keys that don't fit
+/// are refused together while a single one that fits still goes in. Skipped
+/// (true) when real keys are waiting or the keyboard isn't up.
+#[cfg(feature = "boot-test")]
+pub fn queue_self_test() -> bool {
+    if !READY.load(Ordering::Acquire) || has_pending() {
+        return true;
+    }
+    push_scancodes(&[0xe0, 0x48]);
+    let pair = pop_scancode() == Some(0xe0) && pop_scancode() == Some(0x48);
+    for _ in 0..QUEUE_SIZE - 2 {
+        push_scancode(0x1e);
+    }
+    push_scancodes(&[0xe0, 0x4b]);
+    push_scancode(0x9e);
+    let mut count = 0;
+    let mut last = None;
+    while let Some(byte) = pop_scancode() {
+        count += 1;
+        last = Some(byte);
+    }
+    pair && count == QUEUE_SIZE - 1 && last == Some(0x9e)
 }
 
 pub fn has_pending() -> bool {
@@ -85,11 +127,13 @@ pub fn pop_scancode() -> Option<u8> {
     if !READY.load(Ordering::Acquire) {
         return None;
     }
+    let _off = arch::InterruptsOff::new();
+    let queue = QUEUE.lock();
     let read = READ.load(Ordering::Relaxed);
     if read == WRITE.load(Ordering::Acquire) {
         return None;
     }
-    let byte = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(QUEUE[read])) };
+    let byte = queue[read];
     READ.store((read + 1) % QUEUE_SIZE, Ordering::Release);
     Some(byte)
 }
@@ -103,6 +147,7 @@ pub fn set_leds(caps: bool, num: bool, scroll: bool) -> bool {
     }
     let mask = (scroll as u8) | (num as u8) << 1 | (caps as u8) << 2;
     let flags: u64;
+    // SAFETY: reads RFLAGS through the stack; nothing else changes.
     unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
     arch::disable_interrupts();
     let ok = send_keyboard(0xed) && send_keyboard(mask);
@@ -118,11 +163,13 @@ fn send_keyboard(byte: u8) -> bool {
         if !wait_write() {
             return false;
         }
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         unsafe { arch::outb(DATA, byte) };
         for _ in 0..8 {
             if !wait_read() {
                 return false;
             }
+            // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
             let status = unsafe { arch::inb(STATUS) };
             let reply = unsafe { arch::inb(DATA) };
             match reply {
@@ -156,9 +203,11 @@ fn configure_controller() -> bool {
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(COMMAND, 0xad);
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     while unsafe { arch::inb(STATUS) } & 1 != 0 {
         unsafe {
             arch::inb(DATA);
@@ -167,28 +216,33 @@ fn configure_controller() -> bool {
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(COMMAND, 0x20);
     }
     if !wait_read() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     let configuration = unsafe { arch::inb(DATA) } | 1;
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(COMMAND, 0x60);
     }
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(DATA, configuration);
     }
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(COMMAND, 0xae);
     }
@@ -197,6 +251,7 @@ fn configure_controller() -> bool {
 
 fn wait_write() -> bool {
     for _ in 0..100_000 {
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         if unsafe { arch::inb(STATUS) } & 2 == 0 {
             return true;
         }
@@ -207,6 +262,7 @@ fn wait_write() -> bool {
 
 fn wait_read() -> bool {
     for _ in 0..100_000 {
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         if unsafe { arch::inb(STATUS) } & 1 != 0 {
             return true;
         }

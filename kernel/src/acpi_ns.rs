@@ -25,6 +25,27 @@ const HOOKS: Hooks = Hooks {
 };
 
 static AML: TicketLock<Aml> = TicketLock::new(Aml::new(HOOKS));
+
+/// For the fuzz round: hooks that touch no hardware and a clock that races
+/// ahead, so a firmware loop or sleep ends at once.
+#[cfg(feature = "boot-test")]
+static FUZZ_CLOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "boot-test")]
+const QUIET_HOOKS: Hooks = Hooks {
+    io_read: |_, _| u64::MAX,
+    io_write: |_, _, _| {},
+    mem_read: |_, _| None,
+    mem_write: |_, _, _| false,
+    pci_read: |_, _, _, _, _| u64::MAX,
+    pci_write: |_, _, _, _, _, _| {},
+    ec_read: |_| None,
+    ec_write: |_, _| false,
+    now_ns: || FUZZ_CLOCK.fetch_add(50_000_000, core::sync::atomic::Ordering::Relaxed),
+};
+#[cfg(feature = "boot-test")]
+static FUZZ_AML: TicketLock<Aml> = TicketLock::new(Aml::new(QUIET_HOOKS));
+#[cfg(feature = "boot-test")]
+static DSDT: TicketLock<(u64, usize)> = TicketLock::new((0, 0));
 static REPORT: TicketLock<Report> = TicketLock::new(Report::EMPTY);
 
 #[derive(Clone, Copy)]
@@ -224,6 +245,10 @@ pub fn initialize(acpi: &AcpiInfo) -> Report {
             && aml.load(acpi.dsdt_address, length).is_ok()
         {
             tables += 1;
+            #[cfg(feature = "boot-test")]
+            {
+                *DSDT.lock() = (acpi.dsdt_address, length);
+            }
         }
     }
     // SAFETY: root-table entries are firmware tables, checked by `each_table`.
@@ -397,6 +422,207 @@ pub struct TestReport {
     pub sta_errors: usize,
     pub com1_ok: bool,
     pub link_crs_ok: bool,
+}
+
+/// `TST0` sleeps for 2^32-1 ms, `TST1` sleeps a second at a time forever.
+#[cfg(feature = "boot-test")]
+static WAIT_TABLE: [u8; 36 + 29] = {
+    let mut table = [0u8; 36 + 29];
+    let header = *b"SSDT";
+    let mut index = 0;
+    while index < 4 {
+        table[index] = header[index];
+        index += 1;
+    }
+    table[4] = 36 + 29;
+    table[8] = 2;
+    let body = [
+        0x14, 0x0d, b'T', b'S', b'T', b'0', 0, 0x5b, 0x22, 0x0c, 0xff, 0xff, 0xff,
+        0xff, // Sleep
+        0x14, 0x0e, b'T', b'S', b'T', b'1', 0, 0xa2, 0x07, 0x01, 0x5b, 0x22, 0x0b, 0xe8,
+        0x03, // While (One) { Sleep (1000) }
+    ];
+    let mut at = 0;
+    while at < body.len() {
+        table[36 + at] = body[at];
+        at += 1;
+    }
+    table
+};
+
+/// Firmware that sleeps too long or forever can't hold up the caller: a
+/// single Sleep is cut to a second and a loop ends after its time limit.
+/// Returns the milliseconds each method took, and whether both were cut.
+#[cfg(feature = "boot-test")]
+pub fn waits_self_test() -> (u64, u64, bool) {
+    let mut aml = AML.lock();
+    let loaded = aml
+        .load(WAIT_TABLE.as_ptr() as u64, WAIT_TABLE.len())
+        .is_ok();
+    let started = now_ns();
+    let single = aml.evaluate("\\TST0", &[]).is_ok();
+    let middle = now_ns();
+    let endless = aml.evaluate("\\TST1", &[]).is_err();
+    let ended = now_ns();
+    let (first, second) = (
+        middle.saturating_sub(started) / 1_000_000,
+        ended.saturating_sub(middle) / 1_000_000,
+    );
+    (
+        first,
+        second,
+        loaded && single && endless && first <= 1_100 && second <= 7_000,
+    )
+}
+
+/// The most stack the firmware's methods have used so far, in bytes.
+#[cfg(feature = "boot-test")]
+pub fn deepest_stack() -> usize {
+    AML.lock().deepest_stack
+}
+
+/// This machine's DSDT, for the fuzz round to start from.
+#[cfg(feature = "boot-test")]
+pub fn dsdt() -> Option<&'static [u8]> {
+    let (address, length) = *DSDT.lock();
+    if address == 0 {
+        return None;
+    }
+    // SAFETY: firmware table memory that `validate_sdt` checked in
+    // `initialize`; it is never freed.
+    Some(unsafe { core::slice::from_raw_parts(address as usize as *const u8, length) })
+}
+
+/// Loads `code` (a whole definition block) into a scratch interpreter with
+/// `QUIET_HOOKS`, runs the initialisers and then every method. For the fuzz
+/// round (rule 12): nothing may panic or hang. Returns the methods run.
+#[cfg(feature = "boot-test")]
+pub fn fuzz_table(code: &[u8]) -> u32 {
+    let mut aml = FUZZ_AML.lock();
+    aml.reset();
+    if aml.load(code.as_ptr() as u64, code.len()).is_err() {
+        return 0;
+    }
+    run_initialisers(&mut aml);
+    let mut ran = 0;
+    for index in 0..aml.node_count() {
+        let node = index as u16;
+        if aml.node_kind(node) == NodeKind::Method {
+            let _ = aml.evaluate_node(node, &[1, 2, 3]);
+            ran += 1;
+        }
+    }
+    ran
+}
+
+/// Twelve nested method calls (deeper than firmware goes) still fit the
+/// stack budget: `\RECU(n)` returns `RECU(n - 1)` down to 0. Returns
+/// whether it ran and the stack used.
+#[cfg(feature = "boot-test")]
+pub fn calls_self_test() -> (bool, usize) {
+    static TABLE: [u8; 57] = {
+        let mut table = [0u8; 57];
+        let header = *b"SSDT";
+        let mut index = 0;
+        while index < 4 {
+            table[index] = header[index];
+            index += 1;
+        }
+        table[4] = 57;
+        table[8] = 2;
+        let body = [
+            0x14, 0x14, b'R', b'E', b'C', b'U', 0x01, 0xa0, 0x0b, 0x68, 0xa4, b'R', b'E', b'C',
+            b'U', 0x74, 0x68, 0x01, 0x00, 0xa4, 0x00,
+        ];
+        let mut at = 0;
+        while at < body.len() {
+            table[36 + at] = body[at];
+            at += 1;
+        }
+        table
+    };
+    let mut aml = FUZZ_AML.lock();
+    aml.reset();
+    aml.deepest_stack = 0;
+    let ran = aml.load(TABLE.as_ptr() as u64, TABLE.len()).is_ok()
+        && aml
+            .evaluate("\\RECU", &[12])
+            .is_ok_and(|value| aml.integer(value) == Some(0));
+    (ran, aml.deepest_stack)
+}
+
+/// `FindSetLeftBit` in a revision-1 table (32-bit integers), as older
+/// firmware has: the bit position of 0x10 is 5, of 0x8000_0000 is 32. Its
+/// arithmetic underflowed there and stopped the system.
+#[cfg(feature = "boot-test")]
+pub fn bits_self_test() -> bool {
+    static TABLE: [u8; 47] = {
+        let mut table = [0u8; 47];
+        let header = *b"SSDT";
+        let mut index = 0;
+        while index < 4 {
+            table[index] = header[index];
+            index += 1;
+        }
+        table[4] = 47;
+        table[8] = 1;
+        let body = [
+            0x14, 0x0a, b'B', b'I', b'T', b'S', 0x01, 0xa4, 0x81, 0x68, 0x00,
+        ];
+        let mut at = 0;
+        while at < body.len() {
+            table[36 + at] = body[at];
+            at += 1;
+        }
+        table
+    };
+    let mut aml = FUZZ_AML.lock();
+    aml.reset();
+    if aml.load(TABLE.as_ptr() as u64, TABLE.len()).is_err() {
+        return false;
+    }
+    [(0x10u64, 5u64), (0x8000_0000, 32), (1, 1), (0, 0)]
+        .iter()
+        .all(|&(number, position)| {
+            aml.evaluate("\\BITS", &[number])
+                .is_ok_and(|value| aml.integer(value) == Some(position))
+        })
+}
+
+/// A table nested far deeper than any firmware's (an `If` whose predicate
+/// is 9,000 nested `Add`s) fails cleanly within the interpreter's stack
+/// budget instead of running off the end of the stack. Builds the table in
+/// `buffer`; returns whether it held and the stack used.
+#[cfg(feature = "boot-test")]
+pub fn nesting_self_test(buffer: &mut [u8]) -> (bool, usize) {
+    const LEVELS: usize = 9_000;
+    let predicate = 3 * LEVELS + 1;
+    let package = 4 + predicate;
+    let total = 36 + 1 + package;
+    let Some(table) = buffer.get_mut(..total) else {
+        return (false, 0);
+    };
+    table.fill(0);
+    table[..4].copy_from_slice(b"SSDT");
+    table[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+    table[8] = 2;
+    table[36] = 0xa0;
+    table[37] = 0xc0 | (package & 0x0f) as u8;
+    table[38] = (package >> 4) as u8;
+    table[39] = (package >> 12) as u8;
+    table[40] = (package >> 20) as u8;
+    table[41..41 + LEVELS].fill(0x72);
+    table[41 + LEVELS] = 0x01;
+    for pair in table[42 + LEVELS..].chunks_exact_mut(2) {
+        pair[0] = 0x01;
+        pair[1] = 0x00;
+    }
+    let mut aml = FUZZ_AML.lock();
+    aml.reset();
+    aml.deepest_stack = 0;
+    let refused = aml.load(table.as_ptr() as u64, total).is_err() && aml.load_errors == 1;
+    let deepest = aml.deepest_stack;
+    (refused && deepest <= aml::STACK_BUDGET + 8192, deepest)
 }
 
 #[cfg(feature = "boot-test")]

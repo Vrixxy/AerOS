@@ -21,11 +21,17 @@ SEED = int(os.environ.get("FUZZ_SEED", "0x9E3779B97F4A7C15"), 0)
 # signal waiting, polling with timeouts, accept/connect/recv (can block),
 # futex, prctl/seccomp/capset/rlimits/chdir/umask/priority, reboot, memory map
 # calls (the buffer must stay mapped), alarm/setitimer, write/writev to the
-# console (keeps the serial log readable).
+# console (keeps the serial log readable). Also everything that waits on an
+# object the probe itself may have made (reads of pipes and event, timer and
+# signal descriptors, splice/sendfile/copy_file_range from them, message queue
+# and SysV message/semaphore waits, flock, AIO waits, and FIFOs via mknod):
+# which of those it reaches depends on earlier results, so a kernel change
+# elsewhere could otherwise turn a clean run into a correct but endless wait.
 SKIPPED = {
     1, 7, 9, 10, 11, 12, 15, 20, 23, 25, 34, 35, 37, 38, 42, 43, 45, 47, 56, 57, 58, 59, 60, 61,
     62, 80, 81, 95, 101, 126, 128, 129, 130, 141, 157, 160, 164, 165, 166, 169, 200, 202, 227,
     230, 231, 232, 234, 247, 270, 271, 281, 288, 299, 302, 317, 322, 435, 441,
+    0, 17, 19, 40, 65, 69, 70, 73, 133, 208, 220, 242, 243, 259, 275, 276, 295, 326, 327,
 }
 
 STRINGS = [

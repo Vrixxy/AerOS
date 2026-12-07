@@ -114,19 +114,31 @@ impl NvmeState {
 
 static NVME: TicketLock<NvmeState> = TicketLock::new(NvmeState::EMPTY);
 
+/// # Safety
+/// `base + offset` is a register of a controller's mapped BAR.
 unsafe fn read32(base: u64, offset: usize) -> u32 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_volatile((base as usize + offset) as *const u32) }
 }
 
+/// # Safety
+/// `base + offset` is a register of a controller's mapped BAR.
 unsafe fn write32(base: u64, offset: usize, value: u32) {
+    // SAFETY: the caller's.
     unsafe { core::ptr::write_volatile((base as usize + offset) as *mut u32, value) }
 }
 
+/// # Safety
+/// `base + offset` is a register of a controller's mapped BAR.
 unsafe fn read64(base: u64, offset: usize) -> u64 {
+    // SAFETY: the caller's.
     unsafe { read32(base, offset) as u64 | (read32(base, offset + 4) as u64) << 32 }
 }
 
+/// # Safety
+/// `base + offset` is a register of a controller's mapped BAR.
 unsafe fn write64(base: u64, offset: usize, value: u64) {
+    // SAFETY: the caller's.
     unsafe {
         write32(base, offset, value as u32);
         write32(base, offset + 4, (value >> 32) as u32);
@@ -152,38 +164,46 @@ impl NvmeState {
         let queue = &mut self.queues[queue_id];
         let slot = (queue.submission + (queue.tail * SQ_ENTRY_BYTES) as u64) as usize;
         for (index, word) in command.iter().enumerate() {
+            // SAFETY: a 64-byte slot of this queue's submission ring (driver-owned DMA memory); `index` < 16 words.
             unsafe { core::ptr::write_volatile((slot + index * 4) as *mut u32, *word) };
         }
         queue.tail = (queue.tail + 1) % QUEUE_ENTRIES;
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         let base = self.base;
         let doorbell = DOORBELLS + 2 * queue_id * self.stride;
+        // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
         unsafe { write32(base, doorbell, queue.tail as u32) };
-        let entry = (queue.completion + (queue.head * CQ_ENTRY_BYTES) as u64) as usize;
-        let expected = queue.phase;
-        let mut status = None;
-        let completed = wait_for(
-            || {
-                let dword3 = unsafe { core::ptr::read_volatile((entry + 12) as *const u32) };
-                if (dword3 >> 16) & 1 == expected as u32 {
-                    status = Some(dword3 >> 17);
-                    true
-                } else {
-                    false
-                }
-            },
-            COMMAND_TIMEOUT,
-        );
-        if !completed {
-            return None;
-        }
-        queue.head = (queue.head + 1) % QUEUE_ENTRIES;
-        if queue.head == 0 {
-            queue.phase = !queue.phase;
-        }
         let completion_doorbell = DOORBELLS + (2 * queue_id + 1) * self.stride;
-        unsafe { write32(base, completion_doorbell, queue.head as u32) };
-        status
+        let wanted = self.command_id as u32;
+        // Completions are taken in order until this command's own (by its
+        // id): a late answer to one that timed out earlier is passed over,
+        // never mistaken for this one.
+        for _ in 0..QUEUE_ENTRIES {
+            let entry = (queue.completion + (queue.head * CQ_ENTRY_BYTES) as u64) as usize;
+            let expected = queue.phase;
+            let mut dword3 = 0;
+            let completed = wait_for(
+                || {
+                    // SAFETY: a completion entry of this queue's ring (driver-owned DMA memory).
+                    dword3 = unsafe { core::ptr::read_volatile((entry + 12) as *const u32) };
+                    (dword3 >> 16) & 1 == expected as u32
+                },
+                COMMAND_TIMEOUT,
+            );
+            if !completed {
+                return None;
+            }
+            queue.head = (queue.head + 1) % QUEUE_ENTRIES;
+            if queue.head == 0 {
+                queue.phase = !queue.phase;
+            }
+            // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
+            unsafe { write32(base, completion_doorbell, queue.head as u32) };
+            if dword3 & 0xffff == wanted & 0xffff {
+                return Some(dword3 >> 17);
+            }
+        }
+        None
     }
 
     fn transfer_phys(&mut self, write: bool, lba: u64, sectors: u32, phys: u64) -> bool {
@@ -206,6 +226,7 @@ impl NvmeState {
             _ => {
                 for index in 1..pages {
                     let entry = (self.prp_list + (index - 1) * 8) as usize as *mut u64;
+                    // SAFETY: the driver's PRP list page; `index` < `pages` <= 33 (transfers are capped at 128 KiB).
                     unsafe { core::ptr::write_volatile(entry, first_page + index * PAGE_SIZE) };
                 }
                 self.prp_list
@@ -237,6 +258,7 @@ impl NvmeState {
             return false;
         }
         if write {
+            // SAFETY: the driver's one-page DMA buffer and `buffer`, both at least `bytes` (<= 4 KiB, checked above).
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     buffer.as_ptr(),
@@ -257,6 +279,7 @@ impl NvmeState {
             return false;
         }
         if !write {
+            // SAFETY: the driver's one-page DMA buffer and `buffer`, both at least `bytes` (<= 4 KiB, checked above).
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     self.data as usize as *const u8,
@@ -316,12 +339,14 @@ pub fn resume() -> bool {
         return true;
     }
     let base = state.base;
+    // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
     unsafe { write32(base, REG_CC, read32(base, REG_CC) & !1) };
     if !wait_for(|| unsafe { read32(base, REG_CSTS) } & 1 == 0, READY_TIMEOUT) {
         return false;
     }
     let (admin_sq, admin_cq) = (state.queues[0].submission, state.queues[0].completion);
     let (io_sq, io_cq) = (state.queues[1].submission, state.queues[1].completion);
+    // SAFETY: the four queue pages of this controller's DMA area, one page each.
     unsafe {
         core::ptr::write_bytes(admin_sq as usize as *mut u8, 0, PAGE_SIZE as usize);
         core::ptr::write_bytes(admin_cq as usize as *mut u8, 0, PAGE_SIZE as usize);
@@ -338,6 +363,7 @@ pub fn resume() -> bool {
         completion: io_cq,
         ..Queue::EMPTY
     };
+    // SAFETY: registers of this controller's mapped BAR, at NVMe-defined offsets.
     unsafe {
         let entries = QUEUE_ENTRIES as u32 - 1;
         write32(base, REG_AQA, entries << 16 | entries);
@@ -345,6 +371,7 @@ pub fn resume() -> bool {
         write64(base, REG_ACQ, admin_cq);
         write32(base, REG_CC, 1 | 6 << 16 | 4 << 20);
     }
+    // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
     if !wait_for(|| unsafe { read32(base, REG_CSTS) } & 1 == 1, READY_TIMEOUT) {
         return false;
     }
@@ -385,6 +412,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
         base,
         ..NvmeReport::EMPTY
     };
+    // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
     let capability = unsafe { read64(base, REG_CAP) };
     report.version = unsafe { read32(base, 0x08) };
     report.queue_entries_max = (capability & 0xffff) as u32 + 1;
@@ -394,6 +422,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
         return report;
     }
     // Reset, then bring the controller up with the admin queues.
+    // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
     unsafe { write32(base, REG_CC, read32(base, REG_CC) & !1) };
     if !wait_for(|| unsafe { read32(base, REG_CSTS) } & 1 == 0, READY_TIMEOUT) {
         return report;
@@ -402,6 +431,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
         return report;
     };
     let memory = dma.address();
+    // SAFETY: the 7-page DMA block just allocated for this controller.
     unsafe { core::ptr::write_bytes(memory as usize as *mut u8, 0, 7 * PAGE_SIZE as usize) };
     let mut state = NvmeState::EMPTY;
     state.base = base;
@@ -419,6 +449,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
     state.data = memory + 4 * PAGE_SIZE;
     let identify_page = memory + 5 * PAGE_SIZE;
     state.prp_list = memory + 6 * PAGE_SIZE;
+    // SAFETY: registers of this controller's mapped BAR, at NVMe-defined offsets.
     unsafe {
         let entries = QUEUE_ENTRIES as u32 - 1;
         write32(base, REG_AQA, entries << 16 | entries);
@@ -427,6 +458,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
         // Enable: 64-byte submission and 16-byte completion entries, 4 KiB pages.
         write32(base, REG_CC, 1 | 6 << 16 | 4 << 20);
     }
+    // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
     if !wait_for(|| unsafe { read32(base, REG_CSTS) } & 1 == 1, READY_TIMEOUT) {
         return report;
     }
@@ -441,6 +473,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
         return report;
     }
     let identify =
+        // SAFETY: the identify page the controller just filled (driver-owned DMA memory).
         unsafe { core::slice::from_raw_parts((identify_page + 24) as usize as *const u8, 40) };
     report.model = [0; 40];
     let mut length = 0;
@@ -452,6 +485,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
     }
     report.model_length = length;
     // MDTS: the largest transfer, in units of the minimum page size (0 = none).
+    // SAFETY: the identify page the controller just filled.
     let mdts = unsafe { core::ptr::read_volatile((identify_page + 77) as usize as *const u8) };
     let min_page = PAGE_SIZE << ((capability >> 48) & 0xf);
     state.max_bytes = match mdts {
@@ -468,9 +502,13 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
         return report;
     }
     let namespace = identify_page as usize;
+    // SAFETY: the namespace identify data the controller just filled (one
+    // page; `format` <= 15 keeps the LBA-format read below byte 192).
     let size = unsafe { core::ptr::read_volatile(namespace as *const u64) };
+    // SAFETY: as above.
     let format = unsafe { core::ptr::read_volatile((namespace + 26) as *const u8) } & 0xf;
     let lba_format =
+        // SAFETY: as above.
         unsafe { core::ptr::read_volatile((namespace + 128 + format as usize * 4) as *const u32) };
     let data_size_shift = (lba_format >> 16) & 0xff;
     if size == 0 || !(9..=12).contains(&data_size_shift) {

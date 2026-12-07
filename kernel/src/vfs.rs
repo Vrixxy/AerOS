@@ -1,10 +1,15 @@
 use crate::datafs;
 use crate::fat;
 use crate::sync::TicketLock;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicU8, Ordering};
 
 const MAX_NODES: usize = 2048;
-const MAX_HANDLES: usize = 24;
+const MAX_HANDLES: usize = 64;
+/// Open-file slots each table keeps for the kernel and elevated programs.
+pub(crate) const HANDLE_RESERVE: usize = 8;
+/// Most open files one unelevated program may hold in each table.
+pub(crate) const HANDLES_PER_PROGRAM: usize = 24;
 pub const MAX_NAME: usize = 255;
 const MAX_DEPTH: usize = 16;
 const ROOT_NODE: u16 = 0;
@@ -60,6 +65,10 @@ struct Node {
     /// Last change, Unix seconds (0 for the image's own files, which report
     /// the boot time).
     modified: u32,
+    /// A symlink a program that hasn't elevated made: the kernel and
+    /// elevated programs don't follow it (Linux's `protected_symlinks`), so
+    /// a link planted in `/tmp` can't aim their writes at system files.
+    program_link: bool,
 }
 
 /// Now, in the Unix seconds a node records.
@@ -95,6 +104,7 @@ impl Node {
         storage: STATIC_STORAGE,
         link: NO_LINK,
         modified: 0,
+        program_link: false,
     };
 
     const ROOT: Self = Self {
@@ -107,6 +117,7 @@ impl Node {
         storage: STATIC_STORAGE,
         link: NO_LINK,
         modified: 0,
+        program_link: false,
     };
 
     fn named(kind: NodeKind, parent: u16, name: &str, mode: u16, data: &'static [u8]) -> Self {
@@ -122,6 +133,7 @@ impl Node {
             storage: STATIC_STORAGE,
             link: NO_LINK,
             modified: 0,
+            program_link: false,
         }
     }
 
@@ -243,43 +255,148 @@ enum Protection {
     Secret,
 }
 
-/// The system's own files directly in `/data` (a directory covers what is
-/// inside it).
-const PROTECTED: [(&str, Protection); 7] = [
-    ("ACCOUNT.DAT", Protection::Secret),
-    ("WIFI.DAT", Protection::Secret),
-    ("LOCKOUT.DAT", Protection::Changes),
-    ("QUAR", Protection::Secret),
-    ("AVSIG.DAT", Protection::Changes),
-    ("AUDIT.LOG", Protection::Changes),
-    ("MEASURE.REF", Protection::Changes),
+/// Everything directly in `/data` is the system's: readable by anyone and
+/// changed only by the system or an elevated user, unless listed here (a
+/// directory covers what is inside it).
+const SECRET_DATA: [&str; 7] = [
+    "ACCOUNT.DAT",
+    "QUARKEY.DAT",
+    "WIFI.DAT",
+    "QUAR",
+    "LOCKED.DAT",
+    "DURESS.DAT",
+    "BTKEYS.DAT",
+];
+/// The user's own folders when there is no home volume.
+const USER_DATA: [&str; 5] = ["Notes", "Documents", "Downloads", "Desktop", ".trash"];
+
+/// Boot-partition files the system owns whole (the home volume, the Linux
+/// image, firmware): never shown in `/data`, never made or replaced through
+/// it. Neither is any file too big for `/data` to hold, since a write
+/// would cut it down.
+const RESERVED_DATA: [&str; 6] = [
+    "HOME",
+    "ROOTFS",
+    "VMLINUZ",
+    "INITRD",
+    "FIRMWARE.PAK",
+    "INSTALL.CFG",
 ];
 
-/// The task (id + 1) whose file operations are an unelevated shell user's.
-static RESTRICTED_TASK: AtomicU64 = AtomicU64::new(0);
-static SYSTEM_SCOPE: AtomicU32 = AtomicU32::new(0);
+fn listed(list: &[&str], name: &str) -> bool {
+    list.iter().any(|entry| entry.eq_ignore_ascii_case(name))
+}
+
+fn data_protection(name: &str) -> Protection {
+    if listed(&SECRET_DATA, name) {
+        Protection::Secret
+    } else if listed(&USER_DATA, name) {
+        Protection::None
+    } else {
+        Protection::Changes
+    }
+}
+
+const SCOPE_RESTRICTED: u8 = 1;
+const SCOPE_SYSTEM: u8 = 2;
+/// `/proc`, `/sys` and `/dev` reading or writing their backing files.
+const SCOPE_PROCFS: u8 = 4;
+
+/// The guest's cores run no scheduler tasks, so their scope is the core's own;
+/// everywhere else it belongs to the running task, so it follows the task
+/// and never leaks to another task or core.
+static CORE_SCOPE: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
+
+fn guest_core() -> Option<usize> {
+    let cpu = crate::smp::current_logical()?;
+    let tick_only = crate::arch::interrupts::TICK_ONLY_CPUS.load(Ordering::Acquire);
+    (cpu < 64 && tick_only & (1 << cpu) != 0).then_some(cpu)
+}
+
+fn current_scope() -> u8 {
+    match guest_core() {
+        Some(cpu) => CORE_SCOPE[cpu].load(Ordering::Acquire),
+        None => crate::scheduler::file_scope(),
+    }
+}
+
+fn with_scope<R>(change: impl FnOnce(u8) -> u8, body: impl FnOnce() -> R) -> R {
+    let core = guest_core();
+    let previous = current_scope();
+    let scope = change(previous);
+    match core {
+        Some(cpu) => CORE_SCOPE[cpu].store(scope, Ordering::Release),
+        None => {
+            crate::scheduler::swap_file_scope(scope);
+        }
+    }
+    let result = body();
+    match core {
+        Some(cpu) => CORE_SCOPE[cpu].store(previous, Ordering::Release),
+        None => {
+            crate::scheduler::swap_file_scope(previous);
+        }
+    }
+    result
+}
 
 /// Runs `body` with this task's file operations counted as those of a user
 /// who has not elevated (`restricted`), or not.
 pub fn as_user<R>(restricted: bool, body: impl FnOnce() -> R) -> R {
-    let marker = if restricted {
-        crate::scheduler::current_task_id() + 1
-    } else {
-        0
+    let bit = if restricted { SCOPE_RESTRICTED } else { 0 };
+    with_scope(|scope| (scope & !SCOPE_RESTRICTED) | bit, body)
+}
+
+/// Runs `body` as the `/proc` view: only it may use the backing directories.
+pub(crate) fn as_procfs<R>(body: impl FnOnce() -> R) -> R {
+    with_scope(|scope| scope | SCOPE_PROCFS, body)
+}
+
+const BACKING_DIRECTORIES: [&str; 3] = [".proc", ".sys", ".dev"];
+
+/// Whether `path` is in the hidden directories `/proc`, `/sys` and `/dev` are
+/// rendered into. Programs never reach them directly, through a link or
+/// with `..`: what is there is written for one reader at a time.
+fn backing_path(path: &str) -> bool {
+    let Some(normal) = normalize(path) else {
+        return false;
     };
-    let previous = RESTRICTED_TASK.swap(marker, Ordering::AcqRel);
-    let result = body();
-    RESTRICTED_TASK.store(previous, Ordering::Release);
-    result
+    let mut parts = normal.as_str().split('/').filter(|part| !part.is_empty());
+    parts.next() == Some("tmp")
+        && parts
+            .next()
+            .is_some_and(|part| BACKING_DIRECTORIES.contains(&part))
+}
+
+fn guard_backing(path: &str) -> Result<(), VfsError> {
+    if current_scope() & (SCOPE_PROCFS | SCOPE_SYSTEM) == 0 && backing_path(path) {
+        return Err(VfsError::NotFound);
+    }
+    Ok(())
+}
+
+/// `/proc/self` is rendered into a directory of the calling process's own, so
+/// one process never reads what was written for another.
+fn self_view(path: &str) -> Option<crate::shell::Text<256>> {
+    const SELF: &str = "/tmp/.proc/self";
+    let rest = path.strip_prefix(SELF)?;
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return None;
+    }
+    let mut view = crate::shell::Text::new();
+    let _ = write!(
+        view,
+        "/tmp/.proc/.self{}{}",
+        crate::procfs::current_pid(),
+        rest
+    );
+    Some(view)
 }
 
 /// Runs `body` as the system itself: bookkeeping the kernel does on behalf of
 /// whoever set it off (quarantining a file, appending to the audit log).
 pub fn as_system<R>(body: impl FnOnce() -> R) -> R {
-    SYSTEM_SCOPE.fetch_add(1, Ordering::AcqRel);
-    let result = body();
-    SYSTEM_SCOPE.fetch_sub(1, Ordering::AcqRel);
-    result
+    with_scope(|scope| scope | SCOPE_SYSTEM, body)
 }
 
 /// Paths outside `/data` that only the system or an elevated user may
@@ -312,6 +429,119 @@ fn system_path(path: &str) -> bool {
     }
 }
 
+/// `path` with `.`, `..` and repeated slashes resolved; `None` when it is
+/// not absolute or does not fit.
+pub(crate) fn normalize(path: &str) -> Option<crate::shell::Text<256>> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut parts = [""; 64];
+    let mut count = 0usize;
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => count = count.saturating_sub(1),
+            name => {
+                *parts.get_mut(count)? = name;
+                count += 1;
+            }
+        }
+    }
+    let mut out = crate::shell::Text::new();
+    if count == 0 {
+        out.push_byte(b'/');
+    }
+    for part in &parts[..count] {
+        if !out.push_byte(b'/') || !out.push_str_checked(part) {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// Looking at the entry itself (its metadata).
+    Look,
+    /// Opening it or anything below it, or changing it.
+    Enter,
+    /// Moving or deleting it, which takes any folder below along.
+    Move,
+}
+
+/// Password-locked folders (`settings::locked_folder`). Only callers that
+/// may override file protection (the desktop, which asks for the password
+/// itself, the system, an elevated user) reach into one or move it; other
+/// programs and Linux see no more than its name. In a decoy session they are
+/// not there at all, except for the system.
+fn guard_locked(path: &str, reach: Reach) -> Result<(), VfsError> {
+    let Some(normal) = normalize(path) else {
+        return if home(path).is_some() {
+            Err(VfsError::InvalidPath)
+        } else {
+            Ok(())
+        };
+    };
+    let path = normal.as_str();
+    if home(path).is_none() || current_scope() & SCOPE_SYSTEM != 0 {
+        return Ok(());
+    }
+    let decoy = crate::desktop::decoy_session();
+    let restricted = caller_restricted();
+    // The antivirus quarantine is the system's alone.
+    if restricted && crate::settings::within(path, "/home/.quarantine") {
+        return Err(VfsError::PermissionDenied);
+    }
+    if !decoy && !restricted {
+        return Ok(());
+    }
+    if let Some(end) = crate::settings::locked_folder(path) {
+        if decoy {
+            return Err(VfsError::NotFound);
+        }
+        if reach != Reach::Look || end < path.trim_end_matches('/').len() {
+            return Err(VfsError::PermissionDenied);
+        }
+    }
+    if reach == Reach::Move && crate::settings::locked_under(path) {
+        return Err(if decoy {
+            VfsError::Busy
+        } else {
+            VfsError::PermissionDenied
+        });
+    }
+    Ok(())
+}
+
+/// After a rename on a volume: folder locks move with their folders.
+fn locks_follow(source: &str, destination: &str) {
+    if home(source).is_none() || home(destination).is_none() {
+        return;
+    }
+    if let (Some(from), Some(to)) = (normalize(source), normalize(destination)) {
+        crate::settings::locked_folders_moved(from.as_str(), to.as_str());
+    }
+}
+
+/// In a decoy session a directory listing on a volume leaves locked
+/// folders out.
+fn hidden_in_decoy(descriptor: u32, entry: &DirectoryEntry) -> bool {
+    if !crate::desktop::decoy_session() || current_scope() & SCOPE_SYSTEM != 0 {
+        return false;
+    }
+    let Some((bytes, length)) = datafs::descriptor_path(descriptor) else {
+        return false;
+    };
+    let name = &entry.name[..entry.name_len as usize];
+    let mut path: crate::shell::Text<256> = crate::shell::Text::new();
+    let joined = core::str::from_utf8(&bytes[..length]).is_ok_and(|parent| {
+        path.push_str_checked(parent.trim_end_matches('/'))
+            && path.push_byte(b'/')
+            && core::str::from_utf8(name).is_ok_and(|name| path.push_str_checked(name))
+    });
+    joined && crate::settings::locked_folder(path.as_str()).is_some()
+}
+
 /// Refuses an unprivileged caller a change under a `system_path`.
 fn guard_path(path: &str) -> Result<(), VfsError> {
     if system_path(path) && caller_restricted() {
@@ -322,13 +552,92 @@ fn guard_path(path: &str) -> Result<(), VfsError> {
 
 /// True when the caller may not touch protected files: a program without
 /// `CAP_DAC_OVERRIDE`, or the shell of a user who has not elevated.
-fn caller_restricted() -> bool {
-    if SYSTEM_SCOPE.load(Ordering::Acquire) != 0 {
+/// Who a new open file counts against: an unelevated user program (by
+/// process) or a restricted guest core; `None` for the kernel and elevated
+/// programs, which are not limited.
+pub(crate) fn handle_owner() -> Option<u64> {
+    if let Some(core) = guest_core() {
+        return caller_restricted().then_some(u64::MAX - core as u64);
+    }
+    let group = crate::scheduler::current_user_group()?;
+    (!crate::syscall::caller_unlimited()).then_some(group)
+}
+
+/// Whether `owner` may take one more open-file slot from a table with `free`
+/// slots left, of which it already holds `held`.
+pub(crate) fn may_hold_handle(owner: Option<u64>, free: usize, held: usize) -> bool {
+    owner.is_none() || (free > HANDLE_RESERVE && held < HANDLES_PER_PROGRAM)
+}
+
+/// Nodes and file slots of the in-memory tree that programs leave for the
+/// system (rule 22): one program filling `/tmp` must not stop the kernel's
+/// own files (`/proc` mirrors, the Linux agent's files, logs).
+const NODE_RESERVE: usize = 64;
+const FILE_RESERVE: usize = 16;
+
+/// Whether the caller is held to the reserves: a program that hasn't
+/// elevated, or the Linux guest through the file share. The kernel (system
+/// scope or full capabilities) is not.
+fn storage_limited() -> bool {
+    if current_scope() & SCOPE_SYSTEM != 0 {
         return false;
     }
-    let marker = RESTRICTED_TASK.load(Ordering::Acquire);
-    (marker != 0 && marker == crate::scheduler::current_task_id() + 1)
-        || !crate::syscall::may_override_file_protection()
+    handle_owner().is_some() || !crate::syscall::caller_unlimited()
+}
+
+/// An unelevated caller filling `/tmp` with files stops with the file
+/// reserve still free; the kernel can then still create one. Returns (files
+/// the program got, verified).
+#[cfg(feature = "boot-test")]
+pub fn storage_reserve_self_test() -> (usize, bool) {
+    const DIRECTORY: &str = "/tmp/reserve-test";
+    let free_files = || {
+        MUTABLE_FILES
+            .lock()
+            .iter()
+            .filter(|file| !file.used)
+            .count()
+    };
+    let _ = create_directory(DIRECTORY, 0o777);
+    let mut made = 0usize;
+    let refused = crate::syscall::as_unelevated(|| {
+        loop {
+            let mut path = crate::shell::Text::<64>::new();
+            let _ = core::fmt::Write::write_fmt(&mut path, format_args!("{DIRECTORY}/f{made}"));
+            match open_file(path.as_str(), true, true, false, 0o600, true) {
+                Ok(descriptor) => {
+                    let _ = close(descriptor);
+                    made += 1;
+                }
+                Err(VfsError::NodeLimit) => break true,
+                Err(_) => break false,
+            }
+            if made > MAX_MUTABLE_FILES {
+                break false;
+            }
+        }
+    });
+    let left = free_files();
+    let kernel = open_file("/tmp/reserve-test/kernel", true, true, false, 0o600, true)
+        .map(close)
+        .is_ok();
+    let _ = remove("/tmp/reserve-test/kernel", false);
+    for index in 0..made {
+        let mut path = crate::shell::Text::<64>::new();
+        let _ = core::fmt::Write::write_fmt(&mut path, format_args!("{DIRECTORY}/f{index}"));
+        let _ = remove(path.as_str(), false);
+    }
+    let _ = remove(DIRECTORY, true);
+    (made, refused && left == FILE_RESERVE && kernel)
+}
+
+fn caller_restricted() -> bool {
+    let scope = current_scope();
+    if scope & SCOPE_SYSTEM != 0 {
+        return false;
+    }
+    scope & SCOPE_RESTRICTED != 0
+        || (guest_core().is_none() && !crate::syscall::may_override_file_protection())
 }
 
 #[derive(Clone, Copy)]
@@ -394,6 +703,9 @@ impl MutableFile {
         // When doubling does not fit, the exact size still might.
         let exact = bytes.next_multiple_of(4096).min(capacity);
         let Some((block, capacity)) = [capacity, exact].into_iter().find_map(|size| {
+            if !heap_room_for(size) {
+                return None;
+            }
             let layout = core::alloc::Layout::from_size_align(size, 16).ok()?;
             Some((crate::heap::HEAP.allocate(layout)?, size))
         }) else {
@@ -437,6 +749,8 @@ struct OpenHandle {
     open: bool,
     /// Written through this handle since it was opened (scanned on close).
     dirty: bool,
+    /// `handle_owner` when it was opened, 0 for none.
+    owner: u64,
 }
 
 impl OpenHandle {
@@ -446,6 +760,7 @@ impl OpenHandle {
         cursor: 0,
         open: false,
         dirty: false,
+        owner: 0,
     };
 }
 
@@ -631,7 +946,10 @@ impl Vfs {
             let Ok(name) = core::str::from_utf8(&name_buf[..name_len]) else {
                 continue;
             };
-            if self.find_child(data_node, name).is_some() {
+            if listed(&RESERVED_DATA, name)
+                || entry.bytes as usize > MUTABLE_FILE_BYTES
+                || self.find_child(data_node, name).is_some()
+            {
                 continue;
             }
             let slot = {
@@ -748,6 +1066,14 @@ impl Vfs {
         mode: u16,
         data: &'static [u8],
     ) -> Result<u16, VfsError> {
+        if storage_limited() {
+            let empty = (1..self.node_count)
+                .filter(|index| self.nodes[*index].kind == NodeKind::Empty)
+                .count();
+            if MAX_NODES - self.node_count + empty <= NODE_RESERVE {
+                return Err(VfsError::NodeLimit);
+            }
+        }
         let index = if let Some(index) =
             (1..self.node_count).find(|index| self.nodes[*index].kind == NodeKind::Empty)
         {
@@ -779,6 +1105,9 @@ impl Vfs {
             return Err(VfsError::PermissionDenied);
         }
         let persist = self.find_child(ROOT_NODE, "data") == Some(parent);
+        if persist && listed(&RESERVED_DATA, name) {
+            return Err(VfsError::PermissionDenied);
+        }
         if persist {
             let short = vfs_dir_name_to_short(name).ok_or(VfsError::PersistNameUnsupported)?;
             if !fat::create_root_directory(&short) {
@@ -1083,7 +1412,7 @@ impl Vfs {
     }
 
     /// How protected an entry `name` in directory `parent` is (see
-    /// `PROTECTED`), whether it exists yet or not.
+    /// `data_protection`), whether it exists yet or not.
     fn protection_of(&self, parent: u16, name: &str) -> Protection {
         let Some(data) = self.find_child(ROOT_NODE, "data") else {
             return Protection::None;
@@ -1091,10 +1420,7 @@ impl Vfs {
         let (mut cursor, mut entry) = (parent, name);
         for _ in 0..MAX_DEPTH + 1 {
             if cursor == data {
-                return PROTECTED
-                    .iter()
-                    .find(|(protected, _)| *protected == entry)
-                    .map_or(Protection::None, |(_, protection)| *protection);
+                return data_protection(entry);
             }
             let stored = &self.nodes[cursor as usize];
             if cursor == ROOT_NODE || stored.parent == ORPHAN || stored.kind == NodeKind::Empty {
@@ -1343,6 +1669,9 @@ impl Vfs {
         }
         Self::guard(self.protection_of(parent, name), true)?;
         let persist = self.find_child(ROOT_NODE, "data") == Some(parent);
+        if persist && listed(&RESERVED_DATA, name) {
+            return Err(VfsError::PermissionDenied);
+        }
         let short_name = if persist {
             Some(vfs_name_to_short(name).ok_or(VfsError::PersistNameUnsupported)?)
         } else {
@@ -1350,6 +1679,9 @@ impl Vfs {
         };
         let slot = {
             let mut files = MUTABLE_FILES.lock();
+            if storage_limited() && files.iter().filter(|file| !file.used).count() <= FILE_RESERVE {
+                return Err(VfsError::NodeLimit);
+            }
             let Some(slot) = files.iter().position(|file| !file.used) else {
                 return Err(VfsError::NodeLimit);
             };
@@ -1408,6 +1740,9 @@ impl Vfs {
         Self::guard(self.protection_of(parent, name), true)?;
         let slot = {
             let mut files = MUTABLE_FILES.lock();
+            if storage_limited() && files.iter().filter(|file| !file.used).count() <= FILE_RESERVE {
+                return Err(VfsError::NodeLimit);
+            }
             let Some(slot) = files.iter().position(|file| !file.used) else {
                 return Err(VfsError::NodeLimit);
             };
@@ -1423,6 +1758,10 @@ impl Vfs {
         match self.add_node(NodeKind::Symlink, parent, name, 0o777, &[]) {
             Ok(node) => {
                 self.nodes[node as usize].storage = slot as u8;
+                // /proc's own links are drawn for the asking program but
+                // are the kernel's.
+                self.nodes[node as usize].program_link =
+                    caller_restricted() && current_scope() & SCOPE_PROCFS == 0;
                 Ok(node)
             }
             Err(failure) => {
@@ -1463,6 +1802,9 @@ impl Vfs {
             if stored.kind != NodeKind::Symlink {
                 return Ok(self.content(current));
             }
+            if stored.program_link && !caller_restricted() {
+                return Err(VfsError::PermissionDenied);
+            }
             let (target_buf, target_len) = {
                 let files = MUTABLE_FILES.lock();
                 let file = &files[stored.storage as usize];
@@ -1493,6 +1835,7 @@ impl Vfs {
                 let len = parent_len + 1 + bytes.len();
                 core::str::from_utf8(&joined[..len]).map_err(|_| VfsError::InvalidPath)?
             };
+            guard_backing(resolved)?;
             current = self.resolve(resolved)?;
         }
         Err(VfsError::TooManyLinks)
@@ -1519,6 +1862,19 @@ impl Vfs {
     }
 
     fn open_node(&mut self, node: u16) -> Result<u32, VfsError> {
+        self.open_node_for(node, handle_owner())
+    }
+
+    fn open_node_for(&mut self, node: u16, owner: Option<u64>) -> Result<u32, VfsError> {
+        let free = self.handles.iter().filter(|handle| !handle.open).count();
+        let held = self
+            .handles
+            .iter()
+            .filter(|handle| handle.open && Some(handle.owner) == owner)
+            .count();
+        if !may_hold_handle(owner, free, held) {
+            return Err(VfsError::HandleLimit);
+        }
         let slot = self
             .handles
             .iter()
@@ -1531,6 +1887,7 @@ impl Vfs {
             cursor: 0,
             open: true,
             dirty: false,
+            owner: owner.unwrap_or(0),
         };
         Ok(((generation as u32) << 16) | slot as u32)
     }
@@ -1974,6 +2331,7 @@ fn is_mounted_descriptor(descriptor: u32) -> bool {
 }
 
 pub fn file(path: &str) -> Result<FileView, VfsError> {
+    guard_backing(path)?;
     if home(path).is_some() || crate::overlay::replaced(path) {
         // Views of persistent files would have to be 'static; use open+read.
         return Err(VfsError::NotFound);
@@ -2001,12 +2359,17 @@ pub fn needs_buffer(path: &str) -> bool {
 }
 
 pub fn metadata(path: &str) -> Result<Metadata, VfsError> {
-    if let Some(mapped) = crate::procfs::resolve(path) {
-        return metadata(mapped.as_str());
+    if let Some(view) = self_view(path) {
+        return metadata(view.as_str());
+    }
+    guard_backing(path)?;
+    if let Some(mapped) = as_procfs(|| crate::procfs::resolve(path)) {
+        return as_procfs(|| metadata(mapped.as_str()));
     }
     if let Some(mapped) = crate::mounts::resolve(path) {
         return metadata(mapped.as_str());
     }
+    guard_locked(path, Reach::Look)?;
     if let Some((mount, rest)) = home(path) {
         return datafs::metadata(mount, rest);
     }
@@ -2022,12 +2385,17 @@ pub(crate) fn lower_metadata(path: &str) -> Result<Metadata, VfsError> {
 
 /// Like `metadata`, but a final-component symlink is described, not followed.
 pub fn symlink_metadata(path: &str) -> Result<Metadata, VfsError> {
-    if let Some(mapped) = crate::procfs::resolve(path) {
-        return symlink_metadata(mapped.as_str());
+    if let Some(view) = self_view(path) {
+        return symlink_metadata(view.as_str());
+    }
+    guard_backing(path)?;
+    if let Some(mapped) = as_procfs(|| crate::procfs::resolve(path)) {
+        return as_procfs(|| symlink_metadata(mapped.as_str()));
     }
     if let Some(mapped) = crate::mounts::resolve(path) {
         return symlink_metadata(mapped.as_str());
     }
+    guard_locked(path, Reach::Look)?;
     if let Some((mount, rest)) = home(path) {
         return datafs::metadata(mount, rest);
     }
@@ -2066,12 +2434,16 @@ pub fn open_file(
     mode: u16,
     write: bool,
 ) -> Result<u32, VfsError> {
+    if let Some(view) = self_view(path) {
+        return open_file(view.as_str(), create, exclusive, truncate, mode, write);
+    }
+    guard_backing(path)?;
     if crate::procfs::is_virtual_path(path) {
         if create || truncate || write {
             return Err(VfsError::PermissionDenied);
         }
-        let mapped = crate::procfs::resolve(path).ok_or(VfsError::NotFound)?;
-        return open_file(mapped.as_str(), false, false, false, 0, false);
+        let mapped = as_procfs(|| crate::procfs::resolve(path)).ok_or(VfsError::NotFound)?;
+        return as_procfs(|| open_file(mapped.as_str(), false, false, false, 0, false));
     }
     if let Some(mapped) = crate::mounts::resolve(path) {
         return open_file(mapped.as_str(), create, exclusive, truncate, mode, write);
@@ -2079,6 +2451,7 @@ pub fn open_file(
     if create || truncate || write {
         guard_path(path)?;
     }
+    guard_locked(path, Reach::Enter)?;
     if let Some((mount, rest)) = home(path) {
         let descriptor = datafs::open_file(mount, rest, create, exclusive, truncate, write, path)?;
         if write || truncate {
@@ -2133,6 +2506,7 @@ pub(crate) fn lower_open_file(
 const HOME_FILE_MAX: usize = 4 * 1024 * 1024;
 
 struct HomeFileBuffer(core::cell::UnsafeCell<[u8; HOME_FILE_MAX]>);
+// SAFETY: only touched while holding `HOME_FILE_LOCK`.
 unsafe impl Sync for HomeFileBuffer {}
 
 static HOME_FILE_BUFFER: HomeFileBuffer =
@@ -2151,6 +2525,7 @@ static HOME_FILE_LOCK: TicketLock<()> = TicketLock::new(());
 /// other read of a `/home` path. `action` must not itself open another
 /// `/home`/`/media` file (that would deadlock on `HOME_FILE_LOCK`).
 pub fn with_home_file<R>(path: &str, action: impl FnOnce(&[u8], u16) -> R) -> Result<R, VfsError> {
+    guard_backing(path)?;
     if let Some(mapped) = crate::mounts::resolve(path) {
         return with_home_file(mapped.as_str(), action);
     }
@@ -2190,6 +2565,10 @@ pub fn with_home_file<R>(path: &str, action: impl FnOnce(&[u8], u16) -> R) -> Re
 /// Opens a file for reading without realtime scanning: for the scanner's own
 /// use, which must not recurse into itself.
 pub fn open_file_raw(path: &str) -> Result<u32, VfsError> {
+    if let Some(view) = self_view(path) {
+        return open_file_raw(view.as_str());
+    }
+    guard_backing(path)?;
     if let Some(mapped) = crate::mounts::resolve(path) {
         return open_file_raw(mapped.as_str());
     }
@@ -2209,12 +2588,17 @@ pub(crate) fn lower_open_raw(path: &str) -> Result<u32, VfsError> {
 }
 
 pub fn open_directory(path: &str) -> Result<u32, VfsError> {
-    if let Some(mapped) = crate::procfs::resolve(path) {
-        return open_directory(mapped.as_str());
+    if let Some(view) = self_view(path) {
+        return open_directory(view.as_str());
+    }
+    guard_backing(path)?;
+    if let Some(mapped) = as_procfs(|| crate::procfs::resolve(path)) {
+        return as_procfs(|| open_directory(mapped.as_str()));
     }
     if let Some(mapped) = crate::mounts::resolve(path) {
         return open_directory(mapped.as_str());
     }
+    guard_locked(path, Reach::Enter)?;
     if let Some((mount, rest)) = home(path) {
         return datafs::open_directory(mount, rest);
     }
@@ -2233,9 +2617,38 @@ pub fn next_directory_entry(descriptor: u32) -> Result<Option<DirectoryEntry>, V
         return crate::overlay::next_entry(descriptor);
     }
     if is_mounted_descriptor(descriptor) {
-        return datafs::next_directory_entry(descriptor);
+        loop {
+            let entry = datafs::next_directory_entry(descriptor)?;
+            if !entry.is_some_and(|entry| hidden_in_decoy(descriptor, &entry)) {
+                return Ok(entry);
+            }
+        }
     }
-    FILESYSTEM.lock().next_directory_entry(descriptor)
+    let listing_proc = FILESYSTEM
+        .lock()
+        .handle_path(descriptor)
+        .is_some_and(|(bytes, length)| &bytes[..length] == b"/tmp/.proc");
+    loop {
+        let entry = FILESYSTEM.lock().next_directory_entry(descriptor)?;
+        match entry {
+            Some(mut entry) if listing_proc => {
+                // Each process's `/proc/self` is `.self<pid>` (`self_view`):
+                // the caller's own shows as `self`, the others not at all.
+                let name = &entry.name[..entry.name_len as usize];
+                let Some(owner) = name.strip_prefix(b".self") else {
+                    return Ok(Some(entry));
+                };
+                let mut own = crate::shell::Text::<24>::new();
+                let _ = write!(own, "{}", crate::procfs::current_pid());
+                if owner == own.as_str().as_bytes() {
+                    entry.name[..4].copy_from_slice(b"self");
+                    entry.name_len = 4;
+                    return Ok(Some(entry));
+                }
+            }
+            other => return Ok(other),
+        }
+    }
 }
 
 pub fn read(descriptor: u32, destination: &mut [u8]) -> Result<usize, VfsError> {
@@ -2315,6 +2728,10 @@ pub fn close(descriptor: u32) -> Result<(), VfsError> {
 }
 
 pub fn create_directory(path: &str, mode: u16) -> Result<(), VfsError> {
+    if let Some(view) = self_view(path) {
+        return create_directory(view.as_str(), mode);
+    }
+    guard_backing(path)?;
     if crate::mounts::is_mount_point(path) {
         return Err(VfsError::Exists);
     }
@@ -2322,6 +2739,7 @@ pub fn create_directory(path: &str, mode: u16) -> Result<(), VfsError> {
         return create_directory(mapped.as_str(), mode);
     }
     guard_path(path)?;
+    guard_locked(path, Reach::Enter)?;
     if let Some((mount, rest)) = home(path) {
         return datafs::create_directory(mount, rest);
     }
@@ -2336,6 +2754,10 @@ pub fn create_directory(path: &str, mode: u16) -> Result<(), VfsError> {
 /// `Filesystem::create_symlink`): only the in-memory tmpfs subtree (`/tmp`)
 /// can hold one.
 pub fn symlink(path: &str, target: &str) -> Result<(), VfsError> {
+    if let Some(view) = self_view(path) {
+        return symlink(view.as_str(), target);
+    }
+    guard_backing(path)?;
     if home(path).is_some() || crate::mounts::resolve(path).is_some() {
         return Err(VfsError::PermissionDenied);
     }
@@ -2345,8 +2767,12 @@ pub fn symlink(path: &str, target: &str) -> Result<(), VfsError> {
 /// The literal target string a symlink at `path` was created with - `path`
 /// itself must name the symlink, since this never follows it.
 pub fn readlink(path: &str, buffer: &mut [u8]) -> Result<usize, VfsError> {
-    if let Some(mapped) = crate::procfs::resolve(path) {
-        return readlink(mapped.as_str(), buffer);
+    if let Some(view) = self_view(path) {
+        return readlink(view.as_str(), buffer);
+    }
+    guard_backing(path)?;
+    if let Some(mapped) = as_procfs(|| crate::procfs::resolve(path)) {
+        return as_procfs(|| readlink(mapped.as_str(), buffer));
     }
     if home(path).is_some() || crate::mounts::resolve(path).is_some() {
         return Err(VfsError::NotFound);
@@ -2355,6 +2781,10 @@ pub fn readlink(path: &str, buffer: &mut [u8]) -> Result<usize, VfsError> {
 }
 
 pub fn remove(path: &str, directory: bool) -> Result<(), VfsError> {
+    if let Some(view) = self_view(path) {
+        return remove(view.as_str(), directory);
+    }
+    guard_backing(path)?;
     if crate::mounts::is_mount_point(path) {
         return Err(VfsError::Busy);
     }
@@ -2362,6 +2792,7 @@ pub fn remove(path: &str, directory: bool) -> Result<(), VfsError> {
         return remove(mapped.as_str(), directory);
     }
     guard_path(path)?;
+    guard_locked(path, Reach::Move)?;
     if let Some((mount, rest)) = home(path) {
         return datafs::remove(mount, rest, directory);
     }
@@ -2390,14 +2821,27 @@ pub(crate) fn move_across(source: &str, destination: &str, replace: bool) -> Res
         }
     };
     let mut buffer = [0u8; 4096];
+    let mut copied = crate::auth::Sha256::new();
     let mut failure = None;
-    loop {
+    'copy: loop {
         match read(input, &mut buffer) {
             Ok(0) => break,
             Ok(count) => {
-                if let Err(error) = write(output, &buffer[..count], false) {
-                    failure = Some(error);
-                    break;
+                copied.update(&buffer[..count]);
+                // A short write (a nearly full stick) is finished, not dropped.
+                let mut done = 0;
+                while done < count {
+                    match write(output, &buffer[done..count], false) {
+                        Ok(0) => {
+                            failure = Some(VfsError::NoSpace);
+                            break 'copy;
+                        }
+                        Ok(written) => done += written,
+                        Err(error) => {
+                            failure = Some(error);
+                            break 'copy;
+                        }
+                    }
                 }
             }
             Err(error) => {
@@ -2408,11 +2852,71 @@ pub(crate) fn move_across(source: &str, destination: &str, replace: bool) -> Res
     }
     let _ = close(input);
     let _ = close(output);
+    // The original goes only once the copy, written out (closed) and read
+    // back, has the same bytes (rule 14).
+    if failure.is_none() && file_digest(destination) != Some(copied.finish()) {
+        failure = Some(VfsError::NoSpace);
+    }
     if let Some(error) = failure {
         let _ = remove(destination, false);
         return Err(error);
     }
     remove(source, false)
+}
+
+/// SHA-256 of the file at `path` as read back now.
+fn file_digest(path: &str) -> Option<[u8; 32]> {
+    let handle = open_file_raw(path).ok()?;
+    let mut hash = crate::auth::Sha256::new();
+    let mut chunk = [0u8; 4096];
+    let ok = loop {
+        match read(handle, &mut chunk) {
+            Ok(0) => break true,
+            Ok(count) => hash.update(&chunk[..count]),
+            Err(_) => break false,
+        }
+    };
+    let _ = close(handle);
+    ok.then(|| hash.finish())
+}
+
+/// A move between volumes gives the destination the source's exact bytes
+/// and only then removes the source; one that can't finish leaves the
+/// source alone.
+#[cfg(feature = "boot-test")]
+pub fn move_across_self_test() -> bool {
+    const SOURCE: &str = "/tmp/move-test.bin";
+    const TARGET: &str = "/home/move-test.bin";
+    if crate::datafs::route(TARGET).is_none() {
+        return true;
+    }
+    let mut pattern = [0u8; 10_000];
+    for (index, byte) in pattern.iter_mut().enumerate() {
+        *byte = (index * 31 % 251) as u8;
+    }
+    let _ = remove(TARGET, false);
+    let written = open_file(SOURCE, true, true, true, 0o644, true).is_ok_and(|handle| {
+        let ok = write(handle, &pattern, false) == Ok(pattern.len());
+        let _ = close(handle);
+        ok
+    });
+    let moved = written && rename(SOURCE, TARGET).is_ok();
+    let mut back = [0u8; 10_001];
+    let mut length = 0;
+    if let Ok(handle) = open_file_raw(TARGET) {
+        while let Ok(count) = read(handle, &mut back[length..]) {
+            if count == 0 {
+                break;
+            }
+            length += count;
+        }
+        let _ = close(handle);
+    }
+    let same = length == pattern.len() && back[..length] == pattern[..];
+    let source_gone = metadata(SOURCE).is_err();
+    let _ = remove(TARGET, false);
+    let _ = remove(SOURCE, false);
+    moved && same && source_gone
 }
 
 /// Rewrites a rename's paths through the bind table; `None` when neither is
@@ -2436,43 +2940,61 @@ fn bound_rename_paths(
 }
 
 pub fn rename(source: &str, destination: &str) -> Result<(), VfsError> {
+    guard_backing(source)?;
+    guard_backing(destination)?;
     if let Some((from, to)) = bound_rename_paths(source, destination)? {
         return rename(from.as_str(), to.as_str());
     }
     guard_path(source)?;
     guard_path(destination)?;
+    guard_locked(source, Reach::Move)?;
+    guard_locked(destination, Reach::Move)?;
     if let Some(result) = crate::overlay::rename(source, destination, false) {
         return result;
     }
-    match (home(source), home(destination)) {
+    let result = match (home(source), home(destination)) {
         (Some((from_mount, from)), Some((to_mount, to))) if from_mount == to_mount => {
             datafs::rename(from_mount, from, to, true)
         }
         (None, None) => FILESYSTEM.lock().rename(source, destination),
         _ => move_across(source, destination, true),
+    };
+    if result.is_ok() {
+        locks_follow(source, destination);
     }
+    result
 }
 
 pub fn rename_noreplace(source: &str, destination: &str) -> Result<(), VfsError> {
+    guard_backing(source)?;
+    guard_backing(destination)?;
     if let Some((from, to)) = bound_rename_paths(source, destination)? {
         return rename_noreplace(from.as_str(), to.as_str());
     }
     guard_path(source)?;
     guard_path(destination)?;
+    guard_locked(source, Reach::Move)?;
+    guard_locked(destination, Reach::Move)?;
     if let Some(result) = crate::overlay::rename(source, destination, true) {
         return result;
     }
-    match (home(source), home(destination)) {
+    let result = match (home(source), home(destination)) {
         (Some((from_mount, from)), Some((to_mount, to))) if from_mount == to_mount => {
             datafs::rename(from_mount, from, to, false)
         }
         (None, None) => FILESYSTEM.lock().rename_noreplace(source, destination),
         _ => move_across(source, destination, false),
+    };
+    if result.is_ok() {
+        locks_follow(source, destination);
     }
+    result
 }
 
 /// Another name for a file (`link`); only in-memory files can have one.
 pub fn link(source: &str, destination: &str) -> Result<(), VfsError> {
+    guard_backing(source)?;
+    guard_backing(destination)?;
     if let Some(mapped) = crate::mounts::resolve(source) {
         return link(mapped.as_str(), destination);
     }
@@ -2490,6 +3012,7 @@ pub fn link(source: &str, destination: &str) -> Result<(), VfsError> {
 /// Sets the modification time of in-memory file `path`; other filesystems
 /// keep theirs.
 pub fn set_modified(path: &str, seconds: u64) -> Result<(), VfsError> {
+    guard_backing(path)?;
     if let Some(mapped) = crate::mounts::resolve(path) {
         return set_modified(mapped.as_str(), seconds);
     }
@@ -2515,10 +3038,12 @@ pub fn link_count(inode: u64) -> u32 {
 }
 
 pub fn chmod(path: &str, mode: u16) -> Result<(), VfsError> {
+    guard_backing(path)?;
     if let Some(mapped) = crate::mounts::resolve(path) {
         return chmod(mapped.as_str(), mode);
     }
     guard_path(path)?;
+    guard_locked(path, Reach::Enter)?;
     if let Some((mount, rest)) = home(path) {
         return datafs::chmod(mount, rest, mode);
     }
@@ -2563,6 +3088,267 @@ fn guard_descriptor(descriptor: u32) -> Result<(), VfsError> {
     match datafs::descriptor_path(descriptor) {
         Some((bytes, length)) => guard_path(core::str::from_utf8(&bytes[..length]).unwrap_or("/x")),
         None => Ok(()),
+    }
+}
+
+/// The 2026-12-05 audit's file-protection fixes, checked at boot.
+#[cfg(feature = "boot-test")]
+pub struct HardeningTest {
+    /// S35: the boot partition's own big files can't be made or seen in /data.
+    pub reserved: bool,
+    /// S2: /data is the system's unless listed; secrets stay unreadable.
+    pub data_default: bool,
+    /// S4: the restricted scope belongs to the task and is restored.
+    pub scope: bool,
+    /// S3: a locked folder is closed to programs, `..` included.
+    pub locks: bool,
+    /// S3: a locked folder's parent can't be moved by a program, and a
+    /// move by the desktop takes the lock along.
+    pub lock_moves: bool,
+    /// S21: `/proc`'s backing files are out of reach, links and `..` included.
+    pub proc_backing: bool,
+    /// Rule 15: a link a program planted is not followed by the kernel.
+    pub program_links: bool,
+    pub verified: bool,
+}
+
+/// File contents may not take the kernel heap below a quarter of its size
+/// (at least 4 MiB): a program filling `/tmp` would otherwise leave the
+/// kernel's own allocations failing, which stops the system.
+fn heap_floor() -> usize {
+    (crate::heap::HEAP.stats().total_bytes / 4).max(4 << 20)
+}
+
+fn heap_room_for(size: usize) -> bool {
+    crate::heap::HEAP
+        .stats()
+        .free_bytes
+        .checked_sub(size)
+        .is_some_and(|left| left >= heap_floor())
+}
+
+/// A `/tmp` file grown until refused leaves the heap floor free, and the
+/// kernel can still allocate. Returns (MiB the file reached, verified).
+#[cfg(feature = "boot-test")]
+pub fn heap_floor_self_test() -> (usize, bool) {
+    const PATH: &str = "/tmp/heap-floor-test";
+    static ZERO: [u8; 64 * 1024] = [0; 64 * 1024];
+    let _ = remove(PATH, false);
+    let Ok(descriptor) = open_file(PATH, true, true, true, 0o600, true) else {
+        return (0, false);
+    };
+    let mut written = 0usize;
+    let refused = loop {
+        match write(descriptor, &ZERO, false) {
+            Ok(count) if count > 0 => written += count,
+            Err(VfsError::NoSpace) => break true,
+            _ => break false,
+        }
+        if written > TMP_FILE_BYTES {
+            break false;
+        }
+    };
+    let kept = crate::heap::HEAP.stats().free_bytes >= heap_floor();
+    let mut probe = alloc::vec::Vec::<u8>::new();
+    let kernel_ok = probe.try_reserve(1 << 20).is_ok();
+    drop(probe);
+    let _ = close(descriptor);
+    let removed = remove(PATH, false).is_ok();
+    (written >> 20, refused && kept && kernel_ok && removed)
+}
+
+/// B8: one unelevated program holds at most `HANDLES_PER_PROGRAM` open
+/// files, all of them together leave `HANDLE_RESERVE` for the kernel.
+/// Returns (first program, second, all programs, kernel, verified).
+#[cfg(feature = "boot-test")]
+pub fn handle_quota_self_test() -> (usize, usize, usize, usize, bool) {
+    fn fill(
+        fs: &mut Vfs,
+        owner: Option<u64>,
+        held: &mut [u32; MAX_HANDLES],
+        count: &mut usize,
+    ) -> usize {
+        let start = *count;
+        while *count < MAX_HANDLES {
+            let Ok(descriptor) = fs.open_node_for(ROOT_NODE, owner) else {
+                break;
+            };
+            held[*count] = descriptor;
+            *count += 1;
+        }
+        *count - start
+    }
+    let mut fs = FILESYSTEM.lock();
+    let free = fs.handles.iter().filter(|handle| !handle.open).count();
+    let mut held = [0u32; MAX_HANDLES];
+    let mut count = 0;
+    let first = fill(&mut fs, Some(0xb8_0001), &mut held, &mut count);
+    let second = fill(&mut fs, Some(0xb8_0002), &mut held, &mut count);
+    let mut programs = first + second;
+    for owner in 0xb8_0003..0xb8_0010 {
+        programs += fill(&mut fs, Some(owner), &mut held, &mut count);
+    }
+    let kernel = fill(&mut fs, None, &mut held, &mut count);
+    let closed = held[..count]
+        .iter()
+        .all(|&descriptor| fs.close(descriptor).is_ok());
+    let verified = free > HANDLE_RESERVE + 2 * HANDLES_PER_PROGRAM
+        && first == HANDLES_PER_PROGRAM
+        && second == HANDLES_PER_PROGRAM
+        && programs == free - HANDLE_RESERVE
+        && kernel == HANDLE_RESERVE
+        && closed
+        && fs.handles.iter().filter(|handle| !handle.open).count() == free;
+    (first, second, programs, kernel, verified)
+}
+
+#[cfg(feature = "boot-test")]
+pub fn hardening_self_test() -> HardeningTest {
+    use VfsError::{NotFound, PermissionDenied};
+    let reserved = open_file("/data/HOME", true, false, true, 0o644, true) == Err(PermissionDenied)
+        && create_directory("/data/VMLINUZ", 0o755) == Err(PermissionDenied)
+        && metadata("/data/ROOTFS").err() == Some(NotFound)
+        && metadata("/data/HOME").err() == Some(NotFound);
+
+    // Checked without making or deleting boot-partition files.
+    let data_default = matches!(data_protection("HARDEN.TXT"), Protection::Changes)
+        && matches!(data_protection("WIFI.DAT"), Protection::Secret)
+        && matches!(data_protection("locked.dat"), Protection::Secret)
+        && matches!(data_protection("Notes"), Protection::None)
+        && as_user(true, || {
+            open_file("/data/NEWFILE.TXT", true, false, true, 0o644, true) == Err(PermissionDenied)
+                && create_directory("/data/NEWDIR", 0o755) == Err(PermissionDenied)
+                && open_file("/data/LOCKED.DAT", true, false, false, 0o600, false)
+                    == Err(PermissionDenied)
+        });
+
+    let before = current_scope();
+    let scope = !caller_restricted()
+        && as_user(true, || {
+            caller_restricted()
+                && crate::scheduler::file_scope() == SCOPE_RESTRICTED
+                && as_system(|| !caller_restricted())
+                && as_user(false, || !caller_restricted())
+                && caller_restricted()
+        })
+        && current_scope() == before
+        && !caller_restricted();
+
+    let folder = "/home/Documents/HardenLock";
+    let inner = "/home/Documents/HardenLock/secret.txt";
+    let _ = create_directory("/home/Documents", 0o755);
+    let prepared = create_directory(folder, 0o755).is_ok()
+        && open_file(inner, true, false, true, 0o644, true).is_ok_and(|descriptor| {
+            write(descriptor, b"x", false).is_ok() && close(descriptor).is_ok()
+        })
+        && crate::settings::set_folder_locked(folder, true);
+    let locks = prepared
+        && as_user(true, || {
+            open_file(inner, false, false, false, 0, false) == Err(PermissionDenied)
+                && open_file(
+                    "/home/Documents/../Documents/HardenLock/secret.txt",
+                    false,
+                    false,
+                    false,
+                    0,
+                    false,
+                ) == Err(PermissionDenied)
+                && open_file(
+                    "/home//documents/hardenlock/secret.txt",
+                    false,
+                    false,
+                    false,
+                    0,
+                    false,
+                ) == Err(PermissionDenied)
+                && open_directory(folder) == Err(PermissionDenied)
+                && metadata(folder).is_ok()
+                && metadata(inner).err() == Some(PermissionDenied)
+                && open_file(
+                    "/home/Documents/HardenLock/new.txt",
+                    true,
+                    false,
+                    true,
+                    0o644,
+                    true,
+                ) == Err(PermissionDenied)
+        })
+        && open_file(inner, false, false, false, 0, false)
+            .is_ok_and(|descriptor| close(descriptor).is_ok());
+    let moved = "/home/Documents/HardenMoved";
+    let lock_moves = locks
+        && as_user(true, || {
+            rename(folder, moved) == Err(PermissionDenied)
+                && remove(folder, true) == Err(PermissionDenied)
+        })
+        && rename(folder, moved).is_ok()
+        && crate::settings::locked_folder(moved) == Some(moved.len())
+        && crate::settings::locked_folder(folder).is_none()
+        && as_user(true, || {
+            open_file(
+                "/home/Documents/HardenMoved/secret.txt",
+                false,
+                false,
+                false,
+                0,
+                false,
+            ) == Err(PermissionDenied)
+        });
+    for path in [folder, moved] {
+        crate::settings::set_folder_locked(path, false);
+    }
+    for path in [inner, "/home/Documents/HardenMoved/secret.txt"] {
+        let _ = remove(path, false);
+    }
+    for path in [folder, moved] {
+        let _ = remove(path, true);
+    }
+    let proc_readable = open_file("/proc/version", false, false, false, 0, false)
+        .is_ok_and(|descriptor| close(descriptor).is_ok());
+    let proc_backing = proc_readable
+        && open_file("/tmp/.proc/version", false, false, false, 0, false) == Err(NotFound)
+        && open_file("/tmp/x/../.proc/version", false, false, false, 0, false) == Err(NotFound)
+        && open_file("/tmp/.dev/stdin", true, false, true, 0o644, true) == Err(NotFound)
+        && remove("/tmp/.proc", true) == Err(NotFound)
+        && symlink("/tmp/harden-link", "/tmp/.proc/version").is_ok()
+        && open_file("/tmp/harden-link", false, false, false, 0, false) == Err(NotFound)
+        && remove("/tmp/harden-link", false).is_ok()
+        && as_user(true, || {
+            open_file("/tmp/.proc/self/status", false, false, false, 0, false) == Err(NotFound)
+        });
+    // Leave /tmp as the later boot checks expect it.
+    as_procfs(|| {
+        let _ = remove("/tmp/.proc/version", false);
+        let _ = remove("/tmp/.proc", true);
+    });
+    let target = "/tmp/harden-target";
+    let readable = |path: &str| {
+        open_file(path, false, false, false, 0, false)
+            .is_ok_and(|descriptor| close(descriptor).is_ok())
+    };
+    let program_links = open_file(target, true, true, false, 0o644, true)
+        .is_ok_and(|descriptor| close(descriptor).is_ok())
+        && as_user(true, || symlink("/tmp/harden-planted", target).is_ok())
+        && symlink("/tmp/harden-own", target).is_ok()
+        && as_user(true, || readable("/tmp/harden-planted"))
+        && open_file("/tmp/harden-planted", false, false, false, 0, false) == Err(PermissionDenied)
+        && open_file("/tmp/harden-planted", true, false, true, 0o644, true)
+            == Err(PermissionDenied)
+        && readable("/tmp/harden-own");
+    for path in ["/tmp/harden-planted", "/tmp/harden-own", target] {
+        let _ = remove(path, false);
+    }
+    let verified =
+        reserved && data_default && scope && locks && lock_moves && proc_backing && program_links;
+    HardeningTest {
+        reserved,
+        data_default,
+        scope,
+        locks,
+        lock_moves,
+        proc_backing,
+        program_links,
+        verified,
     }
 }
 

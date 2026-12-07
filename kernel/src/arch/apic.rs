@@ -44,6 +44,7 @@ pub fn initialize(acpi_address: u64) -> ApicReport {
     let mut base_msr = read_msr(APIC_BASE_MSR);
     if base_msr & APIC_GLOBAL_ENABLE == 0 {
         base_msr |= APIC_GLOBAL_ENABLE;
+        // SAFETY: only sets the APIC's global-enable bit; its base address stays.
         unsafe {
             write_msr(APIC_BASE_MSR, base_msr);
         }
@@ -76,10 +77,12 @@ pub fn initialize(acpi_address: u64) -> ApicReport {
         write(DIVIDE, 3);
         write(LVT_TIMER, (1 << 17) | TIMER_VECTOR);
         write(INITIAL_COUNT, counts);
+        // SAFETY: the local timer vector has its handler installed; nothing is held.
         unsafe {
             asm!("sti", options(nomem, nostack, preserves_flags));
         }
         while crate::arch::interrupts::local_timer_ticks() < 4 {
+            // SAFETY: interrupts are on (just above); the timer wakes the halt.
             unsafe {
                 asm!("hlt", options(nomem, nostack));
             }
@@ -117,6 +120,7 @@ pub fn start_timer(frequency: u32) -> bool {
     write(LVT_TIMER, (1 << 17) | TIMER_VECTOR);
     write(INITIAL_COUNT, count);
     TIMER_HZ.store(frequency, Ordering::Release);
+    // SAFETY: the local timer vector has its handler installed; nothing is held.
     unsafe {
         asm!("sti", options(nomem, nostack, preserves_flags));
     }
@@ -146,6 +150,7 @@ pub fn save_state() {
 pub fn resume_boot_cpu() -> bool {
     let saved = SAVED_BASE.load(Ordering::Acquire);
     if saved != 0 && read_msr(APIC_BASE_MSR) != saved {
+        // SAFETY: puts back the APIC base this processor had before sleep.
         unsafe { write_msr(APIC_BASE_MSR, saved) };
     }
     let id = initialize_secondary();
@@ -168,6 +173,7 @@ pub fn initialize_secondary() -> u32 {
     let mut base = read_msr(APIC_BASE_MSR);
     if base & APIC_GLOBAL_ENABLE == 0 {
         base |= APIC_GLOBAL_ENABLE;
+        // SAFETY: only sets the APIC's global-enable bit; its base address stays.
         unsafe {
             write_msr(APIC_BASE_MSR, base);
         }
@@ -205,6 +211,7 @@ pub fn start_processor(destination: u32, trampoline: u64) -> bool {
     // Up to 200 ms: a virtual processor can take that long to be scheduled.
     for _ in 0..1000 {
         delay(200_000);
+        // SAFETY: `stage` is the trampoline's flag word, a page the bootstrap processor set aside.
         if unsafe { core::ptr::read_volatile(stage) } != 0 {
             return true;
         }
@@ -233,6 +240,7 @@ fn send_ipi(destination: u32, command: u32) -> bool {
             write(ICR_HIGH, destination << 24);
             write(ICR_LOW, command);
         }
+        // SAFETY: x2APIC mode: the ICR MSR exists; the value is a well-formed IPI.
         2 => unsafe {
             write_msr(0x830, ((destination as u64) << 32) | command as u64);
         },
@@ -273,6 +281,7 @@ fn empty_report() -> ApicReport {
 
 fn read(register: u32) -> u32 {
     match MODE.load(Ordering::Acquire) {
+        // SAFETY: xAPIC mode: `BASE` is the APIC's register page, mapped uncached at init; `register` is an xAPIC register offset.
         1 => unsafe {
             core::ptr::read_volatile(
                 (BASE.load(Ordering::Acquire) + register as u64) as usize as *const u32,
@@ -285,12 +294,14 @@ fn read(register: u32) -> u32 {
 
 fn write(register: u32, value: u32) {
     match MODE.load(Ordering::Acquire) {
+        // SAFETY: xAPIC mode: `BASE` is the APIC's register page, mapped uncached at init; `register` is an xAPIC register offset.
         1 => unsafe {
             core::ptr::write_volatile(
                 (BASE.load(Ordering::Acquire) + register as u64) as usize as *mut u32,
                 value,
             );
         },
+        // SAFETY: x2APIC mode: the register's MSR exists.
         2 => unsafe {
             write_msr(0x800 + register / 16, value as u64);
         },
@@ -301,6 +312,7 @@ fn write(register: u32, value: u32) {
 fn read_msr(register: u32) -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: callers only name MSRs this processor has.
     unsafe {
         asm!(
             "rdmsr",
@@ -313,7 +325,10 @@ fn read_msr(register: u32) -> u64 {
     low as u64 | (high as u64) << 32
 }
 
+/// # Safety
+/// The caller knows what the new value of `register` does.
 unsafe fn write_msr(register: u32, value: u64) {
+    // SAFETY: the caller's.
     unsafe {
         asm!(
             "wrmsr",

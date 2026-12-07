@@ -6,6 +6,8 @@
 use super::*;
 
 const RECORDS: usize = 64;
+/// Most record locks one unelevated program may hold.
+const PER_PROCESS: usize = 16;
 const F_RDLCK: i16 = 0;
 const F_WRLCK: i16 = 1;
 const F_UNLCK: i16 = 2;
@@ -40,14 +42,45 @@ impl Record {
 
 static RECORDS_HELD: TicketLock<[Record; RECORDS]> = TicketLock::new([Record::EMPTY; RECORDS]);
 
+/// Whether process `pid` may hold one more record lock.
+fn room_for(records: &[Record; RECORDS], pid: u32) -> bool {
+    super::caller_unlimited()
+        || records
+            .iter()
+            .filter(|record| record.used && record.pid == pid)
+            .count()
+            < PER_PROCESS
+}
+
+/// `room_for` on a table where process 77 holds `PER_PROCESS` locks: full
+/// for it unless `elevated`, never for process 78.
+#[cfg(feature = "boot-test")]
+pub(super) fn share_self_test(elevated: bool) -> bool {
+    let mut records = [Record::EMPTY; RECORDS];
+    for (index, record) in records.iter_mut().take(PER_PROCESS).enumerate() {
+        *record = Record {
+            used: true,
+            file: 1,
+            owner: 77,
+            pid: 77,
+            start: index as u64,
+            end: index as u64 + 1,
+            write: true,
+        };
+    }
+    room_for(&records, 77) == elevated && room_for(&records, 78)
+}
+
 /// Removes `owner`'s locks on `file` within `start..end`, keeping the parts
-/// outside it. `Err(37)` if a split needs a slot and none is free.
+/// outside it. `Err(37)` if a split needs a slot and none is free, or would
+/// take process `pid` past its share.
 fn carve(
     records: &mut [Record; RECORDS],
     file: u64,
     owner: u64,
     start: u64,
     end: u64,
+    pid: u32,
 ) -> Result<(), u64> {
     for index in 0..RECORDS {
         let record = records[index];
@@ -59,6 +92,9 @@ fn carve(
         }
         let left = (record.start < start).then_some((record.start, start));
         let right = (record.end > end).then_some((end, record.end));
+        if left.is_some() && right.is_some() && !room_for(records, pid) {
+            return Err(37);
+        }
         records[index] = Record::EMPTY;
         for (from, to) in [left, right].into_iter().flatten() {
             let slot = records.iter().position(|slot| !slot.used).ok_or(37u64)?;
@@ -220,11 +256,14 @@ pub(super) fn command(process_fd: &ProcessFd, command: u64, address: u64) -> u64
             yield_in_syscall();
             continue;
         }
-        if let Err(code) = carve(&mut records, file, owner, start, end) {
+        if let Err(code) = carve(&mut records, file, owner, start, end, pid as u32) {
             return error(code);
         }
         if kind == F_UNLCK {
             return 0;
+        }
+        if !room_for(&records, pid as u32) {
+            return error(37);
         }
         let Some(slot) = records.iter().position(|slot| !slot.used) else {
             return error(37);

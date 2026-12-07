@@ -6,7 +6,7 @@ ticked off as items land. "Partly" items say what is still missing.
 ## Debian-powered apps (through the built-in Linux guest)
 
 - [x] Linux apps as real AerOS windows (own buffers, near-native drawing)
-- [x] App Store installing Debian apps (installs live in RAM for now)
+- [x] App Store installing Debian apps (kept across restarts on installed systems, in the data area behind the Linux root)
 - [x] Windows programs (Bottles, built on Wine, in the App Store)
 - [x] File converters in the App Store (LibreOffice, Switcheroo for pictures, HandBrake for video)
 - [x] Text recognition from pictures (Frog in the App Store; a built-in Photos app is still to come)
@@ -62,7 +62,7 @@ ticked off as items land. "Partly" items say what is still missing.
 - [x] GPU: Radeon display driver through the Linux driver adapter (acceleration still to come)
 - [x] Touchscreen driver (I2C-HID; needs testing on the laptop)
 - [ ] Precision touchpad over I2C-HID (the touchpad uses the PS/2 path today)
-- [ ] Phone as webcam, iPhone clipboard (clipboard done: Settings > Account > iPhone clipboard, with an iOS Shortcut; webcam next)
+- [ ] Phone as webcam, iPhone clipboard (the Shortcut-based iPhone link was removed in December 2026; planned again as a native iPhone app)
 - [ ] `.aer` app package format
 - [x] USB installer writer (Rufus-style): open a .img/.iso/.raw in Files with a stick plugged in, open it again to confirm, and it is written to the stick
 - [x] Self-healing system files (checked copies in /HEAL, repaired at boot)

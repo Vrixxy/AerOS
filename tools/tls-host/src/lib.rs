@@ -2,6 +2,8 @@
 //! against OpenSSL and published test vectors.
 #![allow(dead_code)]
 
+extern crate alloc;
+
 pub mod random {
     pub fn fill(_: &mut [u8]) -> bool {
         false

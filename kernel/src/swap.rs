@@ -3,9 +3,10 @@
 //! and read back (and the slot freed) when its owner touches it again. The
 //! page-table side is in `arch/paging.rs`; this module only stores pages.
 //!
-//! An area is taken from a partition that was formatted as swap (the
-//! `SWAPSPACE2` signature in its first page), so a disk that holds something
-//! else is never touched.
+//! An area is taken from a partition that was formatted as AerOS swap (the
+//! `SWAPSPACE2` signature in its first page and the label `aeros-swap`), so
+//! a disk that holds something else, Linux's own swap included, is never
+//! touched.
 //!
 //! Pages are encrypted on their way out (ChaCha20, a key made at first use and
 //! kept only in memory, a fresh nonce for every write), so what stays on the
@@ -18,6 +19,10 @@ const PAGE: usize = 4096;
 const SECTORS_PER_PAGE: u64 = 8;
 const MAX_SLOTS: usize = 16384;
 const SIGNATURE_AT: usize = 4086;
+/// The swap header's volume label (`mkswap -L aeros-swap`): another system's
+/// swap partition on the same machine is never taken.
+const LABEL_AT: usize = 1052;
+const LABEL: &[u8] = b"aeros-swap";
 
 struct State {
     key: Option<[u8; 32]>,
@@ -77,6 +82,7 @@ pub fn configure_partition(disk: Disk, first_lba: u64, sectors: u64) -> u32 {
     if sectors < 2 * SECTORS_PER_PAGE
         || !disk.read_run(first_lba, SECTORS_PER_PAGE as usize, &mut header)
         || &header[SIGNATURE_AT..SIGNATURE_AT + 10] != b"SWAPSPACE2"
+        || !header[LABEL_AT..LABEL_AT + LABEL.len()].eq_ignore_ascii_case(LABEL)
     {
         return 0;
     }

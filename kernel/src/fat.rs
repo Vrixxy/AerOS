@@ -1271,7 +1271,9 @@ fn allocate_cluster(volume: &Volume) -> Option<u32> {
     let mut sector = [0u8; 512];
     let mut loaded_lba = None;
     let max_cluster = volume.clusters as u32 + 2;
-    let hint = NEXT_FREE.load(core::sync::atomic::Ordering::Relaxed).clamp(2, max_cluster);
+    let hint = NEXT_FREE
+        .load(core::sync::atomic::Ordering::Relaxed)
+        .clamp(2, max_cluster);
     for cluster in (hint..max_cluster).chain(2..hint) {
         let byte_offset = cluster as u64 * entry_bytes;
         let lba = volume.first_fat + byte_offset / SECTOR_BYTES;

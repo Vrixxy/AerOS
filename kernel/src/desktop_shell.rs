@@ -56,21 +56,6 @@ impl DesktopState {
         super::panels::pin_power_menu(true, Some(0));
     }
 
-    #[allow(dead_code)]
-    pub(super) fn open_power_overlay(&mut self) {
-        if self.power_open || self.screen != Screen::Desktop {
-            return;
-        }
-        let now = crate::time::monotonic_nanoseconds();
-        self.set_overlay(Overlay::None);
-        self.clip_open = false;
-        self.power_open = true;
-        self.power_at_ns = now;
-        self.power_focus = 0;
-        self.power_flyout = false;
-        self.motion_until_ns = self.motion_until_ns.max(now + POWER_OPEN_NS + 80_000_000);
-    }
-
     pub(super) fn close_power_menu(&mut self) {
         if !self.power_open {
             return;

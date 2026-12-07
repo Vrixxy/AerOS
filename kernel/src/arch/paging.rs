@@ -162,6 +162,8 @@ pub fn initialize(frames: &mut FrameAllocator, cpu: &CpuInfo) -> Option<PagingSt
     let directory = pdpt.checked_add(PAGE_SIZE)?;
     let table = directory.checked_add(PAGE_SIZE)?;
     let probe = table.checked_add(PAGE_SIZE)?;
+    // SAFETY: frames taken from the allocator just above, identity-mapped
+    // and not yet in any table, so nothing else refers to them.
     unsafe {
         zero_page(root);
         zero_page(pdpt);
@@ -174,6 +176,8 @@ pub fn initialize(frames: &mut FrameAllocator, cpu: &CpuInfo) -> Option<PagingSt
     if previous == 0 {
         return None;
     }
+    // SAFETY: the firmware's live root (identity-mapped) into the fresh one,
+    // both whole 512-entry tables.
     unsafe {
         core::ptr::copy_nonoverlapping(
             previous as usize as *const u64,
@@ -235,10 +239,13 @@ pub fn initialize(frames: &mut FrameAllocator, cpu: &CpuInfo) -> Option<PagingSt
     }
     let root_table = root as usize as *mut u64;
     let high_index = (256..ENTRY_COUNT)
+        // SAFETY: the fresh root, indices < 512.
         .find(|index| unsafe { core::ptr::read_volatile(root_table.add(*index)) & PRESENT == 0 })?;
     let probe_virtual = canonical_base(high_index);
     let nx_enabled = cpu.nx && enable_nx();
     let leaf_flags = PRESENT | WRITABLE | if nx_enabled { NO_EXECUTE } else { 0 };
+    // SAFETY: the five fresh frames above (zeroed); `high_index` is a free
+    // upper-half slot, so the new root still maps everything the old one did.
     unsafe {
         core::ptr::write_volatile(root_table.add(high_index), pdpt | PRESENT | WRITABLE);
         core::ptr::write_volatile(pdpt as usize as *mut u64, directory | PRESENT | WRITABLE);
@@ -248,9 +255,11 @@ pub fn initialize(frames: &mut FrameAllocator, cpu: &CpuInfo) -> Option<PagingSt
     }
     let write_protect_enabled = enable_write_protect();
     let pattern = 0xa3e0_5c71_d94b_268fu64;
+    // SAFETY: `probe_virtual` maps the fresh probe frame (just linked).
     unsafe {
         core::ptr::write_volatile(probe_virtual as usize as *mut u64, pattern);
     }
+    // SAFETY: as above.
     let observed = unsafe { core::ptr::read_volatile(probe_virtual as usize as *const u64) };
     Some(PagingState {
         root_physical: root,
@@ -315,9 +324,11 @@ fn kernel_image() -> Option<(u64, u64)> {
             )
         };
         if magic == 0x5a4d && (0x40..0x400).contains(&pe_offset) {
+            // SAFETY: as above; `pe_offset` < 0x400 keeps it in the header.
             let signature =
                 unsafe { core::ptr::read_unaligned((page + pe_offset) as usize as *const u32) };
             if signature == 0x0000_4550 {
+                // SAFETY: as above.
                 let size = unsafe {
                     core::ptr::read_unaligned((page + pe_offset + 24 + 56) as usize as *const u32)
                 } as u64;
@@ -465,7 +476,10 @@ fn make_range_writable(root: u64, start: u64, end: u64) {
         let mut table = root;
         let mut step = PAGE_SIZE;
         for (level, index) in indices.iter().enumerate() {
+            // SAFETY: `table` is `root` or a table a present entry above
+            // points to, identity-mapped; `index` is 9 bits (< 512).
             let slot = unsafe { (table as usize as *mut u64).add(*index) };
+            // SAFETY: as above.
             let entry = unsafe { core::ptr::read_volatile(slot) };
             if entry & PRESENT == 0 {
                 step = match level {
@@ -479,6 +493,7 @@ fn make_range_writable(root: u64, start: u64, end: u64) {
             let leaf = level == 3 || (level > 0 && entry & HUGE != 0);
             if leaf {
                 if entry & WRITABLE == 0 {
+                    // SAFETY: as above; only the writable bit changes.
                     unsafe { core::ptr::write_volatile(slot, entry | WRITABLE) };
                 }
                 step = match level {
@@ -489,6 +504,7 @@ fn make_range_writable(root: u64, start: u64, end: u64) {
                 break;
             }
             if entry & WRITABLE == 0 {
+                // SAFETY: as above.
                 unsafe { core::ptr::write_volatile(slot, entry | WRITABLE) };
             }
             table = entry & ADDRESS_MASK;
@@ -513,6 +529,8 @@ pub fn demand_init(state: &PagingState, frames: &mut FrameAllocator) -> bool {
     let Some(table) = directory.checked_add(PAGE_SIZE) else {
         return false;
     };
+    // SAFETY: frames taken from the allocator just above, identity-mapped
+    // and not yet in any table, so nothing else refers to them.
     unsafe {
         zero_page(pdpt);
         zero_page(directory);
@@ -520,6 +538,8 @@ pub fn demand_init(state: &PagingState, frames: &mut FrameAllocator) -> bool {
     }
     let base = canonical_base(user_index);
     let branch_flags = PRESENT | WRITABLE;
+    // SAFETY: `user_index` is a root slot `choose_user_index` found free; the
+    // three tables are the fresh frames zeroed above.
     unsafe {
         core::ptr::write_volatile(root.add(user_index), pdpt | branch_flags);
         core::ptr::write_volatile(pdpt as usize as *mut u64, directory | branch_flags);
@@ -564,6 +584,9 @@ pub fn handle_demand_fault(address: u64) -> bool {
     };
     let physical = frame.address();
     let flags = PRESENT | WRITABLE | if region.nx_enabled { NO_EXECUTE } else { 0 };
+    // SAFETY: `physical` was just allocated (identity-mapped, ours); the
+    // region's table is its own frame, held under `DEMAND_REGION`, and
+    // `index` < `DEMAND_REGION_PAGES` (checked above).
     unsafe {
         core::ptr::write_bytes(physical as usize as *mut u8, 0, PAGE_SIZE as usize);
         core::ptr::write_volatile(
@@ -587,6 +610,7 @@ pub fn demand_release(address: u64) -> bool {
         return false;
     }
     let physical = region.physical[index];
+    // SAFETY: as in `handle_demand_fault`; `index` checked above.
     unsafe {
         core::ptr::write_volatile((region.table as usize as *mut u64).add(index), 0);
         invalidate(region.base + index as u64 * PAGE_SIZE);
@@ -610,11 +634,15 @@ pub fn demand_self_test() -> bool {
     let second = base + DEMAND_REGION_PAGES as u64 / 2 * PAGE_SIZE;
     let pattern_a = 0x4145_524f_5300_0001u64;
     let pattern_b = 0x4445_4d41_4e44_0002u64;
+    // SAFETY (this test's accesses): `first` and `second` lie in the demand
+    // region, so a touch faults in a fresh page (`handle_demand_fault`).
     unsafe {
         core::ptr::write_volatile(first as usize as *mut u64, pattern_a);
         core::ptr::write_volatile(second as usize as *mut u64, pattern_b);
     }
+    // SAFETY: see above.
     let observed_a = unsafe { core::ptr::read_volatile(first as usize as *const u64) };
+    // SAFETY: see above.
     let observed_b = unsafe { core::ptr::read_volatile(second as usize as *const u64) };
     let global_after_write = crate::memory::global_stats();
     let frames_consumed = match (global_before, global_after_write) {
@@ -627,11 +655,15 @@ pub fn demand_self_test() -> bool {
         (Some(before), Some(after)) => after.free_pages == before.free_pages + 1,
         _ => false,
     };
+    // SAFETY: see above.
     let refaulted_zero = unsafe { core::ptr::read_volatile(second as usize as *const u64) } == 0;
+    // SAFETY: see above.
     unsafe {
         core::ptr::write_volatile(second as usize as *mut u64, pattern_b);
     }
+    // SAFETY: see above.
     let refaulted_written = unsafe { core::ptr::read_volatile(second as usize as *const u64) };
+    // SAFETY: see above.
     let first_untouched = unsafe { core::ptr::read_volatile(first as usize as *const u64) };
     let final_stats = demand_stats();
     observed_a == pattern_a
@@ -674,6 +706,7 @@ pub fn map_heap(
     }
     let root_table = state.root_physical as usize as *mut u64;
     let heap_index = (256..ENTRY_COUNT)
+        // SAFETY: the kernel root, indices < 512.
         .find(|index| unsafe { core::ptr::read_volatile(root_table.add(*index)) & PRESENT == 0 })?;
     let block = frames
         .allocate_contiguous(2 + table_count as u64, 1)?
@@ -681,6 +714,8 @@ pub fn map_heap(
     let pdpt = block;
     let directory = pdpt.checked_add(PAGE_SIZE)?;
     let first_table = directory.checked_add(PAGE_SIZE)?;
+    // SAFETY: frames taken from the allocator just above, identity-mapped
+    // and not yet in any table, so nothing else refers to them.
     unsafe {
         zero_page(pdpt);
         zero_page(directory);
@@ -691,6 +726,9 @@ pub fn map_heap(
     let mut mapped = 0usize;
     for table_slot in 0..table_count {
         let table = first_table.checked_add(table_slot as u64 * PAGE_SIZE)?;
+        // SAFETY: `table` and `directory` are fresh frames from the block
+        // above (identity-mapped, ours alone); `table_slot` < `table_count`
+        // <= 512 entries of the directory.
         unsafe {
             zero_page(table);
             core::ptr::write_volatile(
@@ -704,6 +742,9 @@ pub fn map_heap(
             if mapped == 0 && entry == 0 {
                 first_physical = physical;
             }
+            // SAFETY: `physical` was just allocated and `table` is a fresh
+            // frame from the block above, both identity-mapped and ours alone;
+            // `entry` < `entries_here` <= 512.
             unsafe {
                 zero_page(physical);
                 core::ptr::write_volatile(
@@ -714,6 +755,8 @@ pub fn map_heap(
         }
         mapped += entries_here;
     }
+    // SAFETY: `heap_index` was free; `pdpt` and `directory` are the fresh
+    // frames filled above.
     unsafe {
         core::ptr::write_volatile(root_table.add(heap_index), pdpt | branch_flags);
         core::ptr::write_volatile(pdpt as usize as *mut u64, directory | branch_flags);
@@ -777,6 +820,8 @@ pub fn map_probe_code(
     let table = directory.checked_add(PAGE_SIZE)?;
     let code = table.checked_add(PAGE_SIZE)?;
     let stack = code.checked_add(PAGE_SIZE)?;
+    // SAFETY: frames taken from the allocator just above, identity-mapped
+    // and not yet in any table, so nothing else refers to them.
     unsafe {
         zero_page(pdpt);
         zero_page(directory);
@@ -788,6 +833,8 @@ pub fn map_probe_code(
     let branch_flags = PRESENT | WRITABLE | USER;
     let code_flags = PRESENT | USER;
     let stack_flags = PRESENT | WRITABLE | USER | if state.nx_enabled { NO_EXECUTE } else { 0 };
+    // SAFETY: the five fresh frames above; `program` fits one page (checked
+    // at the top); `user_index` was free.
     unsafe {
         core::ptr::copy_nonoverlapping(program.as_ptr(), code as usize as *mut u8, program.len());
         core::ptr::write_volatile(root.add(user_index), pdpt | branch_flags);
@@ -797,6 +844,7 @@ pub fn map_probe_code(
         core::ptr::write_volatile((table as usize as *mut u64).add(2), stack | stack_flags);
         write_cr3(state.root_physical);
     }
+    // SAFETY: the tables written just above.
     let entries = unsafe {
         [
             core::ptr::read_volatile(root.add(user_index)),
@@ -1001,8 +1049,8 @@ fn code_page_flags(attributes: u8, nx_enabled: bool) -> u64 {
 #[derive(Clone, Copy)]
 pub struct ProcessAddressSpace {
     pub root_physical: u64,
-    /// Which PML4 index (of the 255 candidates `choose_user_index` picks
-    /// from) this process's whole user range hangs off - chosen fresh by
+    /// Where this process's whole user range sits (`slot_root`, `slot_pdpt`,
+    /// `slot_directory`: a PML4 entry and a place inside it) - chosen fresh by
     /// `create_process`, inherited unchanged by `fork_process` (the child
     /// shares the parent's exact virtual layout, COW pages and all), and
     /// left alone by `exec_process` (a new image reuses the same slot; see
@@ -1086,11 +1134,22 @@ impl ProcessAddressSpace {
         (self.allocation_base + 3 * PAGE_SIZE) as usize as *mut u64
     }
 
+    /// Entry `slot` of the window's tables (0 past their end).
     fn pte(&self, slot: usize) -> u64 {
+        if slot >= PROCESS_RESERVED_PAGES {
+            return 0;
+        }
+        // SAFETY: the process's own tables, `PROCESS_RESERVED_PAGES` entries
+        // in its identity-mapped allocation; `slot` is inside them.
         unsafe { core::ptr::read_volatile(self.table().add(slot)) }
     }
 
+    /// Sets entry `slot` (nothing past the tables' end).
     fn set_pte(&self, slot: usize, entry: u64) {
+        if slot >= PROCESS_RESERVED_PAGES {
+            return;
+        }
+        // SAFETY: as in `pte`.
         unsafe { core::ptr::write_volatile(self.table().add(slot), entry) }
     }
 
@@ -1141,7 +1200,7 @@ impl ProcessAddressSpace {
             self.mmap_high = self.mmap_high.max(index + 1);
         }
         self.set_pte(PROCESS_MMAP_FIRST_INDEX + index, entry);
-        unsafe { invalidate(mmap_address(self.user_slot, index)) };
+        invalidate(mmap_address(self.user_slot, index));
     }
 
     /// The frame (or `SWAP_ENTRY | slot`) of the grown stack page `depth`
@@ -1271,7 +1330,34 @@ impl ProcessAddressSpace {
 /// offset from the base for a real ELF image whose entry point isn't at the
 /// very first mapped page.
 pub fn process_virtual_base(user_slot: usize) -> u64 {
-    canonical_base(user_slot)
+    canonical_base(slot_root(user_slot))
+        + ((slot_pdpt(user_slot) as u64) << 30)
+        + ((slot_directory(user_slot) as u64) << 21)
+}
+
+/// `user_slot` says where a process's window sits: its PML4 entry (bits 0-8),
+/// the PDPT entry under it (9-17) and the first page-directory entry (18-26).
+/// All three are random for a position-independent program (~25 bits), 0
+/// for a fixed-address one.
+fn slot_root(user_slot: usize) -> usize {
+    user_slot & 0x1ff
+}
+
+fn slot_pdpt(user_slot: usize) -> usize {
+    (user_slot >> 9) & 0x1ff
+}
+
+fn slot_directory(user_slot: usize) -> usize {
+    (user_slot >> 18) & 0x1ff
+}
+
+/// A free PML4 entry and a random place inside it for a new window.
+fn choose_process_slot(root: *mut u64) -> Option<usize> {
+    let index = choose_user_index(root)?;
+    let random = crate::random::next_u64() as usize;
+    let pdpt = random % ENTRY_COUNT;
+    let directory = (random >> 9) % (ENTRY_COUNT - PROCESS_TABLE_PAGES + 1);
+    Some(index | pdpt << 9 | directory << 18)
 }
 
 /// Checks `regions` against a freshly created process: ascending, inside the
@@ -1365,14 +1451,20 @@ pub fn scheduled_process_aslr_self_test(state: &PagingState) -> bool {
         *slot = space.user_slot;
     }
     let spread = slots.iter().any(|slot| *slot != slots[0]);
+    // S32: the place inside the PML4 entry moves too, not only the entry.
+    let inner = |slot: usize| (slot_pdpt(slot), slot_directory(slot));
+    let inner_spread = slots.iter().any(|slot| inner(*slot) != inner(slots[0]));
     if !spread {
         ASLR_TEST_FAILURE.store(4, core::sync::atomic::Ordering::Relaxed);
+    } else if !inner_spread {
+        ASLR_TEST_FAILURE.store(5, core::sync::atomic::Ordering::Relaxed);
     }
-    spread
+    spread && inner_spread
 }
 
 /// Why `scheduled_process_aslr_self_test` last failed: 1 no address space,
-/// 2 hierarchy flags wrong, 3 release refused, 4 every slot identical.
+/// 2 hierarchy flags wrong, 3 release refused, 4 every slot identical,
+/// 5 the window never moved inside its slot.
 pub static ASLR_TEST_FAILURE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Tries to load `code` as a real multi-segment ELF binary first; if that
@@ -1413,6 +1505,7 @@ fn allocate_process_tables(stack_physical_pages: u64) -> Option<(u64, u64, u64, 
     let directory = pdpt.checked_add(PAGE_SIZE)?;
     let table = directory.checked_add(PAGE_SIZE)?;
     let stack_physical = table.checked_add(PROCESS_TABLE_PAGES as u64 * PAGE_SIZE)?;
+    // SAFETY: the block was just allocated with room for all of these.
     unsafe {
         zero_page(pml4);
         zero_page(pdpt);
@@ -1470,15 +1563,13 @@ pub fn with_kernel_tables<T>(f: impl FnOnce() -> T) -> T {
     if current & ADDRESS_MASK == state.root_physical {
         return f();
     }
-    let flags: u64;
-    unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
-    crate::arch::disable_interrupts();
+    let _off = crate::arch::InterruptsOff::new();
+    // SAFETY: the kernel's own root maps everything kernel code uses, and
+    // with interrupts off nothing else runs on this processor meanwhile.
     unsafe { write_cr3(state.root_physical) };
     let result = f();
+    // SAFETY: the caller's root, live when this was entered.
     unsafe { write_cr3(current) };
-    if flags & (1 << 9) != 0 {
-        crate::arch::enable_interrupts();
-    }
     result
 }
 
@@ -1505,6 +1596,9 @@ fn link_hierarchy(
     identity_pdpt: Option<u64>,
 ) -> bool {
     let branch_flags = PRESENT | WRITABLE | USER;
+    // SAFETY: `new_root`, `pdpt`, `directory` and `table` are the process's
+    // own tables; `identity_pdpt` is the kernel's private copy (read only);
+    // indices come from `slot_*` (< 512).
     unsafe {
         if user_slot == 0 {
             let Some(source) = identity_pdpt else {
@@ -1534,16 +1628,20 @@ fn link_hierarchy(
                 );
             }
         }
-        core::ptr::write_volatile(new_root.add(user_slot), pdpt | branch_flags);
-        core::ptr::write_volatile(pdpt as usize as *mut u64, directory | branch_flags);
+        core::ptr::write_volatile(new_root.add(slot_root(user_slot)), pdpt | branch_flags);
+        core::ptr::write_volatile(
+            (pdpt as usize as *mut u64).add(slot_pdpt(user_slot)),
+            directory | branch_flags,
+        );
         let tables = if user_slot == 0 {
             FIXED_TABLE_PAGES
         } else {
             PROCESS_TABLE_PAGES
         };
+        let first = slot_directory(user_slot);
         for index in 0..tables as u64 {
             core::ptr::write_volatile(
-                (directory as usize as *mut u64).add(index as usize),
+                (directory as usize as *mut u64).add(first + index as usize),
                 (table + index * PAGE_SIZE) | branch_flags,
             );
         }
@@ -1565,6 +1663,8 @@ fn link_process_root(
     if !link_hierarchy(user_slot, new_root, pdpt, directory, table, identity_pdpt) {
         return false;
     }
+    // SAFETY: the process's own tables; the stack entries are inside them
+    // (`PROCESS_STACK_FIRST_INDEX + page` < `PROCESS_RESERVED_PAGES`).
     unsafe {
         for page in 0..PROCESS_STACK_PAGES as u64 {
             core::ptr::write_volatile(
@@ -1591,10 +1691,13 @@ fn create_process_raw(state: &PagingState, code: &[u8]) -> Option<ProcessAddress
         allocate_process_tables(PROCESS_STACK_PAGES as u64)?;
     let stack_physical = table.checked_add(PROCESS_TABLE_PAGES as u64 * PAGE_SIZE)?;
     let code_physical_page = crate::memory::allocate_global()?.address();
+    // SAFETY: just allocated, identity-mapped, mapped nowhere yet.
     unsafe { zero_page(code_physical_page) };
     frame_retain(code_physical_page);
     let kernel_root = state.root_physical as usize as *const u64;
     let new_root = pml4 as usize as *mut u64;
+    // SAFETY: both roots are whole 512-entry tables (the new one fresh), and
+    // `code` fits the fresh page (checked at the top).
     unsafe {
         core::ptr::copy_nonoverlapping(kernel_root, new_root, ENTRY_COUNT);
         core::ptr::copy_nonoverlapping(
@@ -1603,7 +1706,8 @@ fn create_process_raw(state: &PagingState, code: &[u8]) -> Option<ProcessAddress
             code.len(),
         );
     }
-    let user_slot = choose_user_index(new_root)?;
+    let user_slot = choose_process_slot(new_root)?;
+    // SAFETY: entry 0 of the process's fresh table.
     unsafe {
         core::ptr::write_volatile(
             table as usize as *mut u64,
@@ -1621,11 +1725,14 @@ fn create_process_raw(state: &PagingState, code: &[u8]) -> Option<ProcessAddress
     ) {
         return None;
     }
+    // SAFETY: the tables written above, at indices `slot_*` gives (< 512).
     let entries = unsafe {
         [
-            core::ptr::read_volatile(new_root.add(user_slot)),
-            core::ptr::read_volatile(pdpt as usize as *const u64),
-            core::ptr::read_volatile(directory as usize as *const u64),
+            core::ptr::read_volatile(new_root.add(slot_root(user_slot))),
+            core::ptr::read_volatile((pdpt as usize as *const u64).add(slot_pdpt(user_slot))),
+            core::ptr::read_volatile(
+                (directory as usize as *const u64).add(slot_directory(user_slot)),
+            ),
             core::ptr::read_volatile(table as usize as *const u64),
             core::ptr::read_volatile((table as usize as *const u64).add(PROCESS_STACK_FIRST_INDEX)),
         ]
@@ -1633,7 +1740,7 @@ fn create_process_raw(state: &PagingState, code: &[u8]) -> Option<ProcessAddress
     let hierarchy_user = entries[..4].iter().all(|entry| entry & USER != 0);
     let code_protected = entries[3] & WRITABLE == 0;
     let stack_protected = entries[4] & WRITABLE != 0;
-    let virtual_base = canonical_base(user_slot);
+    let virtual_base = process_virtual_base(user_slot);
     Some(ProcessAddressSpace {
         root_physical: pml4,
         user_slot,
@@ -1746,6 +1853,8 @@ fn copy_segments(
                     return None;
                 }
                 let bytes = part.bytes().get(source..source.checked_add(count)?)?;
+                // SAFETY: `physical` is an allocated page of the image (`frame`
+                // gives 0 for any other) and `within_page + count` stays in it.
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         bytes.as_ptr(),
@@ -1799,14 +1908,17 @@ fn create_process_from_elf(
     let stack_physical = table.checked_add(PROCESS_TABLE_PAGES as u64 * PAGE_SIZE)?;
     let kernel_root = state.root_physical as usize as *const u64;
     let new_root = pml4 as usize as *mut u64;
+    // SAFETY: both roots are whole 512-entry tables; the new one is fresh.
     unsafe { core::ptr::copy_nonoverlapping(kernel_root, new_root, ENTRY_COUNT) };
     let identity_pdpt = identity_pdpt();
     let user_slot = if image.is_fixed() {
         0
     } else {
-        choose_user_index(new_root)?
+        choose_process_slot(new_root)?
     };
     let table_pointer = table as usize as *mut u64;
+    // SAFETY (`entry_at` and the writes below): the process's fresh table;
+    // `image_pages` only yields pages < `PROCESS_CODE_PAGES`.
     let entry_at = |page: usize| unsafe { core::ptr::read_volatile(table_pointer.add(page)) };
     let mut allocated = true;
     image_pages(&parts, start_entry, &mut |page, attributes| {
@@ -1818,8 +1930,10 @@ fn create_process_from_elf(
             return;
         };
         let physical = frame.address();
+        // SAFETY: just allocated, identity-mapped, mapped nowhere yet.
         unsafe { zero_page(physical) };
         frame_retain(physical);
+        // SAFETY: see `entry_at`.
         unsafe {
             core::ptr::write_volatile(
                 table_pointer.add(page),
@@ -1843,11 +1957,16 @@ fn create_process_from_elf(
         return None;
     }
 
+    // SAFETY: the tables linked above, at indices `slot_*` gives (< 512).
     let hierarchy_valid = unsafe {
-        core::ptr::read_volatile(new_root.add(user_slot)) & (PRESENT | USER) == PRESENT | USER
-            && core::ptr::read_volatile(pdpt as usize as *const u64) & (PRESENT | USER)
+        core::ptr::read_volatile(new_root.add(slot_root(user_slot))) & (PRESENT | USER)
+            == PRESENT | USER
+            && core::ptr::read_volatile((pdpt as usize as *const u64).add(slot_pdpt(user_slot)))
+                & (PRESENT | USER)
                 == PRESENT | USER
-            && core::ptr::read_volatile(directory as usize as *const u64) & (PRESENT | USER)
+            && core::ptr::read_volatile(
+                (directory as usize as *const u64).add(slot_directory(user_slot)),
+            ) & (PRESENT | USER)
                 == PRESENT | USER
     };
     let mut leaves_valid = true;
@@ -1870,7 +1989,7 @@ fn create_process_from_elf(
         entry & (PRESENT | WRITABLE | USER) == PRESENT | WRITABLE | USER
             && (!state.nx_enabled || entry & NO_EXECUTE != 0)
     });
-    let virtual_base = canonical_base(user_slot);
+    let virtual_base = process_virtual_base(user_slot);
     Some(ProcessAddressSpace {
         root_physical: pml4,
         user_slot,
@@ -1897,6 +2016,9 @@ pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace>
     let (block, pml4, pdpt, directory, table) =
         allocate_process_tables(PROCESS_STACK_PAGES as u64)?;
     let stack_physical = table.checked_add(PROCESS_TABLE_PAGES as u64 * PAGE_SIZE)?;
+    // SAFETY: the parent's stack block and the child's (fresh, after its
+    // tables in the block just allocated) are each `PROCESS_STACK_PAGES`
+    // identity-mapped pages; the parent's other processors are stopped.
     unsafe {
         core::ptr::copy_nonoverlapping(
             parent.stack_physical as usize as *const u8,
@@ -1906,6 +2028,7 @@ pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace>
     }
     let parent_root = parent.root_physical as usize as *const u64;
     let new_root = pml4 as usize as *mut u64;
+    // SAFETY: both roots are whole 512-entry tables; the child's is fresh.
     unsafe {
         core::ptr::copy_nonoverlapping(parent_root, new_root, ENTRY_COUNT);
     }
@@ -1915,9 +2038,14 @@ pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace>
     // by either process faults and gets its own private copy
     // (`process_cow_fault`), so fork() costs page-table work, not memory.
     let parent_table = process_table_physical(parent.root_physical, parent.user_slot)?;
-    let virtual_base = canonical_base(parent.user_slot);
+    let virtual_base = process_virtual_base(parent.user_slot);
+    // Every `slot` below is one of the process window's table indices (code,
+    // heap, mmap, stack: all < 512) in the parent's identity-mapped table or
+    // the child's fresh one; the parent's processors are stopped.
     let share_page = |slot: usize, physical: u64, logical_flags: u64| -> Option<u64> {
+        // SAFETY: see above.
         let parent_entry_ptr = unsafe { (parent_table as usize as *mut u64).add(slot) };
+        // SAFETY: see above.
         let mut entry = unsafe { core::ptr::read_volatile(parent_entry_ptr) };
         if entry & PRESENT == 0 {
             entry = physical | logical_flags;
@@ -1927,6 +2055,7 @@ pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace>
         }
         if entry & WRITABLE != 0 {
             entry = (entry & !WRITABLE) | COW;
+            // SAFETY: see above.
             unsafe {
                 core::ptr::write_volatile(parent_entry_ptr, entry);
                 invalidate(virtual_base + slot as u64 * PAGE_SIZE);
@@ -1935,6 +2064,7 @@ pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace>
         Some(entry)
     };
     let child_table = table as usize as *mut u64;
+    // SAFETY: see above.
     let set_child = |slot: usize, entry: u64| unsafe {
         core::ptr::write_volatile(child_table.add(slot), entry);
     };
@@ -1997,12 +2127,20 @@ pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace>
         let entry = share_page(slot, physical, parent.pte(slot))?;
         set_child(slot, entry);
     }
+    // SAFETY: the child's fresh tables, at indices `slot_*` gives (< 512).
     let hierarchy_user = unsafe {
-        core::ptr::read_volatile(new_root.add(parent.user_slot)) & USER != 0
-            && core::ptr::read_volatile(pdpt as usize as *const u64) & USER != 0
-            && core::ptr::read_volatile(directory as usize as *const u64) & USER != 0
+        core::ptr::read_volatile(new_root.add(slot_root(parent.user_slot))) & USER != 0
+            && core::ptr::read_volatile(
+                (pdpt as usize as *const u64).add(slot_pdpt(parent.user_slot)),
+            ) & USER
+                != 0
+            && core::ptr::read_volatile(
+                (directory as usize as *const u64).add(slot_directory(parent.user_slot)),
+            ) & USER
+                != 0
     };
     let code_matches = (0..PROCESS_CODE_PAGES).all(|page| {
+        // SAFETY: as for `set_child`.
         let entry = unsafe { core::ptr::read_volatile(child_table.add(page)) };
         let physical = parent.code_frame(page);
         if physical == 0 {
@@ -2012,6 +2150,7 @@ pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace>
         }
     });
     let stacks_valid = (0..PROCESS_STACK_PAGES).all(|page| {
+        // SAFETY: as for `set_child`.
         let entry =
             unsafe { core::ptr::read_volatile(child_table.add(PROCESS_STACK_FIRST_INDEX + page)) };
         entry & (PRESENT | WRITABLE | USER) == PRESENT | WRITABLE | USER
@@ -2036,19 +2175,21 @@ pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace>
 }
 
 fn process_table_physical(root_physical: u64, user_slot: usize) -> Option<u64> {
+    // SAFETY: tables reached only through present entries of a process root,
+    // identity-mapped; the indices come from `slot_*` (< 512).
     unsafe {
         let root = root_physical as usize as *const u64;
-        let pdpt_entry = core::ptr::read_volatile(root.add(user_slot));
+        let pdpt_entry = core::ptr::read_volatile(root.add(slot_root(user_slot)));
         if pdpt_entry & PRESENT == 0 {
             return None;
         }
         let pdpt = (pdpt_entry & ADDRESS_MASK) as usize as *const u64;
-        let directory_entry = core::ptr::read_volatile(pdpt);
+        let directory_entry = core::ptr::read_volatile(pdpt.add(slot_pdpt(user_slot)));
         if directory_entry & PRESENT == 0 {
             return None;
         }
         let directory = (directory_entry & ADDRESS_MASK) as usize as *const u64;
-        let table_entry = core::ptr::read_volatile(directory);
+        let table_entry = core::ptr::read_volatile(directory.add(slot_directory(user_slot)));
         if table_entry & PRESENT == 0 {
             return None;
         }
@@ -2102,6 +2243,8 @@ pub fn exec_process_with(
 /// `space` ready for the caller to map the new pages into the same table.
 fn exec_teardown(space: &mut ProcessAddressSpace) {
     for stack_page in 0..PROCESS_STACK_PAGES as u64 {
+        // SAFETY: the process's own initial stack frames (identity-mapped);
+        // the program being replaced no longer runs.
         unsafe { zero_page(space.stack_physical + stack_page * PAGE_SIZE) };
     }
     // Grown stack pages are potentially COW-shared (see fork_process), so -
@@ -2122,7 +2265,7 @@ fn exec_teardown(space: &mut ProcessAddressSpace) {
 /// Unmaps every page in the `(first slot, count)` ranges and gives back what
 /// it held.
 fn release_ranges(space: &ProcessAddressSpace, ranges: &[(usize, usize)]) {
-    let virtual_base = canonical_base(space.user_slot);
+    let virtual_base = process_virtual_base(space.user_slot);
     for &(first, count) in ranges {
         for slot in first..first + count {
             let entry = space.pte(slot);
@@ -2130,7 +2273,7 @@ fn release_ranges(space: &ProcessAddressSpace, ranges: &[(usize, usize)]) {
                 continue;
             }
             space.set_pte(slot, 0);
-            unsafe { invalidate(virtual_base + slot as u64 * PAGE_SIZE) };
+            invalidate(virtual_base + slot as u64 * PAGE_SIZE);
             release_entry(entry_value(entry));
         }
     }
@@ -2156,17 +2299,20 @@ fn relink_window(space: &mut ProcessAddressSpace, fixed: bool) -> bool {
         }
         0
     } else {
-        let Some(slot) = choose_user_index(root) else {
+        let Some(slot) = choose_process_slot(root) else {
             return false;
         };
         slot
     };
+    // SAFETY: the roots are whole tables; `pdpt` and `directory` are the
+    // process's own (relinked below, after the old root entry is gone);
+    // reloading CR3 drops translations for the old window.
     unsafe {
         let kernel_first = core::ptr::read_volatile(kernel_root);
         // The old entry goes first: when it was the identity map's own slot
         // the kernel must never see its tables zeroed under it.
         core::ptr::write_volatile(
-            root.add(old_slot),
+            root.add(slot_root(old_slot)),
             if old_slot == 0 { kernel_first } else { 0 },
         );
         zero_page(pdpt);
@@ -2189,6 +2335,8 @@ fn exec_process_raw(space: &mut ProcessAddressSpace, code: &[u8]) -> bool {
         return false;
     };
     let new_code_physical = frame.address();
+    // SAFETY: just allocated (identity-mapped, ours); `code` fits one page
+    // (checked at the top).
     unsafe {
         zero_page(new_code_physical);
         core::ptr::copy_nonoverlapping(
@@ -2206,7 +2354,7 @@ fn exec_process_raw(space: &mut ProcessAddressSpace, code: &[u8]) -> bool {
         0,
         new_code_physical | PRESENT | USER | with_protection(CODE_EXECUTABLE),
     );
-    unsafe { invalidate(canonical_base(space.user_slot)) };
+    invalidate(process_virtual_base(space.user_slot));
     space.owns_code = true;
     true
 }
@@ -2227,6 +2375,8 @@ impl FrameChain {
                 return None;
             };
             let physical = frame.address();
+            // SAFETY: just allocated, identity-mapped: its first word links
+            // the chain until `pop` zeroes it.
             unsafe { core::ptr::write_volatile(physical as usize as *mut u64, chain.head) };
             chain.head = physical;
         }
@@ -2239,7 +2389,9 @@ impl FrameChain {
         if physical == 0 {
             return None;
         }
+        // SAFETY: a frame `take` allocated and linked; the chain owns it.
         self.head = unsafe { core::ptr::read_volatile(physical as usize as *const u64) };
+        // SAFETY: as above.
         unsafe { zero_page(physical) };
         Some(physical)
     }
@@ -2291,7 +2443,7 @@ fn exec_process_elf(
         frames.release();
         return false;
     }
-    let virtual_base = canonical_base(space.user_slot);
+    let virtual_base = process_virtual_base(space.user_slot);
     let nx_enabled = space.nx_enabled;
     let target = &*space;
     image_pages(&parts, start_entry, &mut |page, attributes| {
@@ -2300,7 +2452,7 @@ fn exec_process_elf(
         };
         frame_retain(physical);
         target.set_pte(page, code_entry(physical, attributes, nx_enabled));
-        unsafe { invalidate(virtual_base + page as u64 * PAGE_SIZE) };
+        invalidate(virtual_base + page as u64 * PAGE_SIZE);
     });
     frames.release();
     if copy_segments(&parts, &|page| space.code_frame(page)).is_none() {
@@ -2322,6 +2474,8 @@ pub fn destroy_process(space: &ProcessAddressSpace) -> bool {
     // The page tables hold only addresses; the initial stack held the
     // process's data and is wiped as everything else it gives back is.
     for page in 0..PROCESS_STACK_PAGES as u64 {
+        // SAFETY: the process's own initial stack frames (identity-mapped),
+        // unmapped with the rest of it above.
         unsafe { zero_page(space.stack_physical + page * PAGE_SIZE) };
     }
     crate::memory::release_global_contiguous_unwiped(space.allocation_base, space.allocation_pages)
@@ -2342,9 +2496,10 @@ pub fn process_brk(space: &mut ProcessAddressSpace, additional_pages: usize) -> 
     for _ in 0..additional_pages {
         let frame = crate::memory::allocate_global()?;
         let page = frame.address();
+        // SAFETY: just allocated, identity-mapped, mapped nowhere yet.
         unsafe { zero_page(page) };
         space.set_pte(PROCESS_HEAP_FIRST_INDEX + space.heap_mapped, page | flags);
-        unsafe { invalidate(brk_address(space.heap_mapped)) };
+        invalidate(brk_address(space.heap_mapped));
         space.heap_mapped += 1;
     }
     Some(brk_address(space.heap_mapped))
@@ -2438,6 +2593,7 @@ fn populate_mmap(space: &mut ProcessAddressSpace, index: usize) -> bool {
         return false;
     };
     let page = frame.address();
+    // SAFETY: just allocated, identity-mapped, mapped nowhere yet.
     unsafe { zero_page(page) };
     space.set_mmap(index, mmap_entry(page, protection, false, space.nx_enabled));
     true
@@ -2498,6 +2654,7 @@ pub fn process_mmap_shared(
             None => {
                 let frame = crate::memory::allocate_global()?;
                 let page = frame.address();
+                // SAFETY: just allocated, identity-mapped, mapped nowhere yet.
                 unsafe { zero_page(page) };
                 page
             }
@@ -2586,6 +2743,8 @@ pub fn process_mmap_write(
         let entry = space.mmap_pte(page);
         let count = (PAGE_SIZE as usize - within).min(source.len() - written);
         let destination = (entry & ADDRESS_MASK) + within as u64;
+        // SAFETY: `populate_mmap` made the page present, so `entry` holds the
+        // process's own identity-mapped frame; `within + count` stays in it.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 source.as_ptr().add(written),
@@ -2605,7 +2764,7 @@ pub fn process_mprotect(
     protection: u8,
 ) -> bool {
     crate::scheduler::stop_siblings(space.root_physical);
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     if address >= base && address < base + PROCESS_CODE_PAGES as u64 * PAGE_SIZE {
         return process_mprotect_image(space, address, pages, protection);
     }
@@ -2667,7 +2826,7 @@ fn process_mprotect_image(
     if address & (PAGE_SIZE - 1) != 0 || pages == 0 {
         return false;
     }
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     let first = ((address - base) / PAGE_SIZE) as usize;
     if first + pages > PROCESS_CODE_PAGES
         || (first..first + pages).any(|page| space.code_frame(page) == 0)
@@ -2694,7 +2853,7 @@ fn process_mprotect_image(
             flags = (flags & !WRITABLE) | COW;
         }
         space.set_pte(index, physical | flags | with_protection(attributes));
-        unsafe { invalidate(base + index as u64 * PAGE_SIZE) };
+        invalidate(base + index as u64 * PAGE_SIZE);
     }
     true
 }
@@ -2750,7 +2909,7 @@ fn swappable_slot(space: &ProcessAddressSpace, slot: usize) -> bool {
 /// eligible: pages shared with a relative stay in memory).
 pub fn process_swap_out(space: &mut ProcessAddressSpace, start: usize) -> Option<usize> {
     crate::scheduler::stop_siblings(space.root_physical);
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     for step in 0..SWAP_CANDIDATES {
         let n = (start + step) % SWAP_CANDIDATES;
         let Some(slot) = swap_candidate_slot(space, n) else {
@@ -2766,7 +2925,7 @@ pub fn process_swap_out(space: &mut ProcessAddressSpace, start: usize) -> Option
         }
         let swap_slot = crate::swap::store(frame)?;
         space.set_pte(slot, SWAPPED | (swap_slot << 12) | (pte & SWAP_KEPT));
-        unsafe { invalidate(base + slot as u64 * PAGE_SIZE) };
+        invalidate(base + slot as u64 * PAGE_SIZE);
         frame_release(frame);
         return Some(n + 1);
     }
@@ -2776,7 +2935,7 @@ pub fn process_swap_out(space: &mut ProcessAddressSpace, start: usize) -> Option
 /// Brings the evicted page at `address` back. False when it was not evicted
 /// or there is no memory or the disk fails.
 pub fn process_swap_in(space: &mut ProcessAddressSpace, address: u64) -> bool {
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     if address < base {
         return false;
     }
@@ -2801,7 +2960,7 @@ pub fn process_swap_in(space: &mut ProcessAddressSpace, address: u64) -> bool {
         return false;
     }
     space.set_pte(slot, physical | PRESENT | (pte & SWAP_KEPT));
-    unsafe { invalidate(base + slot as u64 * PAGE_SIZE) };
+    invalidate(base + slot as u64 * PAGE_SIZE);
     crate::swap::release(swap_slot);
     true
 }
@@ -2809,7 +2968,7 @@ pub fn process_swap_in(space: &mut ProcessAddressSpace, address: u64) -> bool {
 /// Brings every evicted page of the process back (before it is forked or
 /// its mappings are reshaped).
 pub fn process_swap_in_all(space: &mut ProcessAddressSpace) {
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     let ranges = [
         (PROCESS_HEAP_FIRST_INDEX, space.heap_mapped),
         (PROCESS_MMAP_FIRST_INDEX, space.mmap_high),
@@ -2846,7 +3005,7 @@ fn tracked_slot(space: &ProcessAddressSpace, slot: usize) -> bool {
 /// page writable again). Returns false when the fault is not a COW fault.
 pub fn process_cow_fault(space: &mut ProcessAddressSpace, address: u64) -> bool {
     crate::scheduler::stop_siblings(space.root_physical);
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     if address < base {
         return false;
     }
@@ -2864,13 +3023,16 @@ pub fn process_cow_fault(space: &mut ProcessAddressSpace, address: u64) -> bool 
     let virtual_address = base + slot as u64 * PAGE_SIZE;
     if code_page_refcount(old) <= 1 {
         space.set_pte(slot, old | writable);
-        unsafe { invalidate(virtual_address) };
+        invalidate(virtual_address);
         return true;
     }
     let Some(frame) = crate::memory::allocate_global() else {
         return false;
     };
     let copy = frame.address();
+    // SAFETY: `old` is a present page of this process (the other processors
+    // running it are stopped above) and `copy` was just allocated; both are
+    // whole, distinct, identity-mapped frames.
     unsafe {
         core::ptr::copy_nonoverlapping(
             old as usize as *const u8,
@@ -2879,7 +3041,7 @@ pub fn process_cow_fault(space: &mut ProcessAddressSpace, address: u64) -> bool 
         );
     }
     space.set_pte(slot, copy | writable);
-    unsafe { invalidate(virtual_address) };
+    invalidate(virtual_address);
     COW_COPIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     frame_release(old);
     true
@@ -2888,7 +3050,7 @@ pub fn process_cow_fault(space: &mut ProcessAddressSpace, address: u64) -> bool 
 /// The physical address behind a user address of a process, if that page is
 /// present.
 pub fn process_translate(space: &ProcessAddressSpace, address: u64) -> Option<u64> {
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     if address < base {
         return None;
     }
@@ -2906,7 +3068,7 @@ pub fn process_translate(space: &ProcessAddressSpace, address: u64) -> Option<u6
 /// copy with the same permissions.
 pub fn process_make_private(space: &mut ProcessAddressSpace, address: u64) -> bool {
     crate::scheduler::stop_siblings(space.root_physical);
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     if address < base {
         return false;
     }
@@ -2935,6 +3097,8 @@ pub fn process_make_private(space: &mut ProcessAddressSpace, address: u64) -> bo
         return false;
     };
     let copy = frame.address();
+    // SAFETY: `old` is a present page of this process and `copy` was just
+    // allocated; both are whole, distinct, identity-mapped frames.
     unsafe {
         core::ptr::copy_nonoverlapping(
             old as usize as *const u8,
@@ -2943,7 +3107,7 @@ pub fn process_make_private(space: &mut ProcessAddressSpace, address: u64) -> bo
         );
     }
     space.set_pte(slot, copy | (entry & !ADDRESS_MASK));
-    unsafe { invalidate(base + slot as u64 * PAGE_SIZE) };
+    invalidate(base + slot as u64 * PAGE_SIZE);
     frame_release(old);
     true
 }
@@ -2955,7 +3119,7 @@ pub fn process_make_private(space: &mut ProcessAddressSpace, address: u64) -> bo
 /// an unmapped gap) is a genuine overflow past `PROCESS_STACK_MAX_GROWTH_PAGES`,
 /// not growth, and is refused so it falls through to the normal SIGSEGV path.
 pub fn process_stack_fault(space: &mut ProcessAddressSpace, address: u64) -> bool {
-    let base = canonical_base(space.user_slot);
+    let base = process_virtual_base(space.user_slot);
     if address < base {
         return false;
     }
@@ -2980,9 +3144,10 @@ pub fn process_stack_fault(space: &mut ProcessAddressSpace, address: u64) -> boo
         };
         let physical = frame.address();
         let index = PROCESS_STACK_FIRST_INDEX - 1 - below;
+        // SAFETY: just allocated, identity-mapped, mapped nowhere yet.
         unsafe { zero_page(physical) };
         space.set_pte(index, physical | flags);
-        unsafe { invalidate(base + index as u64 * PAGE_SIZE) };
+        invalidate(base + index as u64 * PAGE_SIZE);
     }
     true
 }
@@ -3068,6 +3233,8 @@ pub fn map_user_image(
     let pdpt = block;
     let directory = block.checked_add(PAGE_SIZE)?;
     let table = block.checked_add(PAGE_SIZE * 2)?;
+    // SAFETY: the block was just allocated: `total_pages` identity-mapped
+    // pages that nothing else refers to.
     unsafe {
         core::ptr::write_bytes(
             block as usize as *mut u8,
@@ -3096,6 +3263,8 @@ pub fn map_user_image(
         } else if state.nx_enabled {
             flags |= NO_EXECUTE;
         }
+        // SAFETY: `table` is the fresh block's third page; `page` <
+        // `USER_IMAGE_PAGES` (509) of its 512 entries.
         unsafe {
             core::ptr::write_volatile((table as usize as *mut u64).add(page), physical | flags);
         }
@@ -3111,6 +3280,9 @@ pub fn map_user_image(
             let count = remaining.min(PAGE_SIZE as usize - within_page);
             let destination =
                 page_physical[page].checked_add(within_page as u64)? as usize as *mut u8;
+            // SAFETY: `ElfImage::parse` checked each segment's file range lies
+            // in `image.bytes()`; `destination` is inside a fresh page of the
+            // block and `count` stops at that page's end.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     image.bytes().as_ptr().add(source),
@@ -3127,6 +3299,7 @@ pub fn map_user_image(
     let anonymous_physical = stack_physical + USER_STACK_PAGES as u64 * PAGE_SIZE;
     let stack_flags = PRESENT | WRITABLE | USER | if state.nx_enabled { NO_EXECUTE } else { 0 };
     for stack_page in 0..USER_STACK_PAGES {
+        // SAFETY: as above; entries 510 and 511 of the fresh table.
         unsafe {
             core::ptr::write_volatile(
                 (table as usize as *mut u64).add(USER_STACK_FIRST_PAGE + stack_page),
@@ -3134,12 +3307,16 @@ pub fn map_user_image(
             );
         }
     }
+    // SAFETY: `user_index` is a root slot `choose_user_index` found free; the
+    // three tables are the fresh block's first pages; reloading CR3 drops
+    // any stale translation for the slot.
     unsafe {
         core::ptr::write_volatile(root.add(user_index), pdpt | branch_flags);
         core::ptr::write_volatile(pdpt as usize as *mut u64, directory | branch_flags);
         core::ptr::write_volatile(directory as usize as *mut u64, table | branch_flags);
         write_cr3(state.root_physical);
     }
+    // SAFETY (the reads below): the tables written above, in bounds.
     let hierarchy_valid = unsafe {
         core::ptr::read_volatile(root.add(user_index)) & (PRESENT | USER) == PRESENT | USER
             && core::ptr::read_volatile(pdpt as usize as *const u64) & (PRESENT | USER)
@@ -3148,6 +3325,7 @@ pub fn map_user_image(
                 == PRESENT | USER
     };
     let leaves_valid = (0..USER_IMAGE_PAGES).all(|page| {
+        // SAFETY: see above.
         let entry = unsafe { core::ptr::read_volatile((table as usize as *const u64).add(page)) };
         if !required[page] {
             return entry & PRESENT == 0;
@@ -3156,9 +3334,11 @@ pub fn map_user_image(
             && (entry & WRITABLE != 0) == writable[page]
             && (!state.nx_enabled || (entry & NO_EXECUTE == 0) == executable[page])
     });
+    // SAFETY: see above.
     let guard_entry =
         unsafe { core::ptr::read_volatile((table as usize as *const u64).add(USER_GUARD_PAGE)) };
     let stacks_valid = (0..USER_STACK_PAGES).all(|page| {
+        // SAFETY: see above.
         let entry = unsafe {
             core::ptr::read_volatile(
                 (table as usize as *const u64).add(USER_STACK_FIRST_PAGE + page),
@@ -3230,6 +3410,8 @@ fn destroy_user_mapping(
     allocation_pages: u64,
 ) -> UserReapReport {
     let root = state.root_physical as usize as *mut u64;
+    // SAFETY: the kernel root is identity-mapped; `root_index` is the slot
+    // `map_user_image` took (< 512).
     let entry = unsafe { core::ptr::read_volatile(root.add(root_index)) };
     if entry & (PRESENT | ADDRESS_MASK) != allocation_base | PRESENT {
         return UserReapReport {
@@ -3239,10 +3421,13 @@ fn destroy_user_mapping(
             verified: false,
         };
     }
+    // SAFETY: the slot is this mapping's (checked just above); reloading
+    // CR3 drops its translations before the pages are reused.
     unsafe {
         core::ptr::write_volatile(root.add(root_index), 0);
         write_cr3(state.root_physical);
     }
+    // SAFETY: as above.
     let address_space_removed =
         unsafe { core::ptr::read_volatile(root.add(root_index)) & PRESENT == 0 };
     let Some(bytes) = allocation_pages.checked_mul(PAGE_SIZE) else {
@@ -3253,9 +3438,12 @@ fn destroy_user_mapping(
             verified: false,
         };
     };
+    // SAFETY: the mapping's own block (`allocation_pages` identity-mapped
+    // pages), unmapped above and not yet given back.
     unsafe {
         core::ptr::write_bytes(allocation_base as usize as *mut u8, 0, bytes as usize);
     }
+    // SAFETY: as above.
     let scrubbed = unsafe {
         core::ptr::read_volatile(allocation_base as usize as *const u64) == 0
             && core::ptr::read_volatile((allocation_base + bytes - 8) as usize as *const u64) == 0
@@ -3379,6 +3567,9 @@ pub fn user_write_mapping(
         let page = position / PAGE_SIZE as usize;
         let in_page = position % PAGE_SIZE as usize;
         let amount = (source.len() - copied).min(PAGE_SIZE as usize - in_page);
+        // SAFETY: `page` is a used page of the mapping (checked above, `end`
+        // within `ANONYMOUS_PAGES`), its frame identity-mapped, and
+        // `in_page + amount` stays inside that one page.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 source[copied..copied + amount].as_ptr(),
@@ -3450,6 +3641,8 @@ fn validate_protection(protection: u8) -> Result<(), UserMemoryError> {
 }
 
 fn map_anonymous_page(memory: &mut UserMemoryState, index: usize, protection: u8) {
+    // SAFETY: the mapping's own frame for `index` (< `ANONYMOUS_PAGES`, it
+    // indexes `physical`), identity-mapped.
     unsafe {
         core::ptr::write_bytes(
             memory.physical[index] as usize as *mut u8,
@@ -3464,6 +3657,9 @@ fn map_anonymous_page(memory: &mut UserMemoryState, index: usize, protection: u8
 
 fn clear_anonymous_page(memory: &mut UserMemoryState, index: usize) {
     let table_index = ANONYMOUS_FIRST_PAGE + index;
+    // SAFETY: the mapping's table and frames are its own, held under
+    // `USER_MEMORY`; `index` < `ANONYMOUS_PAGES` (it indexes `physical`), so
+    // `table_index` < 128 + 64 of 512 entries.
     unsafe {
         core::ptr::write_volatile((memory.table as usize as *mut u64).add(table_index), 0);
         core::ptr::write_bytes(
@@ -3490,6 +3686,9 @@ fn write_anonymous_entry(memory: &UserMemoryState, index: usize) {
         flags |= NO_EXECUTE;
     }
     let table_index = ANONYMOUS_FIRST_PAGE + index;
+    // SAFETY: the mapping's table and frames are its own, held under
+    // `USER_MEMORY`; `index` < `ANONYMOUS_PAGES` (it indexes `physical`), so
+    // `table_index` < 128 + 64 of 512 entries.
     unsafe {
         core::ptr::write_volatile(
             (memory.table as usize as *mut u64).add(table_index),
@@ -3503,7 +3702,10 @@ fn pages_for(bytes: u64) -> usize {
     bytes.div_ceil(PAGE_SIZE) as usize
 }
 
-unsafe fn invalidate(address: u64) {
+/// Drops this processor's cached translation for `address`.
+fn invalidate(address: u64) {
+    // SAFETY: `invlpg` only discards a TLB entry; the next access walks the
+    // tables again. No memory is read or written.
     unsafe {
         asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags));
     }
@@ -3542,11 +3744,16 @@ fn user_page_accessible(address: u64, write: bool) -> bool {
         ((address >> 21) & 0x1ff) as usize,
         ((address >> 12) & 0x1ff) as usize,
     ];
+    // Walks the running process's own page tables. Every table address comes
+    // from CR3 or a present entry above it, physical memory is identity-mapped,
+    // and an index is 9 bits, so each read is inside a 4 KiB table the kernel
+    // built (`SAFETY` for the reads below).
     let mut table = read_cr3() & ADDRESS_MASK;
     for (level, index) in indices.iter().enumerate() {
         if table == 0 {
             return false;
         }
+        // SAFETY: see above.
         let mut entry =
             unsafe { core::ptr::read_volatile((table as usize as *const u64).add(*index)) };
         // A copy-on-write page is writable once it has been un-shared; do
@@ -3559,6 +3766,7 @@ fn user_page_accessible(address: u64, write: bool) -> bool {
             && entry & (SWAPPED | RESERVED) != 0
             && crate::scheduler::handle_swap_fault_current(address)
         {
+            // SAFETY: the same table, re-read after the fault handler changed it.
             entry = unsafe { core::ptr::read_volatile((table as usize as *const u64).add(*index)) };
         }
         if write
@@ -3566,6 +3774,7 @@ fn user_page_accessible(address: u64, write: bool) -> bool {
             && entry & (PRESENT | USER | WRITABLE | COW) == PRESENT | USER | COW
             && crate::scheduler::handle_cow_fault_current(address)
         {
+            // SAFETY: the same table, re-read after the fault handler changed it.
             entry = unsafe { core::ptr::read_volatile((table as usize as *const u64).add(*index)) };
         }
         if entry & (PRESENT | USER) != PRESENT | USER || write && entry & WRITABLE == 0 {
@@ -3592,24 +3801,33 @@ fn choose_user_index(root: *mut u64) -> Option<usize> {
     let start = crate::random::next_u64() as usize % 255 + 1;
     (0..255)
         .map(|offset| (start + offset - 1) % 255 + 1)
+        // SAFETY: `root` is a whole root table; `index` is 1..=255.
         .find(|index| unsafe { core::ptr::read_volatile(root.add(*index)) & PRESENT == 0 })
 }
 
 fn read_cr3() -> u64 {
     let value: u64;
+    // SAFETY: reading CR3 has no side effects.
     unsafe {
         asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value
 }
 
+/// # Safety
+/// `value` is a root this module built (the kernel's or a process's) that
+/// maps the running code and stack.
 unsafe fn write_cr3(value: u64) {
+    // SAFETY: the caller's.
     unsafe {
         asm!("mov cr3, {}", in(reg) value, options(nostack, preserves_flags));
     }
 }
 
+/// Loads `root_physical`: the kernel's root or one `create_process*` built.
 pub fn activate_root(root_physical: u64) {
+    // SAFETY: every root this module hands out maps the kernel (its upper
+    // half is copied from the kernel's), so the running code stays mapped.
     unsafe {
         write_cr3(root_physical);
     }
@@ -3617,6 +3835,7 @@ pub fn activate_root(root_physical: u64) {
 
 fn enable_write_protect() -> bool {
     let mut value: u64;
+    // SAFETY: only sets CR0.WP, so the kernel too faults on read-only pages.
     unsafe {
         asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
         value |= CR0_WRITE_PROTECT;
@@ -3629,6 +3848,7 @@ fn enable_write_protect() -> bool {
 fn enable_nx() -> bool {
     let mut value = read_msr(EFER_MSR);
     value |= EFER_NXE;
+    // SAFETY: only sets EFER.NXE (no-execute bits take effect).
     unsafe {
         write_msr(EFER_MSR, value);
     }
@@ -3638,6 +3858,7 @@ fn enable_nx() -> bool {
 fn read_msr(register: u32) -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: only called for EFER and PAT, which every x86-64 processor has.
     unsafe {
         asm!(
             "rdmsr",
@@ -3650,7 +3871,10 @@ fn read_msr(register: u32) -> u64 {
     low as u64 | (high as u64) << 32
 }
 
+/// # Safety
+/// The caller knows what the new value of `register` does.
 unsafe fn write_msr(register: u32, value: u64) {
+    // SAFETY: the caller's.
     unsafe {
         asm!(
             "wrmsr",
@@ -3662,7 +3886,10 @@ unsafe fn write_msr(register: u32, value: u64) {
     }
 }
 
+/// # Safety
+/// `address` is an identity-mapped frame nothing else uses meanwhile.
 unsafe fn zero_page(address: u64) {
+    // SAFETY: the caller's.
     unsafe {
         core::ptr::write_bytes(address as usize as *mut u8, 0, PAGE_SIZE as usize);
     }
@@ -3702,6 +3929,7 @@ static VMAP: TicketLock<VmapRegion> = TicketLock::new(VmapRegion {
 pub fn vmap_init(state: &PagingState, frames: &mut FrameAllocator) -> bool {
     let root = state.root_physical as usize as *mut u64;
     let Some(slot) = (256..ENTRY_COUNT)
+        // SAFETY: the kernel root, indices < 512.
         .find(|index| unsafe { core::ptr::read_volatile(root.add(*index)) } & PRESENT == 0)
     else {
         return false;
@@ -3713,6 +3941,8 @@ pub fn vmap_init(state: &PagingState, frames: &mut FrameAllocator) -> bool {
     let directory = pdpt + PAGE_SIZE;
     let first_table = directory + PAGE_SIZE;
     let branch = PRESENT | WRITABLE;
+    // SAFETY: the block was just allocated (`2 + VMAP_TABLES` frames) and
+    // `slot` was free in the kernel root.
     unsafe {
         for page in 0..2 + VMAP_TABLES as u64 {
             zero_page(pdpt + page * PAGE_SIZE);
@@ -3768,6 +3998,8 @@ pub fn vmap(frames: &[u64], uncached: bool) -> Option<u64> {
     for (offset, frame) in frames.iter().enumerate() {
         let page = start + offset;
         region.used[page / 64] |= 1 << (page % 64);
+        // SAFETY: the window's own tables, under `VMAP`; `page` is inside the
+        // window (`used` indexes it).
         unsafe {
             core::ptr::write_volatile(table.add(page), (frame & ADDRESS_MASK) | flags);
             invalidate(region.base + page as u64 * PAGE_SIZE);
@@ -3793,6 +4025,7 @@ pub fn vunmap(address: u64) -> bool {
     let table = region.first_table as usize as *mut u64;
     for page in start..start + count {
         region.used[page / 64] &= !(1 << (page % 64));
+        // SAFETY: as in `vmap`.
         unsafe {
             core::ptr::write_volatile(table.add(page), 0);
             invalidate(region.base + page as u64 * PAGE_SIZE);
@@ -3813,10 +4046,12 @@ pub fn vmap_write_combine(address: u64, length: u64) -> usize {
         return 0;
     }
     let first = ((address - region.base) / PAGE_SIZE) as usize;
-    let last = (((address - region.base).saturating_add(length).min(window)).div_ceil(PAGE_SIZE)) as usize;
+    let last =
+        (((address - region.base).saturating_add(length).min(window)).div_ceil(PAGE_SIZE)) as usize;
     let table = region.first_table as usize as *mut u64;
     let mut changed = 0;
     for page in first..last {
+        // SAFETY: as in `vmap`; `last` is capped at the window's end.
         unsafe {
             let entry = core::ptr::read_volatile(table.add(page));
             if entry & PRESENT == 0 {
@@ -3840,6 +4075,7 @@ pub fn vmap_self_test() -> bool {
             return false;
         };
         *frame = page.address();
+        // SAFETY: just allocated, identity-mapped, ours.
         unsafe {
             zero_page(*frame);
             core::ptr::write_volatile(*frame as usize as *mut u64, 0x564d_4150_0000 + index as u64);
@@ -3848,6 +4084,7 @@ pub fn vmap_self_test() -> bool {
     frames.swap(0, 2);
     let mapped = vmap(&frames, false);
     let ordered = mapped.is_some_and(|base| {
+        // SAFETY: the three pages `vmap` just mapped.
         (0..3).all(|page| unsafe {
             core::ptr::read_volatile((base + page * PAGE_SIZE) as usize as *const u64)
                 == 0x564d_4150_0000 + [2, 1, 0][page as usize]
@@ -3902,6 +4139,7 @@ pub fn map_write_combining(
     }
     let root = state.root_physical as usize as *mut u64;
     let slot = (256..ENTRY_COUNT)
+        // SAFETY: the kernel root, indices < 512.
         .find(|index| unsafe { core::ptr::read_volatile(root.add(*index)) } & PRESENT == 0)?;
     let pdpt = frames.allocate_contiguous(1 + directories, 1)?.address();
     // SAFETY: fresh, identity-mapped table pages; the slot was empty.

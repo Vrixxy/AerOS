@@ -1,6 +1,6 @@
 use super::*;
 
-const DOUBLE_CLICK_NS: u64 = 450_000_000;
+pub(super) const DOUBLE_CLICK_NS: u64 = 450_000_000;
 
 impl DesktopState {
     /// Keyboard control of the Files grid; `None` leaves the key to the
@@ -13,7 +13,9 @@ impl DesktopState {
                         self.files_path_input.clear();
                     }
                     let mut bytes = [0u8; 4];
-                    let _ = self.files_path_input.push_str_checked(ch.encode_utf8(&mut bytes));
+                    let _ = self
+                        .files_path_input
+                        .push_str_checked(ch.encode_utf8(&mut bytes));
                 }
                 DesktopKey::Backspace => {
                     self.files_path_fresh = false;
@@ -29,7 +31,9 @@ impl DesktopState {
             match key {
                 DesktopKey::Character(ch) => {
                     let mut bytes = [0u8; 4];
-                    let _ = self.files_query.push_str_checked(ch.encode_utf8(&mut bytes));
+                    let _ = self
+                        .files_query
+                        .push_str_checked(ch.encode_utf8(&mut bytes));
                 }
                 DesktopKey::Backspace => {
                     let _ = self.files_query.backspace();
@@ -118,7 +122,9 @@ impl DesktopState {
                 self.files_reload();
             }
             _ => {
-                let _ = self.files_status.push_str_checked("No folder there. Check the path.");
+                let _ = self
+                    .files_status
+                    .push_str_checked("No folder there. Check the path.");
             }
         }
     }
@@ -133,8 +139,11 @@ impl DesktopState {
                 self.files_status.clear();
                 self.files_mode = FilesMode::Browsing;
                 let path = self.files_path;
-                let end = crate::settings::locked_folder(path.as_str()).unwrap_or(path.as_str().len());
-                let parent = path.as_str()[..end].rfind('/').map_or("/", |cut| &path.as_str()[..cut.max(1)]);
+                let end =
+                    crate::settings::locked_folder(path.as_str()).unwrap_or(path.as_str().len());
+                let parent = path.as_str()[..end]
+                    .rfind('/')
+                    .map_or("/", |cut| &path.as_str()[..cut.max(1)]);
                 self.files_path.clear();
                 let _ = self.files_path.push_str_checked(parent);
                 self.files_reload();
@@ -154,22 +163,27 @@ impl DesktopState {
                 let attempt_len = self.files_password_len;
                 let correct = !self.lockout.is_locked(now)
                     && attempt_len > 0
-                    && self
-                        .credential
-                        .is_some_and(|credential| credential.verify(&self.files_password[..attempt_len]));
+                    && self.credential.is_some_and(|credential| {
+                        credential.verify(&self.files_password[..attempt_len])
+                    });
                 crate::auth::wipe(&mut self.files_password);
                 self.files_password_len = 0;
                 self.files_status.clear();
                 if correct {
                     self.lockout.record_success();
                     let path = self.files_path;
-                    let end = crate::settings::locked_folder(path.as_str()).unwrap_or(path.as_str().len());
+                    let end = crate::settings::locked_folder(path.as_str())
+                        .unwrap_or(path.as_str().len());
                     self.files_unlocked.clear();
                     let _ = self.files_unlocked.push_str_checked(&path.as_str()[..end]);
                     self.files_reload();
                 } else if self.lockout.is_locked(now) {
                     let mut line: shell::Text<80> = shell::Text::new();
-                    let _ = write!(line, "Too many tries. Wait {}s", self.lockout.seconds_left(now));
+                    let _ = write!(
+                        line,
+                        "Too many tries. Wait {}s",
+                        self.lockout.seconds_left(now)
+                    );
                     self.files_status = line;
                 } else if attempt_len > 0 {
                     self.lockout.record_failure(now);
@@ -185,7 +199,8 @@ impl DesktopState {
     pub(super) fn files_toggle_folder_lock(&mut self) {
         let path = self.files_path;
         let trimmed = path.as_str().trim_end_matches('/');
-        if trimmed.is_empty() || trimmed == files_place_path(FilesPlace::Home).trim_end_matches('/') {
+        if trimmed.is_empty() || trimmed == files_place_path(FilesPlace::Home).trim_end_matches('/')
+        {
             self.files_set_status("This folder can't be locked");
             return;
         }
@@ -257,9 +272,17 @@ impl DesktopState {
         let mut line: shell::Text<80> = shell::Text::new();
         if report.threats == 0 {
             let plural = if report.files == 1 { "" } else { "s" };
-            let _ = write!(line, "Shield: no threats ({} file{plural} checked)", report.files);
+            let _ = write!(
+                line,
+                "Shield: no threats ({} file{plural} checked)",
+                report.files
+            );
         } else {
-            let _ = write!(line, "Shield moved {} threat(s) to quarantine", report.threats);
+            let _ = write!(
+                line,
+                "Shield moved {} threat(s) to quarantine",
+                report.threats
+            );
         }
         self.files_status = line;
         self.files_reload();
@@ -304,7 +327,9 @@ impl DesktopState {
                 self.files_reload();
             }
             Err(_) => {
-                let _ = self.files_status.push_str_checked("Could not change that item.");
+                let _ = self
+                    .files_status
+                    .push_str_checked("Could not change that item.");
             }
         }
     }
@@ -319,7 +344,9 @@ impl DesktopState {
             let path = self.files_child_path(row.name_str());
             self.background_from_file(path.as_str());
         } else if wallpaper::is_picture(row.name_str()) {
-            self.files_set_status("No picture viewer yet - Photos is coming. It can be a background.");
+            self.files_set_status(
+                "No picture viewer yet - Photos is coming. It can be a background.",
+            );
         } else if !self.files_offer_usb_write(row.name_str()) {
             self.files_open_text(row.name_str());
         }
@@ -364,22 +391,18 @@ impl DesktopState {
                 self.notes_clean = self.notes_fingerprint();
                 self.set_app(DesktopApp::Notes);
             }
-            Err(crate::vfs::VfsError::FileTooLarge) => self.files_set_status("too big for Notes (it opens text files up to 4 KB)"),
+            Err(crate::vfs::VfsError::FileTooLarge) => self.files_set_status(super::NOTE_TOO_BIG),
             Err(failure) => self.files_set_status(shell::vfs_error(failure)),
         }
     }
 
     /// Ctrl+C / Ctrl+X: remembers the selected item; a cut one moves when
-    /// pasted, a copied one is duplicated (folders can only be moved).
+    /// pasted, a copied one (file or folder) is duplicated in the background.
     pub(super) fn files_copy_selected(&mut self, cut: bool) {
         let Some(row) = self.files_entries.get(self.files_selected).copied() else {
             self.files_set_status("no item selected");
             return;
         };
-        if row.is_dir && !cut {
-            self.files_set_status("folders can be moved (cut), not copied");
-            return;
-        }
         self.files_clip = self.files_child_path(row.name_str());
         self.files_clip_cut = cut;
         self.files_set_status(if cut {
@@ -416,10 +439,7 @@ impl DesktopState {
                 Err(failure) => self.files_set_status(shell::vfs_error(failure)),
             }
         } else {
-            match copy_file(source.as_str(), target.as_str()) {
-                Ok(()) => self.files_set_status("copied"),
-                Err(message) => self.files_set_status(message),
-            }
+            self.files_start_copy(source.as_str(), target.as_str());
         }
         self.files_reload();
         if let Some(index) =
@@ -440,6 +460,8 @@ impl DesktopState {
             self.files_set_status("name too long to rename");
             return;
         }
+        self.name_select = !row.is_dir || !name_extension(row.name_str()).is_empty();
+        self.name_tail = 0;
         self.files_mode = FilesMode::Renaming;
     }
 
@@ -450,6 +472,11 @@ impl DesktopState {
         };
         if new_name.is_empty() {
             self.files_set_status("name cannot be empty");
+            return;
+        }
+        // A name, not a path: anything else would move the item elsewhere.
+        if new_name == "." || new_name == ".." || new_name.contains(['/', '\\', '\0']) {
+            self.files_set_status("a name can't contain / or \\, or be . or ..");
             return;
         }
         if new_name == row.name_str() {
@@ -543,43 +570,66 @@ impl DesktopState {
 
 #[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
 /// Duplicates a file in chunks; a failed copy leaves no partial target.
-fn copy_file(source: &str, target: &str) -> Result<(), &'static str> {
-    let input = vfs::open_file(source, false, false, false, 0, false).map_err(shell::vfs_error)?;
-    let output = match vfs::open_file(target, true, true, false, 0o644, true) {
-        Ok(output) => output,
-        Err(failure) => {
-            let _ = vfs::close(input);
-            return Err(shell::vfs_error(failure));
-        }
-    };
-    let mut chunk = [0u8; 4096];
-    let mut failure = None;
-    loop {
-        match vfs::read(input, &mut chunk) {
-            Ok(0) => break,
-            Ok(count) => {
-                if vfs::write(output, &chunk[..count], false) != Ok(count) {
-                    failure = Some("not enough room");
-                    break;
-                }
-            }
-            Err(error) => {
-                failure = Some(shell::vfs_error(error));
-                break;
-            }
-        }
+/// "New folder" and "New file" make the item at once with its name open for
+/// editing in place: a folder takes the typed name as typed (no capitals
+/// forced outside `/data` itself), a file's typed name replaces the part
+/// before ".txt" and keeps the extension, and Escape keeps the default name.
+pub(super) fn files_create_self_test() -> bool {
+    const BASE: &str = "/tmp/FNEW";
+    for name in ["Projects", "notes.txt", "New file.txt", "New folder"] {
+        let path = alloc::format!("{BASE}/{name}");
+        let _ = vfs::remove(
+            &path,
+            vfs::metadata(&path).is_ok_and(|meta| meta.mode & 0o040000 != 0),
+        );
     }
-    let _ = vfs::close(input);
-    let _ = vfs::close(output);
-    match failure {
-        None => Ok(()),
-        Some(message) => {
-            let _ = vfs::remove(target, false);
-            Err(message)
-        }
+    let _ = vfs::create_directory(BASE, 0o777);
+    let mut state = DesktopState::new();
+    state.screen = Screen::Desktop;
+    state.open_files();
+    state.files_navigate(BASE);
+    state.files_create_new(true);
+    let folder_open = state.files_mode == FilesMode::Renaming
+        && state.name_input.as_str() == "New folder"
+        && !state.name_select;
+    for _ in 0.."New folder".len() {
+        state.handle(DesktopKey::Backspace);
     }
+    for ch in "Projects".chars() {
+        state.handle(DesktopKey::Character(ch));
+    }
+    state.handle(DesktopKey::Activate);
+    let folder = folder_open
+        && vfs::metadata(&alloc::format!("{BASE}/Projects")).is_ok()
+        && vfs::metadata(&alloc::format!("{BASE}/New folder")).is_err();
+    state.files_create_new(false);
+    let file_open = state.files_mode == FilesMode::Renaming
+        && state.name_input.as_str() == "New file.txt"
+        && state.name_select;
+    for ch in "notes".chars() {
+        state.handle(DesktopKey::Character(ch));
+    }
+    let typed = state.name_input.as_str() == "notes.txt";
+    state.handle(DesktopKey::Activate);
+    let file = file_open && typed && vfs::metadata(&alloc::format!("{BASE}/notes.txt")).is_ok();
+    state.files_create_new(false);
+    state.handle(DesktopKey::Escape);
+    let kept = state.files_mode == FilesMode::Browsing
+        && vfs::metadata(&alloc::format!("{BASE}/New file.txt")).is_ok();
+    for name in ["notes.txt", "New file.txt"] {
+        let _ = vfs::remove(&alloc::format!("{BASE}/{name}"), false);
+    }
+    let _ = vfs::remove(&alloc::format!("{BASE}/Projects"), true);
+    let _ = vfs::remove(BASE, true);
+    crate::serial::format(format_args!(
+        "AEROS_FILES_NEW folder_case_kept={folder} file_stem_replaced={file} escape_keeps={kept} verified={}
+",
+        folder && file && kept
+    ));
+    folder && file && kept
 }
 
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
 pub(super) fn files_self_test() -> bool {
     const BASE: &str = "/tmp/FTB";
     const SOURCE: &str = "/tmp/FTB/FTEST1.TXT";
@@ -650,10 +700,36 @@ pub(super) fn files_self_test() -> bool {
     let refused = clip.files_status.as_str().contains("already here");
     clip.files_navigate("/tmp/FTB/FTD");
     clip.files_paste();
+    // Copies run a slice per frame; the test plays the frames.
+    let finish = |state: &mut DesktopState| {
+        for _ in 0..1000 {
+            if !super::copy::copying() {
+                break;
+            }
+            state.copy_tick();
+        }
+    };
+    finish(&mut clip);
     let mut copied_bytes = [0u8; 32];
     let copied = shell::read_file("/tmp/FTB/FTD/FTEST2.TXT", &mut copied_bytes)
         .map(|length| &copied_bytes[..length] == b"hello files!")
         .unwrap_or(false);
+    // A whole folder copies too (B4).
+    clip.files_navigate(BASE);
+    clip.files_selected = (0..clip.files_entry_count)
+        .find(|&i| clip.files_entries[i].name_str() == "FTD")
+        .unwrap_or(usize::MAX);
+    clip.files_copy_selected(false);
+    clip.files_navigate("/tmp/FTB/FTD2");
+    clip.files_paste();
+    finish(&mut clip);
+    let folder_copied = shell::read_file("/tmp/FTB/FTD2/FTD/FTEST2.TXT", &mut copied_bytes)
+        .map(|length| &copied_bytes[..length] == b"hello files!")
+        .unwrap_or(false);
+    let _ = vfs::remove("/tmp/FTB/FTD2/FTD/FTEST2.TXT", false);
+    let _ = vfs::remove("/tmp/FTB/FTD2/FTD", true);
+    clip.files_navigate("/tmp/FTB/FTD");
+    let copied = copied && folder_copied;
     clip.files_selected = (0..clip.files_entry_count)
         .find(|&i| clip.files_entries[i].name_str() == "FTEST2.TXT")
         .unwrap_or(usize::MAX);

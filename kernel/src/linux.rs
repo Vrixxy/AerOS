@@ -120,7 +120,11 @@ impl DrmMinor {
     };
 
     pub fn driver_name(&self) -> &str {
-        let end = self.driver.iter().position(|&b| b == 0).unwrap_or(self.driver.len());
+        let end = self
+            .driver
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.driver.len());
         core::str::from_utf8(&self.driver[..end]).unwrap_or("")
     }
 }
@@ -238,7 +242,8 @@ pub fn drm_minors(out: &mut [DrmMinor]) -> usize {
         return 0;
     }
     // SAFETY: the module's `aeros_drm_minors`, set by `initialize`.
-    let list: extern "sysv64" fn(*mut DrmMinor, i32) -> i32 = unsafe { core::mem::transmute(address) };
+    let list: extern "sysv64" fn(*mut DrmMinor, i32) -> i32 =
+        unsafe { core::mem::transmute(address) };
     let count = locked(|| list(out.as_mut_ptr(), out.len() as i32));
     (count.max(0) as usize).min(out.len())
 }
@@ -331,7 +336,8 @@ pub fn gpu_present(source: u64, stride: usize, width: usize, height: usize) -> b
         return false;
     }
     // SAFETY: the module's `aeros_gpu_present`, set by `initialize`.
-    let present: extern "sysv64" fn(u64, u32, u32, u32) -> i32 = unsafe { core::mem::transmute(address) };
+    let present: extern "sysv64" fn(u64, u32, u32, u32) -> i32 =
+        unsafe { core::mem::transmute(address) };
     if locked(|| present(source, stride as u32, width as u32, height as u32)) == 0 {
         return true;
     }
@@ -350,7 +356,8 @@ pub fn cursor_image(argb: &[u32], size: usize) -> bool {
         return false;
     }
     // SAFETY: the module's `aeros_display_cursor_image`, set by `initialize`.
-    let image: extern "sysv64" fn(*const u32, u32) -> i32 = unsafe { core::mem::transmute(address) };
+    let image: extern "sysv64" fn(*const u32, u32) -> i32 =
+        unsafe { core::mem::transmute(address) };
     let result = locked(|| image(argb.as_ptr(), size as u32));
     if result != 0 {
         log_line(format_args!("display: no hardware cursor ({result})"));
@@ -425,7 +432,9 @@ pub fn wait_vblank() -> bool {
         -19 => false,
         _ => {
             if VBLANK_MISSES.fetch_add(1, Relaxed) == 4 {
-                log_line(format_args!("display: vblank waits time out, presenting unsynced"));
+                log_line(format_args!(
+                    "display: vblank waits time out, presenting unsynced"
+                ));
             }
             false
         }
@@ -469,8 +478,8 @@ static SAVED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 static SAVE_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn save_log() {
-    // SAFETY: see `Log`.
-    let (buffer, length) = unsafe { &*LOG.0.get() };
+    let log = LOG.lock();
+    let (buffer, length) = &*log;
     if *length != 0 && *length != SAVED_LENGTH.load(Relaxed) {
         let saved = crate::fat::write_root_file(b"LINUX   LOG", &buffer[..*length]);
         if saved {
@@ -486,14 +495,12 @@ struct Devices(UnsafeCell<([PciInfo; MAX_DEVICES], usize)>);
 // SAFETY: filled once at boot, before the module runs, and only read after.
 unsafe impl Sync for Devices {}
 
-struct Log(UnsafeCell<([u8; LOG_BYTES], usize)>);
-
-// SAFETY: the module only runs on the boot processor, during `initialize`.
-unsafe impl Sync for Log {}
-
 /// Everything the module printed, saved as LINUX.LOG on the boot partition
 /// so a run on real hardware can be read back.
-static LOG: Log = Log(UnsafeCell::new(([0; LOG_BYTES], 0)));
+/// Written by the module (inside `locked`) and by AerOS's own lines (outside
+/// it), so it has its own lock.
+static LOG: crate::sync::TicketLock<([u8; LOG_BYTES], usize)> =
+    crate::sync::TicketLock::new(([0; LOG_BYTES], 0));
 
 /// The firmware framebuffer: address and size in bytes.
 static SCREEN: crate::sync::TicketLock<(u64, u64)> = crate::sync::TicketLock::new((0, 0));
@@ -502,8 +509,8 @@ static ACPI: core::sync::atomic::AtomicPtr<crate::acpi::AcpiInfo> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 fn keep(bytes: &[u8]) {
-    // SAFETY: see `Log`.
-    let (buffer, length) = unsafe { &mut *LOG.0.get() };
+    let mut log = LOG.lock();
+    let (buffer, length) = &mut *log;
     let take = bytes.len().min(LOG_BYTES - *length);
     buffer[*length..*length + take].copy_from_slice(&bytes[..take]);
     *length += take;
@@ -1217,10 +1224,19 @@ pub fn initialize(
         CURSOR_MOVE_FN.store(set as usize, core::sync::atomic::Ordering::Release);
     }
     if result == 0
-        && let (Some(open), Some(ioctl), Some(close), Some(minors)) =
-            (report.drm_open, report.drm_ioctl, report.drm_close, report.drm_minors)
+        && let (Some(open), Some(ioctl), Some(close), Some(minors)) = (
+            report.drm_open,
+            report.drm_ioctl,
+            report.drm_close,
+            report.drm_minors,
+        )
     {
-        DRM_FNS.store(open as usize, ioctl as usize, close as usize, minors as usize);
+        DRM_FNS.store(
+            open as usize,
+            ioctl as usize,
+            close as usize,
+            minors as usize,
+        );
     }
     SAVE_EACH_LINE.store(false, Relaxed);
     save_log();

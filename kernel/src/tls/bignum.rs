@@ -1,6 +1,6 @@
-//! Fixed-size unsigned integers and Montgomery arithmetic for checking RSA
-//! and ECDSA signatures. Everything it handles is public (keys, signatures,
-//! hashes), so nothing here is constant-time.
+//! Fixed-size unsigned integers and Montgomery arithmetic for RSA and ECDSA.
+//! `Mont::add`, `sub` and `mul` run in constant time (P-384 signing uses
+//! them with secret values); `pow`, `bit_len` and comparisons do not.
 
 use core::cmp::Ordering;
 
@@ -111,6 +111,16 @@ impl<const N: usize> Big<N> {
     }
 }
 
+/// `a` when `pick`, else `b`, without a branch.
+pub fn select<const N: usize>(pick: bool, a: &Big<N>, b: &Big<N>) -> Big<N> {
+    let mask = 0u64.wrapping_sub(u64::from(core::hint::black_box(pick)));
+    let mut out = [0u64; N];
+    for (index, slot) in out.iter_mut().enumerate() {
+        *slot = (a.0[index] & mask) | (b.0[index] & !mask);
+    }
+    Big(out)
+}
+
 /// Arithmetic modulo an odd `n`, with values kept in Montgomery form
 /// (`a * 2^(64N) mod n`).
 pub struct Mont<const N: usize> {
@@ -144,18 +154,17 @@ impl<const N: usize> Mont<N> {
     pub fn add(&self, a: &Big<N>, b: &Big<N>) -> Big<N> {
         let mut sum = *a;
         let carry = sum.add_in_place(b);
-        if carry || sum.compare(&self.n) != Ordering::Less {
-            sum.sub_in_place(&self.n);
-        }
-        sum
+        let mut reduced = sum;
+        let borrow = reduced.sub_in_place(&self.n);
+        select(carry | !borrow, &reduced, &sum)
     }
 
     pub fn sub(&self, a: &Big<N>, b: &Big<N>) -> Big<N> {
         let mut difference = *a;
-        if difference.sub_in_place(b) {
-            difference.add_in_place(&self.n);
-        }
-        difference
+        let borrow = difference.sub_in_place(b);
+        let mut wrapped = difference;
+        wrapped.add_in_place(&self.n);
+        select(borrow, &wrapped, &difference)
     }
 
     pub fn mul(&self, a: &Big<N>, b: &Big<N>) -> Big<N> {
@@ -188,10 +197,9 @@ impl<const N: usize> Mont<N> {
         }
         let mut result = Big([0u64; N]);
         result.0.copy_from_slice(&t[..N]);
-        if t[N] != 0 || result.compare(&self.n) != Ordering::Less {
-            result.sub_in_place(&self.n);
-        }
-        result
+        let mut reduced = result;
+        let borrow = reduced.sub_in_place(&self.n);
+        select((t[N] != 0) | !borrow, &reduced, &result)
     }
 
     /// `a` must be below the modulus.

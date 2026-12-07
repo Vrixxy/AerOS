@@ -582,7 +582,9 @@ impl Supplicant {
                     &self.snonce,
                 );
                 self.ptk = Some(ptk);
-                self.replay = key.replay;
+                // Message 1 carries no MIC, so it can't move the replay
+                // counter: a forged one would make the real message 3 look
+                // like a replay. Only checked frames do (`self.replay`).
                 self.state = State::WaitingForMessage3;
                 let send = build_key_frame(
                     out,
@@ -702,6 +704,163 @@ fn find_group_key(data: &[u8]) -> Option<([u8; 32], usize, u8)> {
         at += 2 + length;
     }
     None
+}
+
+/// An access point played here runs the 4-way and the group handshake with
+/// a `Supplicant`; both must complete with the keys it sent. Then (rule 12)
+/// `rounds` damaged copies of messages 1, 3 and the group message are fed to
+/// fresh supplicants: nothing may panic, and a damaged message 3 or group
+/// message is never accepted. Returns (handshakes completed, forgeries
+/// refused).
+#[cfg(feature = "boot-test")]
+pub fn handshake_fuzz(next: &mut impl FnMut() -> u64, rounds: u32) -> (bool, bool) {
+    let pmk = [7u8; 32];
+    let ap = [0x02, 0, 0, 0, 0, 0x01];
+    let station = [0x02, 0, 0, 0, 0, 0x02];
+    let snonce = [0x11; 32];
+    let anonce = [0x22; 32];
+    let rsn: [u8; 22] = [
+        0x30, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2,
+        0, 0,
+    ];
+    let ptk = derive_ptk(&pmk, &ap, &station, &anonce, &snonce);
+    let gtk = [0x5a; 16];
+    let group_gtk = [0xa5; 16];
+
+    let mut message1 = [0u8; MAX_FRAME];
+    let message1_length = build_key_frame(
+        &mut message1,
+        INFO_VERSION_2 | INFO_PAIRWISE | INFO_ACK,
+        1,
+        &anonce,
+        &[],
+        None,
+    );
+    let kde = |key: &[u8; 16], index: u8| {
+        let mut element = [0u8; 24];
+        element[..6].copy_from_slice(&[0xdd, 22, 0x00, 0x0f, 0xac, 0x01]);
+        element[6] = index;
+        element[8..].copy_from_slice(key);
+        element
+    };
+    let mut key_data = [0u8; 48];
+    key_data[..22].copy_from_slice(&rsn);
+    key_data[22..46].copy_from_slice(&kde(&gtk, 1));
+    key_data[46] = 0xdd;
+    let mut wrapped = [0u8; 56];
+    aes_wrap(&ptk.kek, &key_data, &mut wrapped);
+    let mut message3 = [0u8; MAX_FRAME];
+    let message3_length = build_key_frame(
+        &mut message3,
+        INFO_VERSION_2
+            | INFO_PAIRWISE
+            | INFO_INSTALL
+            | INFO_ACK
+            | INFO_MIC
+            | INFO_SECURE
+            | INFO_ENCRYPTED,
+        2,
+        &anonce,
+        &wrapped,
+        Some(&ptk.kck),
+    );
+    let mut group_wrapped = [0u8; 32];
+    aes_wrap(&ptk.kek, &kde(&group_gtk, 2), &mut group_wrapped);
+    let mut group = [0u8; MAX_FRAME];
+    let group_length = build_key_frame(
+        &mut group,
+        INFO_VERSION_2 | INFO_ACK | INFO_MIC | INFO_SECURE | INFO_ENCRYPTED,
+        3,
+        &[0; 32],
+        &group_wrapped,
+        Some(&ptk.kck),
+    );
+
+    let fresh = || Supplicant::new(pmk, ap, station, snonce, &rsn);
+    let mut out = [0u8; MAX_FRAME];
+    let completed = (|| {
+        let mut supplicant = fresh()?;
+        let Ok(Reply::Send(sent)) = supplicant.handle(&message1[..message1_length], &mut out)
+        else {
+            return None;
+        };
+        let reply = parse_key_frame(&out[..sent])?;
+        if reply.nonce != snonce || !mic_matches(&ptk.kck, &out[..sent], &reply.mic) {
+            return None;
+        }
+        let Ok(Reply::Complete {
+            tk,
+            gtk: got,
+            gtk_length: 16,
+            gtk_index: 1,
+            ..
+        }) = supplicant.handle(&message3[..message3_length], &mut out)
+        else {
+            return None;
+        };
+        let (_, got_group, 16, 2) = supplicant
+            .handle_group(&group[..group_length], &mut out)
+            .ok()?
+        else {
+            return None;
+        };
+        let replayed = supplicant
+            .handle_group(&group[..group_length], &mut out)
+            .is_err();
+        Some(tk == ptk.tk && got[..16] == gtk && got_group[..16] == group_gtk && replayed)
+    })()
+    .unwrap_or(false);
+
+    let mut refused = true;
+    let mut damaged = [0u8; MAX_FRAME];
+    for _ in 0..rounds {
+        let random = next();
+        let (original, length) = match random % 3 {
+            0 => (&message1, message1_length),
+            1 => (&message3, message3_length),
+            _ => (&group, group_length),
+        };
+        damaged.copy_from_slice(original);
+        for _ in 0..1 + (random >> 8) % 4 {
+            let at = next() as usize % length;
+            damaged[at] ^= 1 << (next() % 8);
+        }
+        let length = if (random >> 16).is_multiple_of(8) {
+            next() as usize % (length + 1)
+        } else {
+            length
+        };
+        let Some(mut supplicant) = fresh() else {
+            return (false, false);
+        };
+        match random % 3 {
+            0 => {
+                let _ = supplicant.handle(&damaged[..length], &mut out);
+                let _ = supplicant.handle(&message3[..message3_length], &mut out);
+            }
+            1 => {
+                let _ = supplicant.handle(&message1[..message1_length], &mut out);
+                // Flips can cancel out: only a changed message must fail.
+                if let Ok(Reply::Complete { .. }) = supplicant.handle(&damaged[..length], &mut out)
+                    && damaged[..length] != message3[..message3_length]
+                {
+                    refused = false;
+                }
+            }
+            _ => {
+                let _ = supplicant.handle(&message1[..message1_length], &mut out);
+                let _ = supplicant.handle(&message3[..message3_length], &mut out);
+                if supplicant
+                    .handle_group(&damaged[..length], &mut out)
+                    .is_ok()
+                    && damaged[..length] != group[..group_length]
+                {
+                    refused = false;
+                }
+            }
+        }
+    }
+    (completed, refused)
 }
 
 /// Known-answer checks for the boot-test: the IEEE passphrase vector, the

@@ -86,6 +86,7 @@ pub fn initialize(acpi: &AcpiInfo, destination: u32) -> MouseReport {
 /// with the I/O APIC).
 pub fn resume() -> bool {
     let flags: u64;
+    // SAFETY: reads RFLAGS through the stack; nothing else changes.
     unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
     // The interrupt handler must not take the acknowledge bytes, and bytes
     // already waiting (packets from a device that never lost its state) must
@@ -93,9 +94,11 @@ pub fn resume() -> bool {
     arch::disable_interrupts();
     PACKET_INDEX.store(0, Ordering::Release);
     for _ in 0..64 {
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         if unsafe { arch::inb(STATUS) } & 1 == 0 {
             break;
         }
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         let _ = unsafe { arch::inb(DATA) };
     }
     let present = configure_controller();
@@ -210,10 +213,12 @@ pub fn inject_device_motion(buttons: u8, delta_x: i32, dy_down: i32, wheel: i32)
 
 pub fn handle_interrupt() {
     for _ in 0..64 {
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         let status = unsafe { arch::inb(STATUS) };
         if status & 1 == 0 {
             return;
         }
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         let byte = unsafe { arch::inb(DATA) };
         if status & 0x20 != 0 {
             feed_byte(byte);
@@ -244,6 +249,7 @@ pub fn feed_byte(byte: u8) {
     if index == 0 && byte & 0x08 == 0 {
         return;
     }
+    // SAFETY: `PACKET` is written only by this interrupt handler, which runs on one processor at a time.
     unsafe {
         core::ptr::write_volatile(core::ptr::addr_of_mut!(PACKET[index]), byte);
     }
@@ -252,6 +258,7 @@ pub fn feed_byte(byte: u8) {
         return;
     }
     PACKET_INDEX.store(0, Ordering::Release);
+    // SAFETY: `PACKET` is written only by this interrupt handler, which runs on one processor at a time.
     let flags = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PACKET[0])) };
     let raw_x = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PACKET[1])) };
     let raw_y = unsafe { core::ptr::read_volatile(core::ptr::addr_of!(PACKET[2])) };
@@ -347,6 +354,9 @@ fn vmmouse_backdoor(command: u32, argument: u32) -> (u32, u32, u32, u32) {
     let mut ebx: u64 = argument as u64;
     let mut ecx: u32 = command;
     let mut edx: u32 = VMMOUSE_PORT as u32;
+    // SAFETY: the VMware mouse backdoor port: one `in` that only changes the
+    // registers named here (rbx is saved around it); elsewhere it reads a
+    // value that fails the magic check.
     unsafe {
         core::arch::asm!(
             "xchg rbx, {bx}",
@@ -439,28 +449,33 @@ fn configure_controller() -> bool {
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(COMMAND, 0xa8);
     }
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(COMMAND, 0x20);
     }
     if !wait_read() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     let configuration = (unsafe { arch::inb(DATA) } | 0x02) & !0x20;
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(COMMAND, 0x60);
     }
     if !wait_write() {
         return false;
     }
+    // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
     unsafe {
         arch::outb(DATA, configuration);
     }
@@ -476,18 +491,21 @@ fn aux_command(command: u8) -> bool {
         if !wait_write() {
             return false;
         }
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         unsafe {
             arch::outb(COMMAND, 0xd4);
         }
         if !wait_write() {
             return false;
         }
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         unsafe {
             arch::outb(DATA, command);
         }
         if !wait_read() {
             return false;
         }
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         match unsafe { arch::inb(DATA) } {
             0xfa => return true,
             0xfe => continue,
@@ -499,6 +517,7 @@ fn aux_command(command: u8) -> bool {
 
 fn wait_write() -> bool {
     for _ in 0..200_000 {
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         if unsafe { arch::inb(STATUS) } & 2 == 0 {
             return true;
         }
@@ -509,6 +528,7 @@ fn wait_write() -> bool {
 
 fn wait_read() -> bool {
     for _ in 0..2_000_000 {
+        // SAFETY: the PS/2 controller's ports (0x60/0x64), which only this driver drives.
         if unsafe { arch::inb(STATUS) } & 1 != 0 {
             return true;
         }

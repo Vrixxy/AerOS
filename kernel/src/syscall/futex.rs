@@ -7,7 +7,10 @@
 
 use super::*;
 
-const WAITERS: usize = 64;
+const WAITERS: usize = 256;
+/// Rule 22: one program's waiters (threads waiting, or one `futex_waitv`
+/// of up to 128 words) can't fill the table every program shares.
+const PER_PROGRAM: usize = 128;
 const WAITERS_BIT: u32 = 0x8000_0000;
 const OWNER_DIED: u32 = 0x4000_0000;
 const TID_MASK: u32 = 0x3fff_ffff;
@@ -21,6 +24,7 @@ struct Waiter {
     address: u64,
     bitset: u32,
     task: u64,
+    program: u64,
     woken: bool,
     /// The lock owner a priority-inheritance waiter waits for (0: plain wait).
     owner: u32,
@@ -36,6 +40,7 @@ impl Waiter {
         address: 0,
         bitset: 0,
         task: 0,
+        program: 0,
         woken: false,
         owner: 0,
         saved_nice: 0,
@@ -65,11 +70,20 @@ fn write_word(address: u64, value: u32) -> bool {
 /// Adds a waiter and returns its slot, dropping entries of tasks that are gone.
 fn enqueue(group: u64, address: u64, bitset: u32, owner: u32, saved_nice: i8) -> Option<usize> {
     let task = crate::scheduler::current_tid();
+    let program = crate::scheduler::current_group();
     let mut table = TABLE.lock();
     for waiter in table.waiters.iter_mut() {
-        if waiter.used && !crate::scheduler::task_is_live(waiter.task) {
+        if waiter.used && waiter.task != task && !crate::scheduler::task_is_live(waiter.task) {
             *waiter = Waiter::EMPTY;
         }
+    }
+    let held = table
+        .waiters
+        .iter()
+        .filter(|waiter| waiter.used && waiter.program == program)
+        .count();
+    if held >= PER_PROGRAM {
+        return None;
     }
     let slot = table.waiters.iter().position(|waiter| !waiter.used)?;
     table.sequence += 1;
@@ -80,6 +94,7 @@ fn enqueue(group: u64, address: u64, bitset: u32, owner: u32, saved_nice: i8) ->
         address,
         bitset,
         task,
+        program,
         woken: false,
         owner,
         saved_nice,
@@ -660,4 +675,32 @@ pub(super) fn waitv(waiters: u64, count: u64, flags: u64, timeout: u64, clock: u
             return error(110);
         }
     }
+}
+
+/// One program waits on as many words as it can: it is refused at
+/// `PER_PROGRAM`, with slots still free for the others. Returns (waits
+/// taken, verified).
+#[cfg(feature = "boot-test")]
+pub(super) fn share_self_test() -> (usize, bool) {
+    let mut slots = [0usize; WAITERS];
+    let mut taken = 0;
+    while taken < WAITERS {
+        match enqueue(0, 0x7ead_0000 + taken as u64 * 4, u32::MAX, 0, 0) {
+            Some(slot) => {
+                slots[taken] = slot;
+                taken += 1;
+            }
+            None => break,
+        }
+    }
+    let free = TABLE
+        .lock()
+        .waiters
+        .iter()
+        .filter(|waiter| !waiter.used)
+        .count();
+    for slot in &slots[..taken] {
+        dequeue(*slot);
+    }
+    (taken, taken == PER_PROGRAM && free > 0)
 }

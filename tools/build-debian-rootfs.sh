@@ -98,7 +98,8 @@ if [ -n "$NEED" ]; then
   umount "$WORK/dev" "$WORK/proc" 2>/dev/null || true
 fi
 if [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/fs/overlayfs/overlay.ko.xz" ] \
-   || [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/drivers/block/loop.ko.xz" ]; then
+   || [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/drivers/block/loop.ko.xz" ] \
+   || [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/net/9p/9pnet_virtio.ko.xz" ]; then
   CLOUD=/mnt/aeros-cloud
   mkdir -p "$CLOUD"
   mount -o loop,ro "$WIN/build/linux-extract/0.img" "$CLOUD"
@@ -107,6 +108,11 @@ if [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/fs/overlayfs/overlay.ko.xz" ] \
   cp "$SRC/kernel/fs/overlayfs/overlay.ko.xz" "$WORK/usr/lib/modules/$KVER/kernel/fs/overlayfs/"
   mkdir -p "$WORK/usr/lib/modules/$KVER/kernel/drivers/block"
   cp "$SRC/kernel/drivers/block/loop.ko.xz" "$WORK/usr/lib/modules/$KVER/kernel/drivers/block/"
+  # 9p over virtio: AerOS's home folder share (tools/aeros-share.sh).
+  for module in fs/netfs/netfs fs/9p/9p net/9p/9pnet net/9p/9pnet_virtio; do
+    mkdir -p "$WORK/usr/lib/modules/$KVER/kernel/$(dirname $module)"
+    cp "$SRC/kernel/$module.ko.xz" "$WORK/usr/lib/modules/$KVER/kernel/$module.ko.xz"
+  done
   umount "$CLOUD"
   chroot "$WORK" depmod -a "$KVER"
 fi
@@ -268,6 +274,8 @@ wait
 XINIT
 chmod 755 "$WORK/etc/aeros/xinitrc"
 
+install -D -m 755 "$WIN/tools/aeros-share.sh" "$WORK/usr/local/sbin/aeros-share"
+
 cat > "$WORK/sbin/init" <<'INIT'
 #!/bin/busybox sh
 BB=/bin/busybox
@@ -339,6 +347,8 @@ if [ -n "$DATA" ]; then
 else
   $BB mount -t tmpfs -o size=1200m tmpfs /var/lib/flatpak
 fi
+# AerOS's home folder for Linux apps (tools/aeros-share.sh).
+[ -x /usr/local/sbin/aeros-share ] && /usr/local/sbin/aeros-share
 # Big readahead on the virtio disk: demand-paging a large program (Firefox)
 # otherwise turns into thousands of small requests through the emulated disk.
 echo 1024 > /sys/block/vda/queue/read_ahead_kb 2>/dev/null

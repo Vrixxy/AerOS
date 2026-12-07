@@ -28,28 +28,77 @@ enum Hit {
 const ACTIONS: [(&str, &str, &str); 18] = [
     ("Lock screen", "Lock screen", "lock"),
     ("Restart", "Restart", "restart reboot"),
-    ("Shut down", "Shut down", "shut down shutdown power off turn off"),
+    (
+        "Shut down",
+        "Shut down",
+        "shut down shutdown power off turn off",
+    ),
     ("Sleep", "Sleep", "sleep suspend"),
-    ("Take a screenshot", "Take a screenshot", "screenshot screen shot capture print"),
-    ("Turn Wi-Fi on", "Turn Wi-Fi off", "wifi wi-fi wireless internet network"),
+    (
+        "Take a screenshot",
+        "Take a screenshot",
+        "screenshot screen shot capture print",
+    ),
+    (
+        "Turn Wi-Fi on",
+        "Turn Wi-Fi off",
+        "wifi wi-fi wireless internet network",
+    ),
     ("Turn Bluetooth on", "Turn Bluetooth off", "bluetooth"),
     ("Mute", "Unmute", "mute unmute sound volume audio"),
-    ("Turn on battery saver", "Turn off battery saver", "battery saver power save"),
-    ("Turn on airplane mode", "Turn off airplane mode", "airplane flight mode"),
+    (
+        "Turn on battery saver",
+        "Turn off battery saver",
+        "battery saver power save",
+    ),
+    (
+        "Turn on airplane mode",
+        "Turn off airplane mode",
+        "airplane flight mode",
+    ),
     ("Show Linux apps", "Show Linux apps", "linux apps debian"),
-    ("Turn on game mode", "Turn off game mode", "game mode gaming crosshair play"),
-    ("Next terminal theme", "Next terminal theme", "terminal theme colours colors style look"),
-    ("Lock USB drives", "Unlock USB drives", "usb lock unlock drives lockdown ports stick"),
-    ("Clean up storage", "Clean up storage", "clean cleanup storage space disk free trash temp junk"),
-    ("Turn on Work focus", "Turn off Work focus", "focus work concentrate study quiet do not disturb"),
-    ("Turn on Sleep focus", "Turn off Sleep focus", "focus sleep night bed bedtime dim quiet"),
-    ("Turn on live wallpaper", "Turn off live wallpaper", "live wallpaper animated moving silk motion background lag slow"),
+    (
+        "Turn on game mode",
+        "Turn off game mode",
+        "game mode gaming crosshair play",
+    ),
+    (
+        "Next terminal theme",
+        "Next terminal theme",
+        "terminal theme colours colors style look",
+    ),
+    (
+        "Lock USB drives",
+        "Unlock USB drives",
+        "usb lock unlock drives lockdown ports stick",
+    ),
+    (
+        "Clean up storage",
+        "Clean up storage",
+        "clean cleanup storage space disk free trash temp junk",
+    ),
+    (
+        "Turn on Work focus",
+        "Turn off Work focus",
+        "focus work concentrate study quiet do not disturb",
+    ),
+    (
+        "Turn on Sleep focus",
+        "Turn off Sleep focus",
+        "focus sleep night bed bedtime dim quiet",
+    ),
+    (
+        "Turn on live wallpaper",
+        "Turn off live wallpaper",
+        "live wallpaper animated moving silk motion background lag slow",
+    ),
 ];
 
 /// Focus modes: 0 off, 1 Work (notifications held), 2 Sleep (held, dimmed,
 /// battery saver). What was on before is put back when focus ends.
 static FOCUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-static FOCUS_BEFORE: crate::sync::TicketLock<(bool, bool, u8)> = crate::sync::TicketLock::new((false, false, 100));
+static FOCUS_BEFORE: crate::sync::TicketLock<(bool, bool, u8)> =
+    crate::sync::TicketLock::new((false, false, 100));
 
 fn focus() -> u8 {
     FOCUS.load(Ordering::Relaxed)
@@ -63,7 +112,11 @@ impl DesktopState {
         }
         let now = crate::time::monotonic_nanoseconds();
         if before == 0 {
-            *FOCUS_BEFORE.lock() = (crate::notify::do_not_disturb(), self.battery_saver, self.brightness);
+            *FOCUS_BEFORE.lock() = (
+                crate::notify::do_not_disturb(),
+                self.battery_saver,
+                self.brightness,
+            );
         }
         let (quiet, saver, brightness) = *FOCUS_BEFORE.lock();
         if before == 2 {
@@ -76,7 +129,11 @@ impl DesktopState {
                 crate::notify::push(1, "Focus off", "Notifications are back.");
             }
             1 => {
-                crate::notify::push(1, "Work focus on", "Notifications wait in the list until you turn it off.");
+                crate::notify::push(
+                    1,
+                    "Work focus on",
+                    "Notifications wait in the list until you turn it off.",
+                );
                 crate::notify::set_do_not_disturb(true);
             }
             _ => {
@@ -176,7 +233,8 @@ fn finds(needle: &[u8], label: &str, words: &str) -> bool {
     };
     contains(label)
         || words.split(' ').any(|word| {
-            word.len() >= needle.len() && word.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle)
+            word.len() >= needle.len()
+                && word.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle)
         })
 }
 
@@ -225,7 +283,9 @@ impl Calc<'_> {
                 Some(b'*' | b'x') => {
                     self.at += 1;
                     let right = self.power()?;
-                    value = (value as i128 * right as i128 / ONE as i128).try_into().ok()?;
+                    value = (value as i128 * right as i128 / ONE as i128)
+                        .try_into()
+                        .ok()?;
                 }
                 Some(b'/') => {
                     self.at += 1;
@@ -233,7 +293,9 @@ impl Calc<'_> {
                     if right == 0 {
                         return None;
                     }
-                    value = (value as i128 * ONE as i128 / right as i128).try_into().ok()?;
+                    value = (value as i128 * ONE as i128 / right as i128)
+                        .try_into()
+                        .ok()?;
                 }
                 Some(b'%') => {
                     self.at += 1;
@@ -258,7 +320,9 @@ impl Calc<'_> {
             }
             let mut value = ONE;
             for _ in 0..exponent / ONE {
-                value = (value as i128 * base as i128 / ONE as i128).try_into().ok()?;
+                value = (value as i128 * base as i128 / ONE as i128)
+                    .try_into()
+                    .ok()?;
             }
             return Some(value);
         }
@@ -287,7 +351,9 @@ impl Calc<'_> {
         let mut dot = false;
         while let Some(&byte) = self.text.get(self.at) {
             match byte {
-                b'0'..=b'9' if !dot => whole = whole.checked_mul(10)?.checked_add((byte - b'0') as i64)?,
+                b'0'..=b'9' if !dot => {
+                    whole = whole.checked_mul(10)?.checked_add((byte - b'0') as i64)?
+                }
                 b'0'..=b'9' => {
                     if scale > 1 {
                         scale /= 10;
@@ -327,7 +393,7 @@ fn format_number(value: i64, out: &mut impl core::fmt::Write) {
     let _ = write!(out, "{}{}", if negative { "-" } else { "" }, whole);
     if fraction != 0 {
         let mut digits = 6;
-        while fraction % 10 == 0 {
+        while fraction.is_multiple_of(10) {
             fraction /= 10;
             digits -= 1;
         }
@@ -462,7 +528,9 @@ impl DesktopState {
                 };
                 self.open_files();
                 self.files_path.clear();
-                let _ = self.files_path.push_str_checked(if folder { path.as_str() } else { parent });
+                let _ =
+                    self.files_path
+                        .push_str_checked(if folder { path.as_str() } else { parent });
                 self.files_reload();
                 if !folder {
                     self.files_selected = (0..self.files_entry_count)
@@ -525,8 +593,16 @@ impl DesktopState {
                     super::wallpaper::set_live_enabled(on);
                     crate::notify::push(
                         1,
-                        if on { "Live wallpaper on" } else { "Live wallpaper off" },
-                        if on { "Silk follows the pointer. It costs speed on big screens." } else { "The wallpaper stays still." },
+                        if on {
+                            "Live wallpaper on"
+                        } else {
+                            "Live wallpaper off"
+                        },
+                        if on {
+                            "Silk follows the pointer. It costs speed on big screens."
+                        } else {
+                            "The wallpaper stays still."
+                        },
                     );
                 }
                 _ => self.show_linux_apps(),
@@ -607,7 +683,11 @@ pub(super) fn draw_search(
         return;
     }
     let mut spring = motion::Motion::at(if state.search_open { 70 } else { 1_000 });
-    spring.aim(if state.search_open { 1_000 } else { 0 }, motion::POP, state.search_at_ns);
+    spring.aim(
+        if state.search_open { 1_000 } else { 0 },
+        motion::POP,
+        state.search_at_ns,
+    );
     let grow = spring.value(now).clamp(0, 1_000);
     if grow < 30 {
         return;
@@ -626,8 +706,24 @@ pub(super) fn draw_search(
     style.inner_highlight = Rgba::new(255, 255, 255, 30);
     let moving = grow < 1_000;
     let pill = SEARCH_PILL;
-    let _ = frost_mode(painter, layout, pill, CornerRadii::all(pill.height / 2), style, 0xae72_0001, moving);
-    let _ = frost_mode(painter, layout, SEARCH_PANEL, CornerRadii::all(46), style, 0xae72_0002, moving);
+    let _ = frost_mode(
+        painter,
+        layout,
+        pill,
+        CornerRadii::all(pill.height / 2),
+        style,
+        0xae72_0001,
+        moving,
+    );
+    let _ = frost_mode(
+        painter,
+        layout,
+        SEARCH_PANEL,
+        CornerRadii::all(46),
+        style,
+        0xae72_0002,
+        moving,
+    );
     let mut line = ClockBuffer::new();
     let query = core::str::from_utf8(&state.search_input[..state.search_len]).unwrap_or("");
     if state.search_len == 0 {
@@ -653,7 +749,13 @@ pub(super) fn draw_search(
     );
     let mut hits = [Hit::Web; 8];
     let count = results(state, &mut hits);
-    let ink = |level: i32| mix_color(Color::rgb(40, 40, 44), Color::rgb(255, 255, 255), fade * level / 1_000);
+    let ink = |level: i32| {
+        mix_color(
+            Color::rgb(40, 40, 44),
+            Color::rgb(255, 255, 255),
+            fade * level / 1_000,
+        )
+    };
     if count == 0 {
         text(
             painter,
@@ -699,11 +801,16 @@ pub(super) fn draw_search(
                 let found = FOUND.lock();
                 let path = found.paths[slot as usize];
                 let name = path.as_str().rsplit('/').next().unwrap_or("");
-                let _ = write!(label, "Files: {}", name.get(..name.len().min(34)).unwrap_or(name));
+                let _ = write!(
+                    label,
+                    "Files: {}",
+                    name.get(..name.len().min(34)).unwrap_or(name)
+                );
             }
             Hit::Web => {
                 let _ = label.write_str("Web: ");
-                let query = core::str::from_utf8(&state.search_input[..state.search_len]).unwrap_or("");
+                let query =
+                    core::str::from_utf8(&state.search_input[..state.search_len]).unwrap_or("");
                 let _ = label.write_str(query.get(..query.len().min(28)).unwrap_or(""));
             }
         }
@@ -714,7 +821,11 @@ pub(super) fn draw_search(
             Point::new(SEARCH_PANEL.x + 66, row.y + row.height / 2 - 10),
             label.as_str(),
             20,
-            ink(if index == state.search_focus { 1_000 } else { 820 }),
+            ink(if index == state.search_focus {
+                1_000
+            } else {
+                820
+            }),
         );
     }
 }

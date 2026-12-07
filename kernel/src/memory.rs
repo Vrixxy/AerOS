@@ -668,6 +668,7 @@ pub fn install_primary(allocator: FrameAllocator) {
     *PRIMARY_FRAMES.lock() = Some(allocator);
 }
 
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
 pub fn primary_release(address: u64, pages: u64) -> bool {
     PRIMARY_FRAMES
         .lock()
@@ -676,6 +677,7 @@ pub fn primary_release(address: u64, pages: u64) -> bool {
 }
 
 /// Physical pages from the main allocator (`None` before it is installed).
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
 pub fn primary_allocate(pages: u64, alignment_pages: u64) -> Option<u64> {
     PRIMARY_FRAMES
         .lock()

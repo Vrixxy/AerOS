@@ -1,10 +1,11 @@
-//! The two TLS 1.3 record ciphers: ChaCha20-Poly1305 (RFC 8439) and
-//! AES-128-GCM (NIST SP 800-38D). Both take a 12-byte nonce, seal in place
-//! and return a 16-byte tag.
+//! The TLS 1.3 record ciphers: ChaCha20-Poly1305 (RFC 8439) and AES-128/256-GCM
+//! (NIST SP 800-38D). All take a 12-byte nonce, seal in place and return a
+//! 16-byte tag.
 //!
-//! The AES S-box is a table lookup, so AES is not constant-time against cache
-//! attacks; ChaCha20-Poly1305 has no secret-dependent indexing and is the
-//! suite to prefer.
+//! AES runs on the AES-NI instructions when the processor has them (constant
+//! time) with a key schedule that computes the S-box instead of looking it
+//! up. Without AES-NI the rounds fall back to a table S-box, which is not
+//! constant-time against cache attacks.
 
 use super::hash::constant_time_eq;
 
@@ -331,50 +332,157 @@ const fn make_sbox() -> [u8; 256] {
     sbox
 }
 
-struct Aes128 {
-    round_keys: [[u8; 16]; 11],
+/// One AES-128 block with this module's constant-time AES (AES-NI when the
+/// processor has it), for code outside TLS.
+pub(crate) fn aes128_block(key: &[u8; 16], block: &mut [u8; 16]) {
+    Aes::new(key).encrypt(block);
 }
 
-impl Aes128 {
+#[repr(C, align(16))]
+struct Aes {
+    round_keys: [[u8; 16]; 15],
+    rounds: usize,
+}
+
+/// GF(2^8) product with no secret-dependent branch or index.
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0u8;
+    for _ in 0..8 {
+        product ^= a & 0u8.wrapping_sub(b & 1);
+        let high = 0u8.wrapping_sub(a >> 7);
+        a = (a << 1) ^ (0x1b & high);
+        b >>= 1;
+    }
+    product
+}
+
+/// The S-box computed (inverse as x^254, then the affine map).
+fn sbox_ct(x: u8) -> u8 {
+    let x2 = gf_mul(x, x);
+    let x3 = gf_mul(x2, x);
+    let x6 = gf_mul(x3, x3);
+    let x12 = gf_mul(x6, x6);
+    let x15 = gf_mul(x12, x3);
+    let x30 = gf_mul(x15, x15);
+    let x60 = gf_mul(x30, x30);
+    let x120 = gf_mul(x60, x60);
+    let x126 = gf_mul(x120, x6);
+    let x252 = gf_mul(x126, x126);
+    let inverse = gf_mul(x252, x2);
+    inverse
+        ^ inverse.rotate_left(1)
+        ^ inverse.rotate_left(2)
+        ^ inverse.rotate_left(3)
+        ^ inverse.rotate_left(4)
+        ^ 0x63
+}
+
+fn has_aes_ni() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    static KNOWN: AtomicU8 = AtomicU8::new(0);
+    match KNOWN.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            #[allow(unused_unsafe)]
+            let present = unsafe { core::arch::x86_64::__cpuid(1) }.ecx & (1 << 25) != 0;
+            KNOWN.store(if present { 1 } else { 2 }, Ordering::Relaxed);
+            present
+        }
+    }
+}
+
+impl Aes {
+    /// A 16- or 32-byte key.
     fn new(key: &[u8]) -> Self {
-        let mut words = [[0u8; 4]; 44];
-        for index in 0..4 {
+        let nk = key.len() / 4;
+        let rounds = nk + 6;
+        let mut words = [[0u8; 4]; 60];
+        for index in 0..nk {
             words[index].copy_from_slice(&key[index * 4..index * 4 + 4]);
         }
         let mut rcon = 1u8;
-        for index in 4..44 {
+        for index in nk..4 * (rounds + 1) {
             let mut temp = words[index - 1];
-            if index % 4 == 0 {
+            if index % nk == 0 {
                 temp = [
-                    SBOX[temp[1] as usize] ^ rcon,
-                    SBOX[temp[2] as usize],
-                    SBOX[temp[3] as usize],
-                    SBOX[temp[0] as usize],
+                    sbox_ct(temp[1]) ^ rcon,
+                    sbox_ct(temp[2]),
+                    sbox_ct(temp[3]),
+                    sbox_ct(temp[0]),
                 ];
                 rcon = xtime(rcon);
+            } else if nk > 6 && index % nk == 4 {
+                temp = temp.map(sbox_ct);
             }
             for byte in 0..4 {
-                words[index][byte] = words[index - 4][byte] ^ temp[byte];
+                words[index][byte] = words[index - nk][byte] ^ temp[byte];
             }
         }
-        let mut round_keys = [[0u8; 16]; 11];
-        for (round, key) in round_keys.iter_mut().enumerate() {
+        let mut round_keys = [[0u8; 16]; 15];
+        for (round, key) in round_keys.iter_mut().enumerate().take(rounds + 1) {
             for column in 0..4 {
                 key[column * 4..column * 4 + 4].copy_from_slice(&words[round * 4 + column]);
             }
         }
-        Self { round_keys }
+        Self { round_keys, rounds }
     }
 
     fn encrypt(&self, block: &mut [u8; 16]) {
-        add_round_key(block, &self.round_keys[0]);
-        for round in 1..10 {
-            sub_shift(block);
-            mix_columns(block);
-            add_round_key(block, &self.round_keys[round]);
+        self.encrypt_blocks(block);
+    }
+
+    /// Encrypts whole 16-byte blocks in place (ECB; the caller makes the
+    /// counter blocks).
+    fn encrypt_blocks(&self, data: &mut [u8]) {
+        let count = data.len() / 16;
+        if count == 0 {
+            return;
         }
-        sub_shift(block);
-        add_round_key(block, &self.round_keys[10]);
+        if has_aes_ni() {
+            let mut save = [0u8; 16];
+            unsafe {
+                core::arch::asm!(
+                    "movdqu [{save}], xmm0",
+                    "2:",
+                    "movdqu xmm0, [{data}]",
+                    "pxor xmm0, [{keys}]",
+                    "lea {at}, [{keys} + 16]",
+                    "mov {left}, {inner}",
+                    "3:",
+                    "aesenc xmm0, [{at}]",
+                    "add {at}, 16",
+                    "dec {left}",
+                    "jnz 3b",
+                    "aesenclast xmm0, [{at}]",
+                    "movdqu [{data}], xmm0",
+                    "add {data}, 16",
+                    "dec {count}",
+                    "jnz 2b",
+                    "movdqu xmm0, [{save}]",
+                    save = in(reg) save.as_mut_ptr(),
+                    data = inout(reg) data.as_mut_ptr() => _,
+                    keys = in(reg) self.round_keys.as_ptr(),
+                    inner = in(reg) self.rounds - 1,
+                    count = inout(reg) count => _,
+                    at = out(reg) _,
+                    left = out(reg) _,
+                    options(nostack),
+                );
+            }
+            return;
+        }
+        for chunk in data.chunks_exact_mut(16) {
+            let block: &mut [u8; 16] = chunk.try_into().unwrap();
+            add_round_key(block, &self.round_keys[0]);
+            for round in 1..self.rounds {
+                sub_shift(block);
+                mix_columns(block);
+                add_round_key(block, &self.round_keys[round]);
+            }
+            sub_shift(block);
+            add_round_key(block, &self.round_keys[self.rounds]);
+        }
     }
 }
 
@@ -444,18 +552,23 @@ fn gcm_counter_block(nonce: &[u8; 12], counter: u32) -> [u8; 16] {
 }
 
 fn gcm_crypt(key: &[u8], nonce: &[u8; 12], data: &mut [u8]) {
-    let aes = Aes128::new(key);
-    for (index, chunk) in data.chunks_mut(16).enumerate() {
-        let mut block = gcm_counter_block(nonce, 2 + index as u32);
-        aes.encrypt(&mut block);
-        for (byte, mask) in chunk.iter_mut().zip(block.iter()) {
+    let aes = Aes::new(key);
+    let mut stream = [0u8; 1024];
+    for (batch, piece) in data.chunks_mut(stream.len()).enumerate() {
+        let blocks = piece.len().div_ceil(16);
+        for index in 0..blocks {
+            let counter = 2 + (batch * stream.len() / 16 + index) as u32;
+            stream[index * 16..index * 16 + 16].copy_from_slice(&gcm_counter_block(nonce, counter));
+        }
+        aes.encrypt_blocks(&mut stream[..blocks * 16]);
+        for (byte, mask) in piece.iter_mut().zip(stream.iter()) {
             *byte ^= mask;
         }
     }
 }
 
 fn gcm_tag(key: &[u8], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
-    let aes = Aes128::new(key);
+    let aes = Aes::new(key);
     let mut zero = [0u8; 16];
     aes.encrypt(&mut zero);
     let hash_key = u128::from_be_bytes(zero);

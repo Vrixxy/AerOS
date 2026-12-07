@@ -165,7 +165,7 @@ fn inspect_gpt(disk_sectors: u64) -> PartitionReport {
             return report;
         }
         let count = remaining.min(512);
-        crc = crc32_update(crc, &entry_sector[..count]);
+        crc = crate::crc32::update(crc, &entry_sector[..count]);
         remaining -= count;
     }
     if !crc != stored_entries_crc {
@@ -259,34 +259,16 @@ fn is_efi_system_guid(bytes: &[u8]) -> bool {
         ]
 }
 
+/// The checksum of `bytes` with `zero_length` bytes from `zero_offset` read
+/// as zeros (a GPT header's own CRC field).
 fn crc32_zeroed(bytes: &[u8], zero_offset: usize, zero_length: usize) -> u32 {
-    let mut value = u32::MAX;
-    for (index, byte) in bytes.iter().enumerate() {
-        value = crc32_byte(
-            value,
-            if (zero_offset..zero_offset + zero_length).contains(&index) {
-                0
-            } else {
-                *byte
-            },
-        );
+    let start = zero_offset.min(bytes.len());
+    let end = zero_offset.saturating_add(zero_length).min(bytes.len());
+    let mut value = crate::crc32::update(u32::MAX, &bytes[..start]);
+    for _ in start..end {
+        value = crate::crc32::update(value, &[0]);
     }
-    !value
-}
-
-fn crc32_update(mut value: u32, bytes: &[u8]) -> u32 {
-    for byte in bytes {
-        value = crc32_byte(value, *byte);
-    }
-    value
-}
-
-fn crc32_byte(mut value: u32, byte: u8) -> u32 {
-    value ^= byte as u32;
-    for _ in 0..8 {
-        value = value >> 1 ^ (0xedb8_8320 & 0u32.wrapping_sub(value & 1));
-    }
-    value
+    !crate::crc32::update(value, &bytes[end..])
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {

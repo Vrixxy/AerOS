@@ -44,6 +44,8 @@ pub fn initialize(cpu: &CpuInfo) -> FpuReport {
     }
     let mut cr0: u64;
     let mut cr4: u64;
+    // SAFETY: turns on the FPU/SSE (and XSAVE when present) the CPU reports,
+    // on this processor only; nothing uses the FPU yet.
     unsafe {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         cr0 = (cr0 | CR0_MP | CR0_NE) & !(CR0_EM | CR0_TS);
@@ -58,6 +60,8 @@ pub fn initialize(cpu: &CpuInfo) -> FpuReport {
     }
     let xcr0 = if cpu.xsave {
         let requested = 3 | if cpu.avx { 4 } else { 0 };
+        // SAFETY: only x87, SSE and (if reported) AVX state, all of which the
+        // CPU supports; CR4.OSXSAVE was set above.
         unsafe {
             write_xcr0(requested);
         }
@@ -82,6 +86,7 @@ pub fn initialize(cpu: &CpuInfo) -> FpuReport {
     let verified = control_valid && xsave_valid && simd;
     if verified {
         let mut image = LegacyImage([0; 512]);
+        // SAFETY: a 512-byte, 64-aligned local area (`LegacyImage`).
         unsafe {
             asm!("fxsave64 [{}]", in(reg) image.0.as_mut_ptr(), options(nostack));
         }
@@ -120,6 +125,9 @@ pub fn avx_context_enabled() -> bool {
     CONTEXT_MASK.load(Ordering::Acquire) & 4 != 0
 }
 
+/// # Safety
+/// `pointer` is a save area of `context_state_bytes()` bytes this caller
+/// owns (alignment is checked).
 pub unsafe fn save_context(pointer: *mut u8) -> bool {
     if pointer.is_null() || !(pointer as usize).is_multiple_of(CONTEXT_ALIGNMENT) {
         return false;
@@ -127,6 +135,7 @@ pub unsafe fn save_context(pointer: *mut u8) -> bool {
     match CONTEXT_MODE.load(Ordering::Acquire) {
         MODE_XSAVE => {
             let mask = CONTEXT_MASK.load(Ordering::Acquire);
+            // SAFETY: the caller's.
             unsafe {
                 asm!(
                     "xsave64 [{}]",
@@ -139,6 +148,7 @@ pub unsafe fn save_context(pointer: *mut u8) -> bool {
             true
         }
         MODE_FXSAVE => {
+            // SAFETY: the caller's.
             unsafe {
                 asm!("fxsave64 [{}]", in(reg) pointer, options(nostack));
             }
@@ -148,6 +158,9 @@ pub unsafe fn save_context(pointer: *mut u8) -> bool {
     }
 }
 
+/// # Safety
+/// `pointer` is a save area `save_context` filled (or the clean template),
+/// so every component it restores is valid for this CPU.
 pub unsafe fn restore_context(pointer: *const u8) -> bool {
     if pointer.is_null() || !(pointer as usize).is_multiple_of(CONTEXT_ALIGNMENT) {
         return false;
@@ -155,6 +168,7 @@ pub unsafe fn restore_context(pointer: *const u8) -> bool {
     match CONTEXT_MODE.load(Ordering::Acquire) {
         MODE_XSAVE => {
             let mask = CONTEXT_MASK.load(Ordering::Acquire);
+            // SAFETY: the caller's.
             unsafe {
                 asm!(
                     "xrstor64 [{}]",
@@ -167,6 +181,7 @@ pub unsafe fn restore_context(pointer: *const u8) -> bool {
             true
         }
         MODE_FXSAVE => {
+            // SAFETY: the caller's.
             unsafe {
                 asm!("fxrstor64 [{}]", in(reg) pointer, options(nostack));
             }
@@ -188,11 +203,14 @@ pub fn sanitize_legacy_image(image: &mut [u8]) {
     image[24..28].copy_from_slice(&mxcsr.to_le_bytes());
 }
 
+/// # Safety
+/// The caller's FPU state is discarded (save it first if it matters).
 pub unsafe fn reset_context() -> bool {
     if CONTEXT_MODE.load(Ordering::Acquire) == MODE_DISABLED {
         return false;
     }
     let mxcsr = 0x1f80u32;
+    // SAFETY: the caller's; `mxcsr` is the documented default value.
     unsafe {
         asm!(
             "fninit",
@@ -230,6 +248,7 @@ pub unsafe fn reset_context() -> bool {
 fn simd_self_test() -> bool {
     let input = [1.0f32, 2.0, 4.0, 8.0];
     let mut output = [0.0f32; 4];
+    // SAFETY: reads and writes the two local arrays; clobbers only xmm0.
     unsafe {
         asm!(
             "movups xmm0, [{input}]",
@@ -247,6 +266,7 @@ fn simd_self_test() -> bool {
 fn read_xcr0() -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: only called once CR4.OSXSAVE is set.
     unsafe {
         asm!(
             "xgetbv",
@@ -259,7 +279,10 @@ fn read_xcr0() -> u64 {
     low as u64 | (high as u64) << 32
 }
 
+/// # Safety
+/// `value` names only state components the CPU supports.
 unsafe fn write_xcr0(value: u64) {
+    // SAFETY: the caller's.
     unsafe {
         asm!(
             "xsetbv",

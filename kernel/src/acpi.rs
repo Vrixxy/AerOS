@@ -129,18 +129,22 @@ pub unsafe fn inspect(rsdp_address: u64) -> AcpiInfo {
         return AcpiInfo::MISSING;
     }
     let base = rsdp_address as usize as *const u8;
+    // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
     if unsafe { read_signature8(base) } != *b"RSD PTR " || unsafe { checksum(base, 20) } != 0 {
         return AcpiInfo::MISSING;
     }
+    // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
     let revision = unsafe { core::ptr::read_volatile(base.add(15)) };
     let (root_table, entry_size, root_signature) = if revision >= 2 {
         let length = (unsafe { read_u32(base.add(20)) }) as usize;
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         if !(36..=4096).contains(&length) || unsafe { checksum(base, length) } != 0 {
             return AcpiInfo {
                 revision,
                 ..AcpiInfo::MISSING
             };
         }
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         (unsafe { read_u64(base.add(24)) }, 8usize, *b"XSDT")
     } else {
         ((unsafe { read_u32(base.add(16)) }) as u64, 4usize, *b"RSDT")
@@ -152,6 +156,7 @@ pub unsafe fn inspect(rsdp_address: u64) -> AcpiInfo {
         };
     }
     let root = root_table as usize as *const u8;
+    // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
     let Some(root_length) = (unsafe { validate_sdt(root, Some(root_signature)) }) else {
         return AcpiInfo {
             revision,
@@ -164,23 +169,28 @@ pub unsafe fn inspect(rsdp_address: u64) -> AcpiInfo {
     let mut hpet_table = 0u64;
     let mut facp_address = 0u64;
     for index in 0..table_count {
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         let entry = unsafe { root.add(SDT_HEADER_SIZE + index * entry_size) };
         let address = if entry_size == 8 {
             unsafe { read_u64(entry) }
         } else {
+            // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
             (unsafe { read_u32(entry) }) as u64
         };
         if address == 0 {
             continue;
         }
         let table = address as usize as *const u8;
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         let signature = unsafe { read_signature4(table) };
         if signature == *b"APIC" && unsafe { validate_sdt(table, Some(*b"APIC")) }.is_some() {
             madt_address = address;
         }
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         if signature == *b"HPET" && unsafe { validate_sdt(table, Some(*b"HPET")) }.is_some() {
             hpet_table = address;
         }
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         if signature == *b"FACP" && unsafe { validate_sdt(table, Some(*b"FACP")) }.is_some() {
             facp_address = address;
         }
@@ -195,16 +205,19 @@ pub unsafe fn inspect(rsdp_address: u64) -> AcpiInfo {
         ..AcpiInfo::MISSING
     };
     if madt_address != 0 {
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         unsafe {
             parse_madt(&mut info);
         }
     }
     if hpet_table != 0 {
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         unsafe {
             parse_hpet(&mut info, hpet_table);
         }
     }
     if facp_address != 0 {
+        // SAFETY: the RSDP the firmware gave (signature and checksum tested first) or the root table it names, at offsets inside their checked lengths.
         unsafe {
             parse_fadt(&mut info);
         }
@@ -220,19 +233,23 @@ pub unsafe fn each_table(info: &AcpiInfo, mut visit: impl FnMut([u8; 4], u64, us
     }
     let root = info.root_table as usize as *const u8;
     let entry_size = if info.revision >= 2 { 8 } else { 4 };
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let length = unsafe { read_u32(root.add(4)) } as usize;
     let count = (length.saturating_sub(SDT_HEADER_SIZE) / entry_size).min(MAX_ROOT_ENTRIES);
     for index in 0..count {
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         let entry = unsafe { root.add(SDT_HEADER_SIZE + index * entry_size) };
         let address = if entry_size == 8 {
             unsafe { read_u64(entry) }
         } else {
+            // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
             unsafe { read_u32(entry) as u64 }
         };
         if address == 0 {
             continue;
         }
         let table = address as usize as *const u8;
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         if let Some(length) = unsafe { validate_sdt(table, None) } {
             visit(unsafe { read_signature4(table) }, address, length);
         }
@@ -246,19 +263,23 @@ pub unsafe fn find_table(info: &AcpiInfo, signature: [u8; 4]) -> Option<(u64, us
     }
     let root = info.root_table as usize as *const u8;
     let entry_size = if info.revision >= 2 { 8 } else { 4 };
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let length = unsafe { read_u32(root.add(4)) } as usize;
     let count = (length.saturating_sub(SDT_HEADER_SIZE) / entry_size).min(MAX_ROOT_ENTRIES);
     for index in 0..count {
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         let entry = unsafe { root.add(SDT_HEADER_SIZE + index * entry_size) };
         let address = if entry_size == 8 {
             unsafe { read_u64(entry) }
         } else {
+            // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
             unsafe { read_u32(entry) as u64 }
         };
         if address == 0 {
             continue;
         }
         let table = address as usize as *const u8;
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         if let Some(length) = unsafe { validate_sdt(table, Some(signature)) } {
             return Some((address, length));
         }
@@ -268,23 +289,28 @@ pub unsafe fn find_table(info: &AcpiInfo, signature: [u8; 4]) -> Option<(u64, us
 
 unsafe fn parse_fadt(info: &mut AcpiInfo) {
     let base = info.facp_address as usize as *const u8;
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let Some(length) = (unsafe { validate_sdt(base, Some(*b"FACP")) }) else {
         return;
     };
     if length < 90 {
         return;
     }
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let dsdt = (unsafe { read_u32(base.add(40)) }) as u64;
     let facs = (unsafe { read_u32(base.add(36)) }) as u64;
     let x_facs = if length >= 148 {
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         unsafe { read_u64(base.add(132)) }
     } else {
         0
     };
     info.facs_address = if x_facs != 0 { x_facs } else { facs };
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let smi_cmd = unsafe { read_u32(base.add(48)) };
     let acpi_enable = unsafe { core::ptr::read_volatile(base.add(52)) };
     let pm1a_cnt = unsafe { read_u32(base.add(64)) };
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let pm1b_cnt = unsafe { read_u32(base.add(68)) };
     let pm1_cnt_len = unsafe { core::ptr::read_volatile(base.add(89)) };
     info.dsdt_address = dsdt;
@@ -293,22 +319,28 @@ unsafe fn parse_fadt(info: &mut AcpiInfo) {
     info.pm1a_control_block = pm1a_cnt;
     info.pm1b_control_block = pm1b_cnt;
     info.pm1_control_length = pm1_cnt_len;
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     info.sci_interrupt = unsafe { read_u16(base.add(46)) };
     info.pm1a_event_block = unsafe { read_u32(base.add(56)) };
     info.pm1b_event_block = unsafe { read_u32(base.add(60)) };
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     info.pm1_event_length = unsafe { core::ptr::read_volatile(base.add(88)) };
     if length >= 96 {
         info.gpe0_block = unsafe { read_u32(base.add(80)) };
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         info.gpe1_block = unsafe { read_u32(base.add(84)) };
         info.gpe0_length = unsafe { core::ptr::read_volatile(base.add(92)) };
         info.gpe1_length = unsafe { core::ptr::read_volatile(base.add(93)) };
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         info.gpe1_base = unsafe { core::ptr::read_volatile(base.add(94)) };
     }
     if length >= 116 {
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         info.fadt_flags = unsafe { read_u32(base.add(112)) };
     }
     const RESET_REG_SUP: u32 = 1 << 10;
     if length >= 129 && info.fadt_flags & RESET_REG_SUP != 0 {
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         let space = unsafe { core::ptr::read_volatile(base.add(116)) };
         let address = unsafe { read_u64(base.add(120)) };
         let value = unsafe { core::ptr::read_volatile(base.add(128)) };
@@ -334,15 +366,18 @@ pub fn reset_register() -> Option<(u8, u64, u8)> {
 unsafe fn parse_hpet(info: &mut AcpiInfo, table_address: u64) {
     info.hpet_table = table_address;
     let base = table_address as usize as *const u8;
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let Some(length) = (unsafe { validate_sdt(base, Some(*b"HPET")) }) else {
         return;
     };
     if length < 56 {
         return;
     }
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let address_space = unsafe { core::ptr::read_volatile(base.add(40)) };
     let bit_width = unsafe { core::ptr::read_volatile(base.add(41)) };
     let bit_offset = unsafe { core::ptr::read_volatile(base.add(42)) };
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let address = unsafe { read_u64(base.add(44)) };
     info.hpet_address_space = address_space;
     info.hpet_bit_width = bit_width;
@@ -354,15 +389,18 @@ unsafe fn parse_hpet(info: &mut AcpiInfo, table_address: u64) {
 
 unsafe fn parse_madt(info: &mut AcpiInfo) {
     let base = info.madt_address as usize as *const u8;
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     let Some(length) = (unsafe { validate_sdt(base, Some(*b"APIC")) }) else {
         return;
     };
     if length < 44 {
         return;
     }
+    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
     info.local_apic_address = (unsafe { read_u32(base.add(36)) }) as u64;
     let mut offset = 44usize;
     while offset + 2 <= length {
+        // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
         let entry = unsafe { base.add(offset) };
         let kind = unsafe { core::ptr::read_volatile(entry) };
         let entry_length = unsafe { core::ptr::read_volatile(entry.add(1)) } as usize;
@@ -372,9 +410,11 @@ unsafe fn parse_madt(info: &mut AcpiInfo) {
         match kind {
             0 if entry_length >= 8 => {
                 info.processor_count = info.processor_count.saturating_add(1);
+                // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
                 let flags = unsafe { read_u32(entry.add(4)) };
                 if flags & 0x03 != 0 {
                     info.enabled_processor_count = info.enabled_processor_count.saturating_add(1);
+                    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
                     store_processor(info, unsafe {
                         core::ptr::read_volatile(entry.add(3)) as u32
                     });
@@ -383,17 +423,20 @@ unsafe fn parse_madt(info: &mut AcpiInfo) {
             1 if entry_length >= 12 => {
                 info.io_apic_count = info.io_apic_count.saturating_add(1);
                 if info.io_apic_address == 0 {
+                    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
                     info.io_apic_address = unsafe { read_u32(entry.add(4)) } as u64;
                     info.io_apic_gsi_base = unsafe { read_u32(entry.add(8)) };
                 }
             }
             2 if entry_length >= 10 => {
                 info.interrupt_override_count = info.interrupt_override_count.saturating_add(1);
+                // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
                 if unsafe { core::ptr::read_volatile(entry.add(2)) } == 0
                     && info.stored_override_count as usize != MAX_OVERRIDES
                 {
                     info.interrupt_overrides[info.stored_override_count as usize] =
                         InterruptOverride {
+                            // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
                             source: unsafe { core::ptr::read_volatile(entry.add(3)) },
                             gsi: unsafe { read_u32(entry.add(4)) },
                             flags: unsafe { read_u16(entry.add(8)) },
@@ -402,13 +445,16 @@ unsafe fn parse_madt(info: &mut AcpiInfo) {
                 }
             }
             5 if entry_length >= 12 => {
+                // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
                 info.local_apic_address = unsafe { read_u64(entry.add(4)) };
             }
             9 if entry_length >= 16 => {
                 info.processor_count = info.processor_count.saturating_add(1);
+                // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
                 let flags = unsafe { read_u32(entry.add(8)) };
                 if flags & 0x03 != 0 {
                     info.enabled_processor_count = info.enabled_processor_count.saturating_add(1);
+                    // SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
                     store_processor(info, unsafe { read_u32(entry.add(4)) });
                 }
             }
@@ -433,55 +479,77 @@ fn store_processor(info: &mut AcpiInfo, apic_id: u32) {
     info.stored_processor_count += 1;
 }
 
+// SAFETY: inside an ACPI table `validate_sdt` checked (signature, length, checksum), at an offset below its checked length.
 pub(crate) unsafe fn validate_sdt(base: *const u8, expected: Option<[u8; 4]>) -> Option<usize> {
     if base.is_null() {
         return None;
     }
+    // SAFETY: the header of a table the root table points at (firmware memory); its length is range-checked before the checksum reads that far.
     if expected.is_some_and(|signature| unsafe { read_signature4(base) } != signature) {
         return None;
     }
+    // SAFETY: the header of a table the root table points at (firmware memory); its length is range-checked before the checksum reads that far.
     let length = (unsafe { read_u32(base.add(4)) }) as usize;
     if !(SDT_HEADER_SIZE..=MAX_SDT_SIZE).contains(&length) {
         return None;
     }
+    // SAFETY: the header of a table the root table points at (firmware memory); its length is range-checked before the checksum reads that far.
     if unsafe { checksum(base, length) } != 0 {
         return None;
     }
     Some(length)
 }
 
+/// # Safety
+/// `base ..+ 8` lies in identity-mapped firmware memory.
 unsafe fn read_signature8(base: *const u8) -> [u8; 8] {
     let mut value = [0u8; 8];
     for (index, byte) in value.iter_mut().enumerate() {
+        // SAFETY: the caller's.
         *byte = unsafe { core::ptr::read_volatile(base.add(index)) };
     }
     value
 }
 
+/// # Safety
+/// `base ..+ 4` lies in identity-mapped firmware memory.
 unsafe fn read_signature4(base: *const u8) -> [u8; 4] {
     let mut value = [0u8; 4];
     for (index, byte) in value.iter_mut().enumerate() {
+        // SAFETY: the caller's.
         *byte = unsafe { core::ptr::read_volatile(base.add(index)) };
     }
     value
 }
 
+/// # Safety
+/// `base ..+ length` lies in identity-mapped firmware memory.
 unsafe fn checksum(base: *const u8, length: usize) -> u8 {
     let mut sum = 0u8;
     for offset in 0..length {
+        // SAFETY: the caller's.
         sum = sum.wrapping_add(unsafe { core::ptr::read_volatile(base.add(offset)) });
     }
     sum
 }
 
+/// # Safety
+/// `address ..+ 4` lies in identity-mapped firmware memory.
 unsafe fn read_u32(address: *const u8) -> u32 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_unaligned(address.cast::<u32>()) }
 }
 
+/// # Safety
+/// `address ..+ 2` lies in identity-mapped firmware memory.
 unsafe fn read_u16(address: *const u8) -> u16 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_unaligned(address.cast::<u16>()) }
 }
 
+/// # Safety
+/// `address ..+ 8` lies in identity-mapped firmware memory.
 unsafe fn read_u64(address: *const u8) -> u64 {
+    // SAFETY: the caller's.
     unsafe { core::ptr::read_unaligned(address.cast::<u64>()) }
 }

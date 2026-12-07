@@ -69,7 +69,11 @@ impl Motion {
             x += v / 1_000;
         }
         let rest = (x - self.target).abs() < 300 && v.abs() < 30_000;
-        (if rest { self.target } else { x }, v, rest || steps == MAX_STEPS)
+        (
+            if rest { self.target } else { x },
+            v,
+            rest || steps == MAX_STEPS,
+        )
     }
 
     /// Where it is now, in thousandths (may overshoot the target).
@@ -142,7 +146,10 @@ static TWEENS_UNTIL_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// with `tween_key`.
 pub(super) fn tween(key: u64, target: i32, spring: Spring, now_ns: u64) -> i32 {
     let mut table = TWEENS.lock();
-    if let Some(entry) = table.iter_mut().find(|entry| entry.used_ns != 0 && entry.key == key) {
+    if let Some(entry) = table
+        .iter_mut()
+        .find(|entry| entry.used_ns != 0 && entry.key == key)
+    {
         if entry.target != target {
             entry.motion.aim(target, spring, now_ns);
             entry.target = target;
@@ -164,6 +171,36 @@ pub(super) fn tween(key: u64, target: i32, spring: Spring, now_ns: u64) -> i32 {
     target
 }
 
+/// `tween`, but a key seen for the first time starts at `from` and springs
+/// to `target` (so the very first hover animates too).
+pub(super) fn tween_from(key: u64, from: i32, target: i32, spring: Spring, now_ns: u64) -> i32 {
+    {
+        let mut table = TWEENS.lock();
+        if !table
+            .iter()
+            .any(|entry| entry.used_ns != 0 && entry.key == key)
+            && let Some(slot) = table.iter_mut().min_by_key(|entry| entry.used_ns)
+        {
+            *slot = Tween {
+                key,
+                target: from,
+                motion: Motion::at(from),
+                used_ns: now_ns.max(1),
+            };
+        }
+    }
+    tween(key, target, spring, now_ns)
+}
+
+/// The last value drawn under `key`, without starting a tween for it.
+pub(super) fn tween_peek(key: u64, now_ns: u64) -> Option<i32> {
+    TWEENS
+        .lock()
+        .iter()
+        .find(|entry| entry.used_ns != 0 && entry.key == key)
+        .map(|entry| entry.motion.value(now_ns))
+}
+
 /// `tween` for an on/off state: 0 (off) to 1000 (on).
 pub(super) fn tween_bool(key: u64, on: bool, now_ns: u64) -> i32 {
     tween(key, if on { 1_000 } else { 0 }, QUICK, now_ns)
@@ -183,7 +220,10 @@ pub(super) fn tweens_moving(now_ns: u64) -> bool {
 pub(super) fn entrance(key: u64, value: i32, now_ns: u64) -> i32 {
     let mut table = TWEENS.lock();
     let key = key ^ 0x8000_0000_0000_0000;
-    if let Some(entry) = table.iter_mut().find(|entry| entry.used_ns != 0 && entry.key == key) {
+    if let Some(entry) = table
+        .iter_mut()
+        .find(|entry| entry.used_ns != 0 && entry.key == key)
+    {
         if entry.target != value {
             entry.target = value;
             entry.motion = Motion::at(0);
@@ -248,7 +288,10 @@ pub(super) fn shake(progress: u32) -> i32 {
 pub(super) fn slide(key: u64, index: i32, now_ns: u64) -> i32 {
     let mut table = TWEENS.lock();
     let key = key ^ 0x4000_0000_0000_0000;
-    if let Some(entry) = table.iter_mut().find(|entry| entry.used_ns != 0 && entry.key == key) {
+    if let Some(entry) = table
+        .iter_mut()
+        .find(|entry| entry.used_ns != 0 && entry.key == key)
+    {
         if entry.target != index {
             let from = if index > entry.target { 1_000 } else { -1_000 };
             entry.target = index;

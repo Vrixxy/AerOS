@@ -1113,19 +1113,7 @@ fn put64(buffer: &mut [u8], offset: usize, value: u64) {
     buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    !crc32_update(0xffff_ffff, bytes)
-}
-
-fn crc32_update(mut value: u32, bytes: &[u8]) -> u32 {
-    for byte in bytes {
-        value ^= *byte as u32;
-        for _ in 0..8 {
-            value = value >> 1 ^ (0xedb8_8320 & 0u32.wrapping_sub(value & 1));
-        }
-    }
-    value
-}
+use crate::crc32::checksum as crc32;
 
 #[cfg(feature = "boot-test")]
 fn extent_kind() -> [u8; 16] {

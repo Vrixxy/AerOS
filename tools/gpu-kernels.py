@@ -58,7 +58,11 @@ def main():
                 continue
             kernel = name[:-3]
             kd_section = table[shndx]
-            rsrc1, rsrc2 = struct.unpack_from("<II", data, kd_section["offset"] + value + 48)
+            kd = kd_section["offset"] + value
+            lds, = struct.unpack_from("<I", data, kd)
+            rsrc1, rsrc2 = struct.unpack_from("<II", data, kd + 48)
+            # The descriptor leaves LDS_SIZE to the dispatcher (GFX9: 512-byte units).
+            rsrc2 |= (lds + 511) // 512 << 15
             code_shndx, code_value, code_size = found[kernel]
             text = table[code_shndx]
             code = data[text["offset"] + code_value:text["offset"] + code_value + code_size]

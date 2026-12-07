@@ -1,6 +1,6 @@
 //! TLS 1.3 client: record ciphers, key schedule, certificate checking.
 //!
-//! The modules use only `core`, so `tools/tls-host` compiles them unchanged
+//! The modules use only `core` and `alloc`, so `tools/tls-host` compiles them unchanged
 //! and tests them against OpenSSL and published vectors.
 
 pub mod aead;

@@ -149,6 +149,24 @@ fn decode_bmp(data: &[u8]) -> Result<Image, ImageError> {
     }
     let (width, height) = (width as usize, raw_height.unsigned_abs() as usize);
     let top_down = raw_height < 0;
+    // 16-bit with bit fields may be 5-6-5; only plain 5-5-5 is read.
+    let readable = matches!(bits, 1 | 4 | 8 | 24 | 32) || (bits == 16 && compression == 0);
+    if !readable {
+        return Err(ImageError::Unsupported);
+    }
+    // The pixel rows must all be in the file before any memory is set aside
+    // for them: a 54-byte header can't claim 256 MB.
+    let row_bytes = width
+        .checked_mul(bits as usize)
+        .map(|bits| bits.div_ceil(32) * 4)
+        .ok_or(ImageError::TooLarge)?;
+    let needed = row_bytes
+        .checked_mul(height)
+        .and_then(|bytes| bytes.checked_add(pixel_offset))
+        .ok_or(ImageError::TooLarge)?;
+    if needed > data.len() {
+        return Err(ImageError::Corrupt);
+    }
     let mut image = Image::new(width, height)?;
     let palette_at = 14 + header_size;
     let palette_len = if bits <= 8 {
@@ -160,7 +178,6 @@ fn decode_bmp(data: &[u8]) -> Result<Image, ImageError> {
     } else {
         0
     };
-    let row_bytes = (width * bits as usize).div_ceil(32) * 4;
     let output = image.rgba_mut();
     for row in 0..height {
         let source_row = if top_down { row } else { height - 1 - row };
@@ -175,7 +192,9 @@ fn decode_bmp(data: &[u8]) -> Result<Image, ImageError> {
                     let per_byte = 8 / bits as usize;
                     let byte = line[x / per_byte];
                     let shift = 8 - bits as usize * (x % per_byte + 1);
-                    let index = ((byte >> shift) & ((1 << bits) - 1)) as usize;
+                    // The mask in 16 bits: `1u8 << 8` overflows.
+                    let mask = ((1u16 << bits) - 1) as u8;
+                    let index = ((byte >> shift) & mask) as usize;
                     if index >= palette_len {
                         return Err(ImageError::Corrupt);
                     }
@@ -284,7 +303,7 @@ pub fn self_test() {
     if let Ok(image) = decode(TEST_PNG) {
         png_w = image.width;
         png_h = image.height;
-        png_crc = crate::png::crc32(0, image.rgba());
+        png_crc = crate::crc32::checksum(image.rgba());
         png_ok = true;
         if let Ok((file, length)) =
             crate::png::encode(image.width, image.height, image.rgba(), true)
@@ -298,8 +317,7 @@ pub fn self_test() {
         }
     }
     serial::format(format_args!(
-        "AEROS_IMAGE_PNG width={} height={} crc={:#010x} roundtrip={} encoded_bytes={} verified={}
-",
+        "AEROS_IMAGE_PNG width={} height={} crc={:#010x} roundtrip={} encoded_bytes={} verified={}\n",
         png_w,
         png_h,
         png_crc,
@@ -355,8 +373,7 @@ pub fn self_test() {
         }
         Err(error) => {
             serial::format(format_args!(
-                "AEROS_IMAGE_JPEG error={:?} verified=false
-",
+                "AEROS_IMAGE_JPEG error={:?} verified=false\n",
                 error
             ));
             serial::line("AEROS_IMAGE_INVARIANT_FAILURE");
@@ -382,14 +399,13 @@ pub fn self_test() {
         ]);
         let file = &PNG_CORPUS[at + 8..at + 8 + length];
         cases += 1;
-        if decode(file).is_ok_and(|image| crate::png::crc32(0, image.rgba()) == crc) {
+        if decode(file).is_ok_and(|image| crate::crc32::checksum(image.rgba()) == crc) {
             passed += 1;
         }
         at += 8 + length;
     }
     serial::format(format_args!(
-        "AEROS_IMAGE_PNG_CORPUS cases={} passed={} verified={}
-",
+        "AEROS_IMAGE_PNG_CORPUS cases={} passed={} verified={}\n",
         cases,
         passed,
         cases > 0 && cases == passed
@@ -434,8 +450,7 @@ pub fn self_test() {
         _ => false,
     };
     serial::format(format_args!(
-        "AEROS_IMAGE_PROGRESSIVE identical={}
-",
+        "AEROS_IMAGE_PROGRESSIVE identical={}\n",
         progressive_ok
     ));
     if !progressive_ok {
@@ -464,11 +479,44 @@ pub fn self_test() {
             && image.rgba()[8..12] == [0, 0, 255, 255]
             && image.rgba()[12..16] == [255, 255, 255, 255]
     });
-    serial::format(format_args!(
-        "AEROS_IMAGE_BMP verified={}
-",
-        bmp_ok
-    ));
+    // 16-bit 5-5-5, 2x1, top-down: red, white.
+    let mut bmp16 = [0u8; 58];
+    bmp16[..2].copy_from_slice(b"BM");
+    bmp16[2..6].copy_from_slice(&58u32.to_le_bytes());
+    bmp16[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp16[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp16[18..22].copy_from_slice(&2i32.to_le_bytes());
+    bmp16[22..26].copy_from_slice(&(-1i32).to_le_bytes());
+    bmp16[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp16[28..30].copy_from_slice(&16u16.to_le_bytes());
+    bmp16[54..56].copy_from_slice(&0x7c00u16.to_le_bytes());
+    bmp16[56..58].copy_from_slice(&0x7fffu16.to_le_bytes());
+    // 8-bit palette, 2x1, top-down: white, black (index 1, then 0).
+    let mut bmp8 = [0u8; 66];
+    bmp8[..2].copy_from_slice(b"BM");
+    bmp8[2..6].copy_from_slice(&66u32.to_le_bytes());
+    bmp8[10..14].copy_from_slice(&62u32.to_le_bytes());
+    bmp8[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp8[18..22].copy_from_slice(&2i32.to_le_bytes());
+    bmp8[22..26].copy_from_slice(&(-1i32).to_le_bytes());
+    bmp8[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp8[28..30].copy_from_slice(&8u16.to_le_bytes());
+    bmp8[46..50].copy_from_slice(&2u32.to_le_bytes());
+    bmp8[58..62].copy_from_slice(&[255, 255, 255, 0]);
+    bmp8[62] = 1;
+    let bmp_ok = bmp_ok
+        && decode(&bmp8).is_ok_and(|image| {
+            image.rgba()[..4] == [255, 255, 255, 255] && image.rgba()[4..8] == [0, 0, 0, 255]
+        })
+        && decode(&bmp16).is_ok_and(|image| {
+            image.width == 2
+                && image.height == 1
+                && image.rgba()[..4] == [255, 0, 0, 255]
+                && image.rgba()[4..8] == [255, 255, 255, 255]
+        });
+    serial::format(format_args!("AEROS_IMAGE_BMP verified={}\n", bmp_ok));
+    let crafted = crate::jpeg::crafted_self_test();
+    serial::format(format_args!("AEROS_JPEG_CRAFTED verified={}\n", crafted));
     if !bmp_ok {
         serial::line("AEROS_IMAGE_INVARIANT_FAILURE");
         crate::arch::halt_forever();

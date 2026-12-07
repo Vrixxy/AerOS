@@ -213,7 +213,10 @@ fn u16_at(bytes: &[u8], at: usize) -> usize {
 
 fn source_name(item: &[u8], at: usize) -> &str {
     let tail = item.get(at..).unwrap_or(&[]);
-    let end = tail.iter().position(|byte| *byte == 0).unwrap_or(tail.len());
+    let end = tail
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(tail.len());
     core::str::from_utf8(&tail[..end]).unwrap_or("")
 }
 
@@ -270,7 +273,8 @@ fn scan(aml: &mut Aml, out: &mut [Candidate; MAX_CANDIDATES], log: &mut Text<102
         let mut compatible = [0u8; 8];
         let id_length = aml.device_id(node, b"_HID", &mut id).unwrap_or(0);
         let compatible_length = aml.device_id(node, b"_CID", &mut compatible).unwrap_or(0);
-        if !is_hid_over_i2c(&id[..id_length]) && !is_hid_over_i2c(&compatible[..compatible_length]) {
+        if !is_hid_over_i2c(&id[..id_length]) && !is_hid_over_i2c(&compatible[..compatible_length])
+        {
             continue;
         }
         let name = core::str::from_utf8(&id[..id_length]).unwrap_or("?");
@@ -320,7 +324,8 @@ fn scan(aml: &mut Aml, out: &mut [Candidate; MAX_CANDIDATES], log: &mut Text<102
             let _ = writeln!(log, "{name}: can't find bus {}", bus_path.as_str());
             continue;
         };
-        let gpio = memory_base(aml, gpio_path.as_str()).map(|base| (base + pin as u64 * 4, active_low));
+        let gpio =
+            memory_base(aml, gpio_path.as_str()).map(|base| (base + pin as u64 * 4, active_low));
         let _ = writeln!(
             log,
             "{name}: address {address:#x} on {} gpio {} pin {pin}",
@@ -359,7 +364,9 @@ fn read_hid_descriptor(bus: &Bus, log: &mut Text<1024>) -> Option<[u8; 30]> {
 }
 
 fn try_candidate(candidate: &Candidate, log: &mut Text<1024>) -> Option<Device> {
-    let name = core::str::from_utf8(&candidate.id).unwrap_or("?").trim_end_matches('\0');
+    let name = core::str::from_utf8(&candidate.id)
+        .unwrap_or("?")
+        .trim_end_matches('\0');
     let _ = writeln!(log, "{name}:");
     let bus = Bus::open(candidate.bus, candidate.address, log)?;
     let hid = read_hid_descriptor(&bus, log)?;
@@ -370,7 +377,10 @@ fn try_candidate(candidate: &Candidate, log: &mut Text<1024>) -> Option<Device> 
     let pointer = {
         let mut descriptor = DESCRIPTOR.lock();
         if bus
-            .transfer(&report_register.to_le_bytes(), &mut descriptor[..report_length])
+            .transfer(
+                &report_register.to_le_bytes(),
+                &mut descriptor[..report_length],
+            )
             .is_err()
         {
             let _ = writeln!(log, "  report descriptor read failed");
@@ -382,7 +392,10 @@ fn try_candidate(candidate: &Candidate, log: &mut Text<1024>) -> Option<Device> 
             .or_else(|| crate::xhci::parse_touch(address, length, 0x000d_0002))
     };
     let Some(pointer) = pointer else {
-        let _ = writeln!(log, "  not a touchscreen ({report_length}-byte descriptor), left alone");
+        let _ = writeln!(
+            log,
+            "  not a touchscreen ({report_length}-byte descriptor), left alone"
+        );
         return None;
     };
     let [low, high] = command_register.to_le_bytes();
@@ -435,7 +448,7 @@ fn pending(device: &Device) -> Option<bool> {
 fn service(device: &mut Device) -> bool {
     let mut input = [0u8; MAX_INPUT];
     if let Err(source) = device.bus.transfer(&[], &mut input[..device.max_input]) {
-        device.errors += 1;
+        device.errors = device.errors.saturating_add(1);
         return device.errors < 50 || source != 0;
     }
     device.errors = 0;

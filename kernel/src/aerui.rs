@@ -688,7 +688,8 @@ impl<'a> Painter<'a> {
             && area.x >= 0
             && area.y >= 0
         {
-            let offset = (area.y - fitted.y) as usize * source_stride + (area.x - fitted.x) as usize;
+            let offset =
+                (area.y - fitted.y) as usize * source_stride + (area.x - fitted.x) as usize;
             let copied = unsafe {
                 self.frame.copy_xrgb_rows(
                     area.x as usize,
@@ -707,7 +708,14 @@ impl<'a> Painter<'a> {
         // reduction needs the 2x2 average.
         let smooth = (fitted.width as usize) * 10 < source_width * 9;
         const MAP: usize = 4096;
-        if !smooth && source_width <= 65_536 && source_height <= 65_536 && area.x >= 0 && area.y >= 0 && (area.width as usize) <= MAP && (area.height as usize) <= MAP {
+        if !smooth
+            && source_width <= 65_536
+            && source_height <= 65_536
+            && area.x >= 0
+            && area.y >= 0
+            && (area.width as usize) <= MAP
+            && (area.height as usize) <= MAP
+        {
             let mut columns = [0u16; MAP];
             let mut rows = [0u16; MAP];
             let (width, height) = (area.width as usize, area.height as usize);
@@ -2000,7 +2008,8 @@ pub fn glass_optics() -> GlassOptics {
 
 /// Set once the first GPU glass job has been compared with the CPU's.
 #[cfg(feature = "linux-drivers")]
-static GPU_GLASS_CHECKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static GPU_GLASS_CHECKED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 static GLASS_GENERATION: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn set_glass_optics(optics: GlassOptics) {
@@ -2060,7 +2069,14 @@ fn channel(pixel: FrostPixel, index: usize) -> i32 {
 }
 
 /// Bilinear sample of one channel at (x, y) in 1/16 px of the buffer.
-fn bilinear(buffer: &[FrostPixel], width: usize, height: usize, x: i32, y: i32, index: usize) -> i32 {
+fn bilinear(
+    buffer: &[FrostPixel],
+    width: usize,
+    height: usize,
+    x: i32,
+    y: i32,
+    index: usize,
+) -> i32 {
     let x = x.clamp(0, (width as i32 - 1) * 16);
     let y = y.clamp(0, (height as i32 - 1) * 16);
     let (x0, y0) = ((x >> 4) as usize, (y >> 4) as usize);
@@ -2178,20 +2194,29 @@ impl Painter<'_> {
         }
         let intensity = optics.light as i32;
         let rim = (physical(28) * 16 / 10).max(16);
-        let shade = physical(7) * 16;
+        let shade = (physical(7) * 16).max(16);
         let style = FrostStyle {
-            tint: Rgba::new(style.tint.red, style.tint.green, style.tint.blue, style.tint.alpha / 2),
+            tint: Rgba::new(
+                style.tint.red,
+                style.tint.green,
+                style.tint.blue,
+                style.tint.alpha / 2,
+            ),
             noise_alpha: 0,
             ..style
         };
         let crystal = optics.tint;
-        let filter = [crystal.red as i32, crystal.green as i32, crystal.blue as i32];
+        let filter = [
+            crystal.red as i32,
+            crystal.green as i32,
+            crystal.blue as i32,
+        ];
         let tint_luma = (style.tint.red as i32 * 54
             + style.tint.green as i32 * 183
             + style.tint.blue as i32 * 19)
             / 256;
         let dark_glass = style.tint.alpha < 40 || tint_luma < 128;
-        let reach = (splay.max(shade) / 16 + 8) as i32;
+        let reach = splay.max(shade) / 16 + 8;
         let mut shape = bounds;
         if bounds.x <= 0 {
             shape.x -= reach;
@@ -2207,6 +2232,7 @@ impl Painter<'_> {
         if bounds.bottom() >= frame_h {
             shape.height += reach;
         }
+        crate::desktop::pump_cursor();
         #[cfg(feature = "linux-drivers")]
         let checking = !GPU_GLASS_CHECKED.load(core::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "linux-drivers")]
@@ -2230,6 +2256,7 @@ impl Painter<'_> {
         frost_prof(1, gpu_started);
         #[cfg(feature = "linux-drivers")]
         if gpu_ran && !checking {
+            crate::desktop::pump_cursor();
             return true;
         }
         let mut contrast: Option<(i32, i32)> = None;
@@ -2238,6 +2265,7 @@ impl Painter<'_> {
         let mut held_rows: Option<(i32, i32)> = None;
         let mut strip = area.y;
         while strip < area.bottom() {
+            crate::desktop::pump_cursor();
             let strip_end = (strip + rows).min(area.bottom());
             let top = (strip - margin).max(0);
             let bottom = (strip_end + margin).min(frame_h);
@@ -2255,10 +2283,34 @@ impl Painter<'_> {
             }
             let FrostScratch { source, horizontal } = &mut *scratch;
             if pass > 0 {
-                horizontal_blur(&source[..count], &mut horizontal[..count], width, height, pass);
-                horizontal_blur(&horizontal[..count], &mut source[..count], width, height, pass);
-                vertical_blur(&source[..count], &mut horizontal[..count], width, height, pass);
-                vertical_blur(&horizontal[..count], &mut source[..count], width, height, pass);
+                horizontal_blur(
+                    &source[..count],
+                    &mut horizontal[..count],
+                    width,
+                    height,
+                    pass,
+                );
+                horizontal_blur(
+                    &horizontal[..count],
+                    &mut source[..count],
+                    width,
+                    height,
+                    pass,
+                );
+                vertical_blur(
+                    &source[..count],
+                    &mut horizontal[..count],
+                    width,
+                    height,
+                    pass,
+                );
+                vertical_blur(
+                    &horizontal[..count],
+                    &mut source[..count],
+                    width,
+                    height,
+                    pass,
+                );
             }
             let t_shade = frost_prof(3, t_blur);
             let blurred = &source[..count];
@@ -2331,7 +2383,11 @@ impl Painter<'_> {
                                 index,
                             )
                         };
-                        [sample(100 + spread, 0), sample(100, 1), sample(100 - spread, 2)]
+                        [
+                            sample(100 + spread, 0),
+                            sample(100, 1),
+                            sample(100 - spread, 2),
+                        ]
                     };
                     for value in rgb.iter_mut() {
                         *value = *value * gain / 256;
@@ -2415,7 +2471,8 @@ impl Painter<'_> {
         let (mut differ, mut worst, mut covered) = (0usize, 0i32, 0usize);
         for y in area.y..area.bottom() {
             for x in area.x..area.right() {
-                let value = result[(y - area.y) as usize * area.width as usize + (x - area.x) as usize];
+                let value =
+                    result[(y - area.y) as usize * area.width as usize + (x - area.x) as usize];
                 if value >> 24 != 255 {
                     continue;
                 }
@@ -2442,7 +2499,9 @@ impl Painter<'_> {
             area.width, area.height
         ));
         if differ * 50 > covered.max(1) || worst > 8 {
-            crate::linux::log_line(format_args!("gpu glass: doesn't match the CPU, drawing glass on the CPU"));
+            crate::linux::log_line(format_args!(
+                "gpu glass: doesn't match the CPU, drawing glass on the CPU"
+            ));
             crate::linux::disable_gpu_glass();
         }
     }
@@ -2480,24 +2539,36 @@ impl Painter<'_> {
         let info = self.frame.info();
         // In the shared frame the GPU reads the background and writes the
         // glass itself (not for the check, which compares with the CPU).
-        let in_place = if checking { None } else { crate::linux::gpu_frame_address(info.address) };
+        let in_place = if checking {
+            None
+        } else {
+            crate::linux::gpu_frame_address(info.address)
+        };
         if in_place.is_none() {
             for y in 0..height {
-                self.frame
-                    .read_xrgb_row(left, top + y as i32, &mut source[y * width..(y + 1) * width]);
+                self.frame.read_xrgb_row(
+                    left,
+                    top + y as i32,
+                    &mut source[y * width..(y + 1) * width],
+                );
             }
         }
         if optics.adaptive {
             for y in ((area.y - top) as usize..(area.bottom() - top) as usize).step_by(9) {
                 for x in ((area.x - left) as usize..(area.right() - left) as usize).step_by(9) {
                     let p = if in_place.is_some() {
-                        self.frame.color_at(left + x as i32, top + y as i32).map_or(0, |c| {
-                            (c.red as u32) << 16 | (c.green as u32) << 8 | c.blue as u32
-                        })
+                        self.frame
+                            .color_at(left + x as i32, top + y as i32)
+                            .map_or(0, |c| {
+                                (c.red as u32) << 16 | (c.green as u32) << 8 | c.blue as u32
+                            })
                     } else {
                         source[y * width + x]
                     };
-                    total += ((p >> 16 & 255) as i64 * 54 + (p >> 8 & 255) as i64 * 183 + (p & 255) as i64 * 19) / 256;
+                    total += ((p >> 16 & 255) as i64 * 54
+                        + (p >> 8 & 255) as i64 * 183
+                        + (p & 255) as i64 * 19)
+                        / 256;
                     samples += 1;
                 }
             }
@@ -2524,7 +2595,12 @@ impl Painter<'_> {
             sy: shape.y,
             sw: shape.width,
             sh: shape.height,
-            radii: [radii.top_left, radii.top_right, radii.bottom_right, radii.bottom_left],
+            radii: [
+                radii.top_left,
+                radii.top_right,
+                radii.bottom_right,
+                radii.bottom_left,
+            ],
             splay,
             bend,
             spread,
@@ -2572,7 +2648,8 @@ impl Painter<'_> {
         let width = area.width as usize;
         for y in from..to {
             let start = (y - from) as usize * width;
-            self.frame.put_coverage_row(area.x, y, &held[start..start + width]);
+            self.frame
+                .put_coverage_row(area.x, y, &held[start..start + width]);
         }
     }
 }

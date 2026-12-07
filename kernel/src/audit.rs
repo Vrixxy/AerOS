@@ -63,12 +63,47 @@ pub fn record(category: &str, detail: core::fmt::Arguments) {
         line,
     };
 
-    vfs::as_system(|| {
-        if let Ok(descriptor) = vfs::open_file(LOG_PATH, true, false, false, 0o600, true) {
-            let _ = vfs::write(descriptor, line.as_str().as_bytes(), true);
-            let _ = vfs::close(descriptor);
+    vfs::as_system(|| append(line.as_str().as_bytes()));
+}
+
+/// What the log file may hold (a `/data` file's limit).
+const FILE_BYTES: usize = 4096;
+
+/// Adds `line` to the file; when it would not fit, the oldest lines go first
+/// so the newest events are always kept.
+fn append(line: &[u8]) {
+    let Ok(descriptor) = vfs::open_file(LOG_PATH, true, false, false, 0o600, true) else {
+        return;
+    };
+    let size = vfs::descriptor_metadata(descriptor).map_or(0, |meta| meta.size as usize);
+    if size + line.len() <= FILE_BYTES {
+        let _ = vfs::write(descriptor, line, true);
+        let _ = vfs::close(descriptor);
+        return;
+    }
+    let mut kept = [0u8; FILE_BYTES];
+    let mut length = 0;
+    while length < kept.len() {
+        match vfs::read_at(descriptor, length, &mut kept[length..]) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => length += count,
         }
-    });
+    }
+    // Drop whole lines from the front until half the file is free.
+    let mut start = 0;
+    while length - start + line.len() > FILE_BYTES / 2 {
+        match kept[start..length].iter().position(|&byte| byte == b'\n') {
+            Some(end) => start += end + 1,
+            None => {
+                start = length;
+                break;
+            }
+        }
+    }
+    let _ = vfs::truncate(descriptor, 0);
+    let _ = vfs::write_at(descriptor, 0, &kept[start..length]);
+    let _ = vfs::write(descriptor, line, true);
+    let _ = vfs::close(descriptor);
 }
 
 /// Visits every currently-held in-memory entry, oldest first.

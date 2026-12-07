@@ -1,13 +1,19 @@
 use core::alloc::Layout;
 use core::arch::{asm, naked_asm};
 use core::cell::UnsafeCell;
+use core::panic::Location;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::acpi::MAX_PROCESSORS;
 use crate::{arch, heap, slab};
 
 pub const MAX_TASKS: usize = 64;
+/// Task slots user programs can never take, so services and the kernel's own
+/// helpers can always start.
+pub const KERNEL_RESERVE: usize = 8;
+/// Most tasks unelevated programs may hold together (Linux's RLIMIT_NPROC).
+pub const UNPRIVILEGED_TASKS: usize = 32;
 const STACK_SIZE: usize = 64 * 1024;
 const STACK_ALIGNMENT: usize = 16;
 /// Syscalls and interrupts run on this stack, where `fork`, `execve` and the
@@ -162,6 +168,8 @@ struct Task {
     /// The parent has collected this task's exit status (`wait4`); until
     /// then an exited process stays a zombie while its parent lives.
     waited: bool,
+    /// `vfs::as_user`/`as_system` scope of the code this task runs now.
+    file_scope: u8,
 }
 
 impl Task {
@@ -214,6 +222,7 @@ impl Task {
         exe: [0; 64],
         exe_length: 0,
         waited: false,
+        file_scope: 0,
     };
 }
 
@@ -305,6 +314,7 @@ impl Scheduler {
             exe: [0; 64],
             exe_length: 0,
             waited: false,
+            file_scope: 0,
         };
         self.current = 0;
         self.next_id = 1;
@@ -330,6 +340,40 @@ impl Scheduler {
             .iter()
             .position(|task| task.id == group && task.state != TaskState::Empty)
             .unwrap_or(slot)
+    }
+
+    /// Whether a user program may take another task slot. `unlimited` is the
+    /// asking program's own standing; the others' comes from their saved
+    /// state, except the running process `current`, whose live state is
+    /// `current_unlimited`.
+    fn user_room(&self, unlimited: bool, current: Option<(u64, bool)>) -> bool {
+        let free = self
+            .tasks
+            .iter()
+            .filter(|task| task.state == TaskState::Empty)
+            .count();
+        if free <= KERNEL_RESERVE {
+            return false;
+        }
+        if unlimited {
+            return true;
+        }
+        let limited = (0..MAX_TASKS)
+            .filter(|&slot| {
+                let task = &self.tasks[slot];
+                if task.state == TaskState::Empty || task.cr3 == 0 {
+                    return false;
+                }
+                let group = self.group(slot);
+                match current {
+                    Some((running, live)) if running == group => !live,
+                    _ => !crate::syscall::state_unlimited(
+                        &self.tasks[self.leader_slot(slot)].process_state,
+                    ),
+                }
+            })
+            .count();
+        limited < UNPRIVILEGED_TASKS
     }
 
     /// Whether another task of the same process is still alive.
@@ -518,7 +562,7 @@ pub(crate) fn pick_weighted(candidates: &[(usize, i8, u8)]) -> Option<usize> {
 
 pub fn set_nice(pid: u64, nice: i8) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     match scheduler
         .tasks
         .iter_mut()
@@ -534,7 +578,7 @@ pub fn set_nice(pid: u64, nice: i8) -> bool {
 
 pub fn nice_of(pid: u64) -> Option<i8> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler
         .tasks
         .iter()
@@ -555,9 +599,118 @@ pub fn priority_self_test() -> bool {
 #[repr(align(64))]
 struct SchedulerStorage(UnsafeCell<Scheduler>);
 
+// SAFETY: every access goes through `table`, under its rule.
 unsafe impl Sync for SchedulerStorage {}
 
 static SCHEDULER: SchedulerStorage = SchedulerStorage(UnsafeCell::new(Scheduler::empty()));
+static BAD_ACCESSES: AtomicU64 = AtomicU64::new(0);
+const BAD_SITES: usize = 24;
+/// Distinct places that broke the rule: where, how often, and why (bit 0
+/// interrupts on, bit 1 another processor).
+static BAD_SITE: [AtomicPtr<Location<'static>>; BAD_SITES] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; BAD_SITES];
+static BAD_SITE_COUNT: [AtomicU64; BAD_SITES] = [const { AtomicU64::new(0) }; BAD_SITES];
+static BAD_SITE_WHY: [AtomicU32; BAD_SITES] = [const { AtomicU32::new(0) }; BAD_SITES];
+
+/// The scheduler's table. The caller has interrupts off on this processor (so
+/// the timer can't switch tasks mid-update) and is the only processor in the
+/// kernel: the big kernel lock's holder, or the bootstrap processor while
+/// user programs run on one. An access that breaks this is counted, and the
+/// first one's place kept, for the boot test.
+#[track_caller]
+fn table() -> &'static mut Scheduler {
+    check_access(Location::caller());
+    // SAFETY: under the rule above no other processor and no interrupt
+    // handler on this one touches the table while the caller uses it.
+    unsafe { &mut *SCHEDULER.0.get() }
+}
+
+/// `table` for reading.
+#[track_caller]
+fn table_ref() -> &'static Scheduler {
+    check_access(Location::caller());
+    // SAFETY: as in `table`.
+    unsafe { &*SCHEDULER.0.get() }
+}
+
+/// Whether this processor may use the table: it holds the kernel lock, or
+/// the lock scheme is off and it is the bootstrap processor (the only one
+/// that runs tasks then).
+fn owns_table() -> bool {
+    if crate::kernel_lock::active() {
+        crate::kernel_lock::held_by_me()
+    } else {
+        crate::kernel_lock::this_cpu() == 0
+    }
+}
+
+fn check_access(place: &'static Location<'static>) {
+    let other_processor = !owns_table();
+    let why = u32::from(arch::interrupts_enabled()) | (u32::from(other_processor) << 1);
+    record_bad_access(place, why);
+}
+
+/// Notes a use of state that only the desktop loop may touch (the boot task
+/// on the bootstrap processor: the clipboard, the Store and browser models).
+/// A use from anywhere else is counted with the bad table accesses.
+#[track_caller]
+pub fn expect_desktop() {
+    let place = Location::caller();
+    let _off = arch::InterruptsOff::new();
+    let on_desktop = crate::kernel_lock::this_cpu() == 0
+        && (!crate::kernel_lock::active() || crate::kernel_lock::held_by_me())
+        && {
+            // SAFETY: interrupts are off and this processor owns the table
+            // (checked just above), as `table` requires.
+            let scheduler = unsafe { &*SCHEDULER.0.get() };
+            !scheduler.initialized || scheduler.current == BOOT_TASK_SLOT
+        };
+    record_bad_access(place, if on_desktop { 0 } else { 4 });
+}
+
+fn record_bad_access(place: &'static Location<'static>, why: u32) {
+    if why == 0 {
+        return;
+    }
+    BAD_ACCESSES.fetch_add(1, Ordering::Relaxed);
+    let wanted = place as *const Location<'static> as *mut Location<'static>;
+    for index in 0..BAD_SITES {
+        let claimed = match BAD_SITE[index].compare_exchange(
+            core::ptr::null_mut(),
+            wanted,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(existing) => existing == wanted,
+        };
+        if claimed {
+            BAD_SITE_COUNT[index].fetch_add(1, Ordering::Relaxed);
+            BAD_SITE_WHY[index].fetch_or(why, Ordering::Relaxed);
+            return;
+        }
+    }
+}
+
+/// How many scheduler-table accesses broke `table`'s rule.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+pub fn bad_accesses() -> u64 {
+    BAD_ACCESSES.load(Ordering::Relaxed)
+}
+
+/// The `index`th distinct place that broke the rule: file, line, count, why.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+pub fn bad_access_site(index: usize) -> Option<(&'static str, u32, u64, u32)> {
+    let place = BAD_SITE.get(index)?.load(Ordering::Acquire);
+    // SAFETY: only ever set from `Location::caller()`, which lives forever.
+    let place = unsafe { place.as_ref() }?;
+    Some((
+        place.file(),
+        place.line(),
+        BAD_SITE_COUNT[index].load(Ordering::Relaxed),
+        BAD_SITE_WHY[index].load(Ordering::Relaxed),
+    ))
+}
 static TASK_A_PHASE: AtomicU32 = AtomicU32::new(0);
 static TASK_B_PHASE: AtomicU32 = AtomicU32::new(0);
 static FPU_A_VALID: AtomicU32 = AtomicU32::new(0);
@@ -695,7 +848,7 @@ pub fn initialize() {
     // self-test's Linux-ABI syscalls (chdir, open, sigaction, ...) can't
     // leak into the next one's task 0.
     crate::syscall::reset_scheduled_process_state();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     release_scheduler_memory(scheduler);
     scheduler.reset();
     let fpu_state_bytes = arch::fpu::context_state_bytes();
@@ -710,6 +863,8 @@ pub fn initialize() {
         slab::deallocate(main_fpu, fpu_layout);
         return;
     };
+    // SAFETY: both areas are fresh slab blocks of the size and alignment the
+    // FPU save format needs.
     let initialized = unsafe {
         arch::fpu::save_context(main_fpu.as_ptr())
             && arch::fpu::reset_context()
@@ -732,7 +887,7 @@ pub fn spawn(entry: extern "C" fn() -> !) -> Option<u64> {
     arch::disable_interrupts();
     let stack_layout = Layout::from_size_align(STACK_SIZE, STACK_ALIGNMENT).ok()?;
     let stack = heap::HEAP.allocate(stack_layout)?;
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if !scheduler.initialized {
         heap::HEAP.deallocate(stack);
         return None;
@@ -794,6 +949,10 @@ pub fn spawn(entry: extern "C" fn() -> !) -> Option<u64> {
         heap::HEAP.deallocate(stack);
         return None;
     };
+    // SAFETY: `fpu` and both stacks were just allocated for this task and
+    // nothing else points into them; `initial_rsp..fake_return + 8` lies
+    // inside the stack (checked above), and the template is
+    // `fpu_state_bytes` long.
     unsafe {
         core::ptr::copy_nonoverlapping(
             scheduler.fpu_template_base as *const u8,
@@ -867,6 +1026,7 @@ pub fn spawn(entry: extern "C" fn() -> !) -> Option<u64> {
         exe: [0; 64],
         exe_length: 0,
         waited: false,
+        file_scope: 0,
     };
     wake_idle_processors();
     Some(id)
@@ -875,7 +1035,7 @@ pub fn spawn(entry: extern "C" fn() -> !) -> Option<u64> {
 pub fn spawn_user(entry: u64, stack: u64, user_start: u64, user_end: u64) -> Option<(u64, usize)> {
     let id = spawn(user_task_trampoline)?;
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let slot = scheduler.tasks.iter().position(|task| task.id == id)?;
     scheduler.tasks[slot].user_entry = entry;
     scheduler.tasks[slot].user_stack = stack;
@@ -976,12 +1136,16 @@ pub fn spawn_process_capturing(
     }
     let user_start = arch::paging::process_virtual_base(space.user_slot);
     let user_end = arch::paging::process_reserved_end(user_start);
+    if !room_for(crate::syscall::capabilities_unlimited(capabilities), None) {
+        arch::paging::destroy_process(&space);
+        return None;
+    }
     let Some((id, slot)) = spawn_user(space.entry, space.stack_top, user_start, user_end) else {
         arch::paging::destroy_process(&space);
         return None;
     };
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if let Some(pipe) = capture {
         crate::syscall::attach_capture_pipe(&mut scheduler.tasks[slot].process_state, pipe);
     }
@@ -995,9 +1159,30 @@ pub fn spawn_process_capturing(
     Some((id, slot, space))
 }
 
-pub fn fork_current_user_task(snapshot: &arch::user::ForkSnapshot) -> Option<u64> {
+/// Whether the running program may start another process or thread (the
+/// kernel reserve and the unelevated cap); `fork` and `clone` answer EAGAIN
+/// when it may not.
+pub fn user_task_room() -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    // SAFETY: interrupts are off; only this processor switches its task.
+    let scheduler = table_ref();
+    let live = crate::syscall::caller_unlimited();
+    scheduler.user_room(live, Some((scheduler.group(scheduler.current), live)))
+}
+
+fn room_for(unlimited: bool, current: Option<(u64, bool)>) -> bool {
+    arch::disable_interrupts();
+    // SAFETY: interrupts are off; only this processor switches its task.
+    let scheduler = table_ref();
+    scheduler.user_room(unlimited, current)
+}
+
+pub fn fork_current_user_task(snapshot: &arch::user::ForkSnapshot) -> Option<u64> {
+    if !user_task_room() {
+        return None;
+    }
+    arch::disable_interrupts();
+    let scheduler = table();
     let current = scheduler.current;
     let parent_task_id = scheduler.tasks[current].id;
     let owner = scheduler.leader_slot(current);
@@ -1030,7 +1215,7 @@ pub fn fork_current_user_task(snapshot: &arch::user::ForkSnapshot) -> Option<u64
         arch::paging::destroy_process(&child_space);
         return None;
     };
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let Some(slot) = scheduler.tasks.iter().position(|task| task.id == id) else {
         arch::paging::destroy_process(&child_space);
         return None;
@@ -1067,8 +1252,11 @@ pub struct ThreadRequest {
 /// signal mask and kernel stack. Returns its thread id.
 pub fn clone_thread(snapshot: &arch::user::ForkSnapshot, request: &ThreadRequest) -> Option<u64> {
     reap_exited_threads();
+    if !user_task_room() {
+        return None;
+    }
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let leader = scheduler.leader_slot(current);
     scheduler.tasks[leader].process_space?;
@@ -1085,7 +1273,7 @@ pub fn clone_thread(snapshot: &arch::user::ForkSnapshot, request: &ThreadRequest
     let nice = scheduler.tasks[current].nice;
     let live = crate::syscall::save_process_state();
     let id = spawn(forked_task_trampoline)?;
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let slot = scheduler.tasks.iter().position(|task| task.id == id)?;
     let mut child = *snapshot;
     if request.stack != 0 {
@@ -1110,15 +1298,38 @@ pub fn clone_thread(snapshot: &arch::user::ForkSnapshot, request: &ThreadRequest
     Some(id)
 }
 
+/// Like the scheduler's other accessors this leaves interrupts off: kernel
+/// code that asks counts on not being switched away from mid-operation.
+/// Not for the guest's cores, which run no scheduler tasks (`vfs` keeps
+/// their state per core instead).
 pub fn current_task_id() -> u64 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    // SAFETY: only this processor switches its own current task, and not
+    // while interrupts are off.
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.current].id
+}
+
+/// Swaps the running task's `vfs` file scope for `scope`, returning the old one.
+/// Only for processors that run scheduler tasks (not the guest's cores).
+pub fn swap_file_scope(scope: u8) -> u8 {
+    arch::disable_interrupts();
+    // SAFETY: as in `current_task_id`.
+    let scheduler = table();
+    let current = scheduler.current;
+    core::mem::replace(&mut scheduler.tasks[current].file_scope, scope)
+}
+
+pub fn file_scope() -> u8 {
+    arch::disable_interrupts();
+    // SAFETY: as in `current_task_id`.
+    let scheduler = table_ref();
+    scheduler.tasks[scheduler.current].file_scope
 }
 
 /// Copy-on-write fault for the task that is running right now.
 pub fn handle_cow_fault_current(address: u64) -> bool {
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if !scheduler.initialized {
         return false;
     }
@@ -1132,7 +1343,7 @@ pub fn handle_cow_fault_current(address: u64) -> bool {
 
 /// Brings an evicted page of the running process back from swap.
 pub fn handle_swap_fault_current(address: u64) -> bool {
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if !scheduler.initialized {
         return false;
     }
@@ -1153,7 +1364,7 @@ pub fn swap_out_pages(count: usize) -> usize {
         return 0;
     }
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let running = scheduler.group(scheduler.current);
     let mut done = 0;
     for index in 0..MAX_TASKS {
@@ -1187,7 +1398,7 @@ pub fn swap_out_pages(count: usize) -> usize {
 
 /// On-demand user stack growth for the task running right now.
 pub fn handle_stack_growth_fault_current(address: u64) -> bool {
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if !scheduler.initialized {
         return false;
     }
@@ -1202,7 +1413,7 @@ pub fn handle_stack_growth_fault_current(address: u64) -> bool {
 /// Sends `signal` to another live task's stored process state.
 pub fn signal_other_task(id: u64, signal: u64) -> Option<crate::syscall::RemoteSignal> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if id == 0 || !(1..=64).contains(&signal) {
         return None;
     }
@@ -1244,7 +1455,7 @@ pub fn signal_other_task(id: u64, signal: u64) -> Option<crate::syscall::RemoteS
 /// whether it was running.
 pub fn stop_process(id: u64, signal: u8) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let Some(slot) = scheduler.tasks.iter().position(|task| {
         task.id == id && !matches!(task.state, TaskState::Empty | TaskState::Exited)
     }) else {
@@ -1278,7 +1489,7 @@ pub fn stop_process(id: u64, signal: u8) -> bool {
 /// it was stopped.
 pub fn continue_process(id: u64) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let Some(slot) = scheduler.tasks.iter().position(|task| {
         task.id == id && !matches!(task.state, TaskState::Empty | TaskState::Exited)
     }) else {
@@ -1305,7 +1516,7 @@ pub fn continue_process(id: u64) -> bool {
 /// Whether process `id` is stopped.
 pub fn process_stopped(id: u64) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler
         .tasks
         .iter()
@@ -1317,7 +1528,7 @@ pub fn process_stopped(id: u64) -> bool {
 /// status; taking it clears it.
 pub fn take_job_report(child: u64, untraced: bool, continued: bool) -> Option<u32> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let parent = scheduler.group(scheduler.current);
     let task = scheduler.tasks.iter_mut().find(|task| {
         task.id == child
@@ -1338,7 +1549,7 @@ pub fn take_job_report(child: u64, untraced: bool, continued: bool) -> Option<u3
 /// or exited and waiting to be reaped.
 pub fn task_ended(id: u64) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     !scheduler.tasks.iter().any(|task| {
         task.id == id && task.state != TaskState::Empty && task.state != TaskState::Exited
     })
@@ -1346,7 +1557,7 @@ pub fn task_ended(id: u64) -> bool {
 
 pub fn task_exists(id: u64) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     id != 0
         && scheduler
             .tasks
@@ -1357,7 +1568,7 @@ pub fn task_exists(id: u64) -> bool {
 /// Ids of the processes `parent` started (up to `out.len()`).
 pub fn child_ids(parent: u64, out: &mut [u64]) -> usize {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let mut count = 0;
     for task in scheduler.tasks.iter() {
         let leader = task.tgid == 0 || task.tgid == task.id;
@@ -1377,7 +1588,7 @@ pub fn child_ids(parent: u64, out: &mut [u64]) -> usize {
 /// The process that started the process of task `id`.
 pub fn parent_of(id: u64) -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let slot = scheduler
         .tasks
         .iter()
@@ -1392,7 +1603,7 @@ pub fn parent_of(id: u64) -> Option<u64> {
 /// let through (for the caller to report) only with `any_process`.
 pub fn may_signal(id: u64, any_process: bool) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let Some(slot) = scheduler
         .tasks
         .iter()
@@ -1434,13 +1645,13 @@ pub fn may_signal(id: u64, any_process: bool) -> bool {
 /// without one (the kernel context).
 pub fn current_process_space() -> Option<arch::paging::ProcessAddressSpace> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.leader_slot(scheduler.current)].process_space
 }
 
 pub fn current_parent_id() -> u64 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.leader_slot(scheduler.current)].parent_id
 }
 
@@ -1456,7 +1667,7 @@ pub fn current_parent_id() -> u64 {
 /// have no Linux-ABI identity to report either.
 pub fn current_task_pid_for_linux() -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     if !scheduler.initialized {
         return None;
     }
@@ -1468,7 +1679,7 @@ pub fn current_task_pid_for_linux() -> Option<u64> {
 /// that is not a thread.
 pub fn current_tid() -> u64 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.current].id
 }
 
@@ -1476,7 +1687,7 @@ pub fn current_tid() -> u64 {
 /// `current_task_pid_for_linux` - same fallback contract.
 pub fn current_parent_pid_for_linux() -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     if !scheduler.initialized {
         return None;
     }
@@ -1486,7 +1697,7 @@ pub fn current_parent_pid_for_linux() -> Option<u64> {
 
 pub fn pgid_of(pid: u64) -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler
         .tasks
         .iter()
@@ -1498,7 +1709,7 @@ pub fn pgid_of(pid: u64) -> Option<u64> {
 /// process for `None` (up to `out.len()`).
 pub fn group_members(pgid: Option<u64>, out: &mut [u64]) -> usize {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let mut count = 0;
     for task in &scheduler.tasks {
         if count < out.len()
@@ -1515,7 +1726,7 @@ pub fn group_members(pgid: Option<u64>, out: &mut [u64]) -> usize {
 }
 pub fn sid_of(pid: u64) -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler
         .tasks
         .iter()
@@ -1541,7 +1752,7 @@ pub struct TaskSummary {
 /// - not just the aggregate counts `scheduler::stats()` reports.
 pub fn list_tasks(mut visit: impl FnMut(TaskSummary)) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     for (index, task) in scheduler.tasks.iter().enumerate() {
         if task.id != 0
             && task.state != TaskState::Empty
@@ -1573,7 +1784,7 @@ pub fn list_tasks(mut visit: impl FnMut(TaskSummary)) {
 /// to a different session. Returns the errno to report on failure.
 pub fn set_pgid_for(pid: u64, pgid: u64) -> Result<(), u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let caller_id = scheduler.tasks[scheduler.current].id;
     let Some(target_index) = scheduler
         .tasks
@@ -1605,7 +1816,7 @@ pub fn set_pgid_for(pid: u64, pgid: u64) -> Result<(), u64> {
 /// successfully on itself.
 pub fn set_new_session() -> Result<u64, u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let id = scheduler.tasks[current].id;
     if scheduler.tasks[current].pgid == id {
@@ -1627,7 +1838,7 @@ pub fn kill_task_with(target_id: u64, signal: u8) -> Result<(), ()> {
         return Err(());
     }
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let Some(slot) = scheduler.tasks.iter().position(|task| task.id == target_id) else {
         return Err(());
     };
@@ -1674,7 +1885,7 @@ pub fn kill_task_with(target_id: u64, signal: u8) -> Result<(), ()> {
 /// The debugger state of the running task.
 pub fn trace_current<R>(visit: impl FnOnce(&mut Trace) -> R) -> R {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     visit(&mut scheduler.tasks[current].trace)
 }
@@ -1682,7 +1893,7 @@ pub fn trace_current<R>(visit: impl FnOnce(&mut Trace) -> R) -> R {
 /// The debugger state of task `id`.
 pub fn trace_of<R>(id: u64, visit: impl FnOnce(&mut Trace) -> R) -> Option<R> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let task = scheduler
         .tasks
         .iter_mut()
@@ -1693,7 +1904,7 @@ pub fn trace_of<R>(id: u64, visit: impl FnOnce(&mut Trace) -> R) -> Option<R> {
 /// Calls `visit(id, trace, parent)` for every live task watched by process `tracer`.
 pub fn for_each_tracee(tracer: u64, mut visit: impl FnMut(u64, &mut Trace, u64)) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     for index in 0..MAX_TASKS {
         let leader = scheduler.leader_slot(index);
         let parent = scheduler.tasks[leader].parent_id;
@@ -1712,7 +1923,7 @@ pub fn is_traced() -> bool {
 /// Releases everything the process `group` was tracing (it is going away).
 pub fn detach_tracees(group: u64) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     for task in scheduler.tasks.iter_mut() {
         if task.state != TaskState::Empty && task.trace.tracer == group {
             let kill = task.trace.options & 0x10_0000 != 0;
@@ -1727,7 +1938,7 @@ pub fn detach_tracees(group: u64) {
 /// The parent process of the running process (for `PTRACE_TRACEME`).
 pub fn parent_group() -> u64 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.leader_slot(scheduler.current)].parent_id
 }
 
@@ -1737,7 +1948,7 @@ pub fn with_task_space<R>(
     visit: impl FnOnce(&mut arch::paging::ProcessAddressSpace) -> R,
 ) -> Option<R> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let slot = scheduler
         .tasks
         .iter()
@@ -1750,7 +1961,7 @@ pub fn with_task_space<R>(
 /// bytes are an FXSAVE image) and its size.
 pub fn fpu_area_of(id: u64) -> Option<(usize, usize)> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler
         .tasks
         .iter()
@@ -1761,7 +1972,7 @@ pub fn fpu_area_of(id: u64) -> Option<(usize, usize)> {
 /// The status of an exited task, or `None` while it lives.
 pub fn exit_status_of(id: u64) -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let slot = scheduler
         .tasks
         .iter()
@@ -1779,7 +1990,7 @@ pub fn exit_status_of(id: u64) -> Option<u64> {
 /// Whether `id` names a task that can still run.
 pub fn task_is_live(id: u64) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     id != 0
         && scheduler.tasks.iter().any(|task| {
             task.id == id && matches!(task.state, TaskState::Ready | TaskState::Running)
@@ -1789,7 +2000,7 @@ pub fn task_is_live(id: u64) -> bool {
 /// The process (thread group) task `tid` belongs to.
 pub fn group_of_tid(tid: u64) -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let slot = scheduler
         .tasks
         .iter()
@@ -1801,7 +2012,7 @@ pub fn group_of_tid(tid: u64) -> Option<u64> {
 /// from a multithreaded process).
 pub fn kill_other_threads() {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let group = scheduler.group(current);
     if !scheduler.end_siblings(current, group) {
@@ -1813,7 +2024,7 @@ pub fn kill_other_threads() {
     loop {
         relax_kernel();
         arch::disable_interrupts();
-        let scheduler = unsafe { &*SCHEDULER.0.get() };
+        let scheduler = table_ref();
         let running = scheduler.tasks.iter().enumerate().any(|(index, member)| {
             index != scheduler.current
                 && member.state == TaskState::Running
@@ -1833,7 +2044,7 @@ pub fn kill_other_threads() {
 /// the status the whole process will report.
 pub fn exit_group(code: u64) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let leader = scheduler.leader_slot(current);
     let group = scheduler.group(current);
@@ -1847,7 +2058,7 @@ pub fn exit_group(code: u64) {
 /// whether this was the last task of the process.
 pub fn task_finished(code: u64) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     if !scheduler.group_has_others(current) {
         let group = scheduler.group(current);
@@ -1923,14 +2134,14 @@ pub fn task_finished(code: u64) -> bool {
 /// `prctl(PR_SET_PDEATHSIG)` / `PR_GET_PDEATHSIG` for the running task.
 pub fn set_death_signal(signal: u8) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].death_signal = signal;
 }
 
 pub fn death_signal() -> u8 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.current].death_signal
 }
 
@@ -1946,7 +2157,7 @@ pub struct ExitHooks {
 
 pub fn exit_hooks() -> ExitHooks {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let task = &scheduler.tasks[scheduler.current];
     ExitHooks {
         tid: task.id,
@@ -1959,28 +2170,36 @@ pub fn exit_hooks() -> ExitHooks {
 
 pub fn set_clear_child_tid(address: u64) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].clear_child_tid = address;
 }
 
 pub fn set_robust_list(address: u64) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].robust_list = address;
 }
 
 pub fn robust_list() -> u64 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.current].robust_list
+}
+
+/// The process of the running task if it is a user program.
+pub fn current_user_group() -> Option<u64> {
+    arch::disable_interrupts();
+    // SAFETY: interrupts are off; only this processor switches its task.
+    let scheduler = table_ref();
+    (scheduler.tasks[scheduler.current].cr3 != 0).then(|| scheduler.group(scheduler.current))
 }
 
 /// The process (thread group) of the running task.
 pub fn current_group() -> u64 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.group(scheduler.current)
 }
 
@@ -1988,7 +2207,7 @@ pub fn current_group() -> u64 {
 /// a higher-priority task waits on a lock it holds.
 pub fn boost_nice(id: u64, nice: i8) -> Option<i8> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let task = scheduler
         .tasks
         .iter_mut()
@@ -2002,7 +2221,7 @@ pub fn boost_nice(id: u64, nice: i8) -> Option<i8> {
 
 pub fn restore_nice(id: u64, nice: i8) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if let Some(task) = scheduler
         .tasks
         .iter_mut()
@@ -2035,7 +2254,7 @@ pub fn poll_child(child_id: u64) -> Option<Option<u64>> {
 
 fn mark_waited(slot: usize) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     scheduler.tasks[slot].waited = true;
 }
 
@@ -2043,7 +2262,7 @@ fn mark_waited(slot: usize) {
 /// the caller's children totals, the way `wait4` reports it.
 fn add_child_cpu_time(child_slot: usize) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let (user, system) = {
         let child = &scheduler.tasks[child_slot];
         (
@@ -2061,7 +2280,7 @@ fn add_child_cpu_time(child_slot: usize) {
 /// for, in nanoseconds.
 pub fn current_children_cpu_time() -> (u64, u64) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let leader = scheduler.leader_slot(scheduler.current);
     let task = &scheduler.tasks[leader];
     (task.children_user_ns, task.children_system_ns)
@@ -2106,7 +2325,7 @@ pub fn wait_for_child(child_id: u64) -> Option<u64> {
 /// the same conservative scoping already used for close-on-exec handles.
 pub fn linux_brk_for_current_task(request: u64) -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2133,7 +2352,7 @@ pub fn linux_brk_for_current_task(request: u64) -> Option<u64> {
 /// to `Task::EMPTY` (whose fd table has no real vfs handles) anyway.
 pub fn any_other_task_shares_fd(matches: impl Fn(&crate::syscall::ProcessFd) -> bool) -> bool {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let current_group = scheduler.group(scheduler.current);
     scheduler.tasks.iter().enumerate().any(|(index, task)| {
         let leader = task.tgid == 0 || task.tgid == task.id;
@@ -2153,7 +2372,7 @@ pub fn any_other_task_shares_fd(matches: impl Fn(&crate::syscall::ProcessFd) -> 
 /// has no `process_space`, use the original singleton path instead."
 pub fn linux_mmap_for_current_task(pages: usize, protection: u8) -> Option<Option<u64>> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2169,7 +2388,7 @@ pub fn linux_mmap_fixed_for_current_task(
     replace: bool,
 ) -> Option<Option<u64>> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2187,7 +2406,7 @@ pub fn linux_mmap_shared_for_current_task(
     may_write: bool,
 ) -> Option<Option<u64>> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2200,7 +2419,7 @@ pub fn linux_mmap_shared_for_current_task(
 /// in a shared mapping.
 pub fn shared_physical_current(address: u64) -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     if !scheduler.initialized {
         return None;
     }
@@ -2212,7 +2431,7 @@ pub fn shared_physical_current(address: u64) -> Option<u64> {
 /// The frame of the first page of the mapping at `address`.
 pub fn linux_mmap_frame_for_current_task(address: u64) -> Option<Option<u64>> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_ref()?;
@@ -2227,7 +2446,7 @@ pub fn linux_mmap_write_for_current_task(
     source: &[u8],
 ) -> Option<bool> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2238,7 +2457,7 @@ pub fn linux_mmap_write_for_current_task(
 
 pub fn linux_mprotect_for_current_task(address: u64, pages: usize, protection: u8) -> Option<bool> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2249,7 +2468,7 @@ pub fn linux_mprotect_for_current_task(address: u64, pages: usize, protection: u
 
 pub fn linux_munmap_for_current_task(address: u64, pages: usize) -> Option<bool> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2258,7 +2477,7 @@ pub fn linux_munmap_for_current_task(address: u64, pages: usize) -> Option<bool>
 
 pub fn linux_discard_for_current_task(address: u64, pages: usize) -> Option<bool> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2266,7 +2485,7 @@ pub fn linux_discard_for_current_task(address: u64, pages: usize) -> Option<bool
 }
 pub fn grow_current_heap(additional_pages: u64) -> Option<u64> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2275,7 +2494,7 @@ pub fn grow_current_heap(additional_pages: u64) -> Option<u64> {
 
 pub fn exec_current_user_task(program: &[u8]) -> Option<(u64, u64)> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
     let space = scheduler.tasks[owner].process_space.as_mut()?;
@@ -2347,6 +2566,7 @@ pub const SECCOMP_STRICT_PROBE: [u8; 54] = [
 /// Linux-ABI probe: installs a seccomp filter that makes `getpid()` fail with
 /// EPERM and allows everything else, then checks that `getpid()` returns -1,
 /// that `getuid()` still works, and exits 21 (99 if either check fails).
+#[cfg(feature = "boot-test")]
 pub const SECCOMP_FILTER_PROBE: [u8; 120] = [
     0x48, 0x83, 0xec, 0x10, 0x66, 0xc7, 0x04, 0x24, 0x04, 0x00, 0x48, 0x8d, 0x05, 0x47, 0x00, 0x00,
     0x00, 0x48, 0x89, 0x44, 0x24, 0x08, 0xb8, 0x3d, 0x01, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00,
@@ -2362,6 +2582,7 @@ pub const SECCOMP_FILTER_PROBE: [u8; 120] = [
 /// checks that raising its priority and signalling another process both fail
 /// with EPERM while lowering its priority still works; exits 22 (99 on any
 /// failed check).
+#[cfg(feature = "boot-test")]
 pub const CAPABILITY_PROBE: [u8; 176] = [
     0x48, 0x83, 0xec, 0x20, 0xc7, 0x04, 0x24, 0x22, 0x05, 0x08, 0x20, 0xc7, 0x44, 0x24, 0x04, 0x00,
     0x00, 0x00, 0x00, 0xc7, 0x44, 0x24, 0x08, 0xdf, 0xff, 0x7f, 0xff, 0xc7, 0x44, 0x24, 0x0c, 0xdf,
@@ -2413,7 +2634,7 @@ pub fn exec_current_user_task_path_with(
         Err(_) => None,
     };
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let space = scheduler.tasks[current].process_space.as_mut()?;
     if !arch::paging::exec_process_with(space, program, interpreter.as_ref().map(|file| file.data))
@@ -2463,7 +2684,7 @@ fn set_exe(task: &mut Task, path: &str) {
 /// show it: what `PR_SET_NAME` set, else its program's file name.
 pub fn task_name(id: Option<u64>) -> ([u8; 16], usize) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let slot = match id {
         None => Some(scheduler.current),
         Some(id) => scheduler
@@ -2491,7 +2712,7 @@ pub fn task_name(id: Option<u64>) -> ([u8; 16], usize) {
 /// How many live threads process `id` has (the running one's for `None`).
 pub fn thread_count(id: Option<u64>) -> usize {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let group = match id {
         None => scheduler.group(scheduler.current),
         Some(id) => id,
@@ -2511,7 +2732,7 @@ pub fn thread_count(id: Option<u64>) -> usize {
 /// one's id and CPU time (user, system nanoseconds).
 pub fn threads_of(id: Option<u64>, mut visit: impl FnMut(u64, u64, u64)) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let group = match id {
         None => scheduler.group(scheduler.current),
         Some(id) => id,
@@ -2540,7 +2761,7 @@ fn affinity_allows(mask: u64, cpu: usize) -> bool {
 /// `sched_setaffinity` for the running task.
 pub fn set_affinity(mask: u64) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].affinity = mask;
 }
@@ -2548,14 +2769,14 @@ pub fn set_affinity(mask: u64) {
 /// `sched_getaffinity` for the running task (0 when unrestricted).
 pub fn affinity() -> u64 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.current].affinity
 }
 
 /// `PR_SET_NAME` for the running task (up to 15 bytes).
 pub fn set_current_name(name: &[u8]) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let count = name.len().min(15);
     scheduler.tasks[current].name = [0; 16];
@@ -2566,15 +2787,17 @@ pub fn set_current_name(name: &[u8]) {
 /// The path of the running process's program, empty when unknown.
 pub fn current_exe_path() -> ([u8; 64], usize) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let leader = scheduler.leader_slot(scheduler.current);
     let task = &scheduler.tasks[leader];
     (task.exe, task.exe_length as usize)
 }
 
 extern "C" fn forked_task_trampoline() -> ! {
-    let (snapshot, user_start, user_end, fs_base) = unsafe {
-        let scheduler = &*SCHEDULER.0.get();
+    let (snapshot, user_start, user_end, fs_base) = {
+        // The entry stub turned interrupts on; off while reading the table.
+        let _off = arch::InterruptsOff::new();
+        let scheduler = table_ref();
         let task = &scheduler.tasks[scheduler.current];
         (
             task.fork_snapshot,
@@ -2623,7 +2846,7 @@ fn yield_with(work_first: bool) -> bool {
     if crate::kernel_lock::active() {
         return yield_smp(work_first);
     }
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if !scheduler.initialized {
         return false;
     }
@@ -2662,6 +2885,8 @@ fn yield_with(work_first: bool) -> bool {
         next_has_space.then_some(scheduler.tasks[next].interrupt_stack_top),
     );
     switch_cr3(&scheduler.tasks[next]);
+    // SAFETY: interrupts are off; both FPU areas and both stacks belong to
+    // live tasks, and `prepare_switch` made `next` the current task.
     unsafe {
         if !arch::fpu::save_context(old_fpu) || !arch::fpu::restore_context(new_fpu) {
             arch::halt_forever();
@@ -2676,7 +2901,7 @@ pub fn exit_current() -> ! {
     if crate::kernel_lock::active() {
         exit_smp();
     }
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].state = TaskState::Exited;
     let Some(next) = scheduler.next_ready_for_yield() else {
@@ -2704,6 +2929,8 @@ pub fn exit_current() -> ! {
         next_has_space.then_some(scheduler.tasks[next].interrupt_stack_top),
     );
     switch_cr3(&scheduler.tasks[next]);
+    // SAFETY: as in `yield_with`; the abandoned stack is only written, never
+    // resumed.
     unsafe {
         if !arch::fpu::save_context(abandoned_fpu) || !arch::fpu::restore_context(new_fpu) {
             arch::halt_forever();
@@ -2778,7 +3005,7 @@ pub fn take_kill_pending() -> u8 {
     if !crate::kernel_lock::active() {
         return 0;
     }
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     core::mem::take(&mut scheduler.tasks[current].kill_pending)
 }
@@ -2787,7 +3014,7 @@ pub fn take_kill_pending() -> u8 {
 /// another processor looks. A stopped tracee keeps its processor, so they
 /// would otherwise stay in the hardware.
 pub fn save_fpu_here() {
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let fpu = scheduler.tasks[scheduler.current].fpu_base as *mut u8;
     // SAFETY: the area belongs to the running task.
     if fpu.is_null() || !unsafe { arch::fpu::save_context(fpu) } {
@@ -2808,7 +3035,7 @@ pub fn flush_tlb_here() {
         arch::paging::activate_root(root);
     }
     // The debugger may also have edited the saved floating-point registers.
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let fpu = scheduler.tasks[scheduler.current].fpu_base as *const u8;
     // SAFETY: the area belongs to the running task and holds a saved state.
     if fpu.is_null() || !unsafe { arch::fpu::restore_context(fpu) } {
@@ -2822,25 +3049,29 @@ pub fn relax_kernel() {
     if !crate::kernel_lock::active() || !crate::kernel_lock::held_by_me() {
         return;
     }
-    let me = unsafe { (*SCHEDULER.0.get()).current };
+    let me = table_ref().current;
     crate::kernel_lock::relax();
-    unsafe { (*SCHEDULER.0.get()).rebind(me) };
+    table().rebind(me);
 }
 
 /// `sti; hlt` for the bootstrap processor's idle loop without keeping the
 /// kernel lock while it sleeps.
 pub fn idle_wait() {
-    let me = unsafe { (*SCHEDULER.0.get()).current };
+    let me = {
+        let _off = arch::InterruptsOff::new();
+        table_ref().current
+    };
     crate::kernel_lock::unlock();
     // SAFETY: interrupts wake the halt; nothing is held.
     unsafe { asm!("sti; hlt", options(nomem, nostack)) };
     crate::kernel_lock::lock();
-    unsafe { (*SCHEDULER.0.get()).rebind(me) };
+    let _off = arch::InterruptsOff::new();
+    table().rebind(me);
 }
 
 fn yield_smp(work_first: bool) -> bool {
     let cpu = crate::kernel_lock::this_cpu();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if !scheduler.initialized {
         return false;
     }
@@ -2849,7 +3080,7 @@ fn yield_smp(work_first: bool) -> bool {
     if crate::kernel_lock::has_waiters() {
         relax_kernel();
     }
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     let next = if work_first {
         scheduler
@@ -2876,6 +3107,7 @@ fn yield_smp(work_first: bool) -> bool {
     let old_rsp = &mut scheduler.tasks[current].context.rsp as *mut u64;
     let old_fpu = scheduler.tasks[current].fpu_base as *mut u8;
     let (new_rsp, new_fpu) = scheduler.prepare_switch(cpu, current, next, Switch::Yield);
+    // SAFETY: interrupts are off and the kernel lock held; both tasks are live.
     unsafe {
         if !arch::fpu::save_context(old_fpu) || !arch::fpu::restore_context(new_fpu) {
             arch::halt_forever();
@@ -2887,7 +3119,7 @@ fn yield_smp(work_first: bool) -> bool {
 
 fn exit_smp() -> ! {
     let cpu = crate::kernel_lock::this_cpu();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].state = TaskState::Exited;
     scheduler.tasks[current].ended_ns = crate::time::monotonic_nanoseconds().max(1);
@@ -2918,6 +3150,8 @@ fn exit_smp() -> ! {
             (IDLE_RSP[cpu].load(Ordering::Acquire), core::ptr::null())
         }
     };
+    // SAFETY: interrupts are off; the target stack is a live task's or this
+    // processor's idle stack, and a null `new_fpu` is never restored.
     unsafe {
         let saved = if new_fpu.is_null() {
             arch::fpu::save_context(abandoned_fpu)
@@ -2966,7 +3200,7 @@ pub fn idle_step(cpu: usize) -> IdleStep {
 /// Starts a ready task on this idle processor. Returns when that task (or a
 /// later one that took its place) hands the processor back, with the lock held.
 fn dispatch_from_idle(cpu: usize) -> bool {
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     if !scheduler.initialized {
         return false;
     }
@@ -2975,6 +3209,8 @@ fn dispatch_from_idle(cpu: usize) -> bool {
     };
     let current = scheduler.current;
     let (new_rsp, new_fpu) = scheduler.prepare_switch(cpu, current, next, Switch::FromIdle);
+    // SAFETY: interrupts are off; the idle loop's own stack pointer is saved
+    // into `IDLE_RSP`, which only this processor uses.
     unsafe {
         if !arch::fpu::restore_context(new_fpu) {
             arch::halt_forever();
@@ -3051,7 +3287,7 @@ pub fn enter_from_user() -> Entry {
     crate::kernel_lock::lock();
     let cpu = crate::kernel_lock::this_cpu();
     crate::kernel_lock::note_entry(cpu);
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let task = CPU_TASK[cpu].load(Ordering::Acquire);
     if task < MAX_TASKS {
         scheduler.rebind(task);
@@ -3064,7 +3300,7 @@ pub fn enter_from_user() -> Entry {
 
 /// Gives the kernel lock up for the return to user mode.
 pub fn leave_to_user() {
-    let current = unsafe { (*SCHEDULER.0.get()).current };
+    let current = table_ref().current;
     let cpu = crate::kernel_lock::this_cpu();
     CPU_TASK[cpu].store(current, Ordering::Release);
     reload_if_stale(cpu);
@@ -3128,7 +3364,10 @@ pub fn user_entry_lock() -> *mut u32 {
     if !crate::kernel_lock::active() {
         return core::ptr::null_mut();
     }
-    let current = unsafe { (*SCHEDULER.0.get()).current };
+    let current = {
+        let _off = arch::InterruptsOff::new();
+        table_ref().current
+    };
     let cpu = crate::kernel_lock::this_cpu();
     CPU_TASK[cpu].store(current, Ordering::Release);
     reload_if_stale(cpu);
@@ -3183,7 +3422,7 @@ pub fn dispatches(cpu: usize) -> u64 {
 /// Frees the slots of threads that have exited, which nothing waits for.
 pub fn reap_exited_threads() {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     for index in 0..MAX_TASKS {
         let task = &scheduler.tasks[index];
         let thread = task.tgid != 0 && task.tgid != task.id;
@@ -3202,9 +3441,29 @@ pub fn reap_exited_threads() {
     }
 }
 
+/// Processes reaped since `/proc` last looked (their `/proc/self` views go).
+static REAPED: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+/// Hands out (and forgets) the ids of processes reaped since the last call.
+pub fn take_reaped(mut each: impl FnMut(u64)) {
+    for slot in &REAPED {
+        let id = slot.swap(0, Ordering::AcqRel);
+        if id != 0 {
+            each(id);
+        }
+    }
+}
+
+fn note_reaped(id: u64) {
+    let _ = REAPED.iter().find(|slot| {
+        slot.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    });
+}
+
 pub fn reap() -> usize {
     arch::disable_interrupts();
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let mut reaped = 0;
     for index in 0..MAX_TASKS {
         let (exited, base, leader_id, tgid) = {
@@ -3252,6 +3511,9 @@ pub fn reap() -> usize {
         if !stack_released || !fpu_released || !interrupt_stack_released || !process_released {
             arch::halt_forever();
         }
+        if task.process_space.is_some() {
+            note_reaped(leader_id);
+        }
         *task = Task::EMPTY;
         reaped += 1;
     }
@@ -3260,7 +3522,7 @@ pub fn reap() -> usize {
 
 pub fn stats() -> SchedulerStats {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let mut stats = SchedulerStats {
         tasks: 0,
         ready: 0,
@@ -3352,6 +3614,7 @@ pub fn preemption_self_test() -> bool {
     while PREEMPT_A_PHASE.load(Ordering::Acquire) != 2
         || PREEMPT_B_PHASE.load(Ordering::Acquire) != 2
     {
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -3381,6 +3644,12 @@ static LAST_TICK_NS: [AtomicU64; MAX_PROCESSORS] = [const { AtomicU64::new(0) };
 /// like the classic accounting: a task that runs between two ticks is charged
 /// for the whole interval.
 pub fn account_tick(user: bool) {
+    // A helper processor's tick while it runs no task (the lock scheme off)
+    // has nothing to charge, and must not touch the table under the
+    // bootstrap processor's feet.
+    if !owns_table() {
+        return;
+    }
     let cpu = crate::kernel_lock::this_cpu();
     let now = crate::time::monotonic_nanoseconds();
     let last = LAST_TICK_NS[cpu].swap(now, Ordering::AcqRel);
@@ -3388,7 +3657,7 @@ pub fn account_tick(user: bool) {
         return;
     }
     let delta = (now - last).min(100_000_000);
-    let scheduler = unsafe { &mut *SCHEDULER.0.get() };
+    let scheduler = table();
     let slot = if crate::kernel_lock::active() {
         let running = CPU_TASK[cpu].load(Ordering::Acquire);
         if running == NO_TASK {
@@ -3414,13 +3683,13 @@ pub fn account_tick(user: bool) {
 /// How many times the calling thread has been switched in.
 pub fn current_switches() -> u64 {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks[scheduler.current].switches
 }
 
 pub fn current_cpu_time() -> (u64, u64) {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     let leader = scheduler.leader_slot(scheduler.current);
     let task = &scheduler.tasks[leader];
     (task.cpu_user_ns, task.cpu_system_ns)
@@ -3450,6 +3719,7 @@ pub fn preemption_fpu_isolation() -> bool {
         && PREEMPT_FPU_B_VALID.load(Ordering::Acquire) == 1
 }
 
+#[cfg(feature = "boot-test")]
 fn build_spin_probe(iterations: u32, exit_code: u32) -> [u8; 25] {
     let mut code = [0u8; 25];
     code[0] = 0x31;
@@ -3471,8 +3741,10 @@ fn build_spin_probe(iterations: u32, exit_code: u32) -> [u8; 25] {
 }
 
 extern "C" fn user_task_trampoline() -> ! {
-    let task = unsafe {
-        let scheduler = &*SCHEDULER.0.get();
+    let task = {
+        // The entry stub turned interrupts on; off while reading the table.
+        let _off = arch::InterruptsOff::new();
+        let scheduler = table_ref();
         scheduler.tasks[scheduler.current]
     };
     let exit_code = arch::user::run_scheduled_task(
@@ -3485,6 +3757,7 @@ extern "C" fn user_task_trampoline() -> ! {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "boot-test")]
 pub struct ConcurrentUserResult {
     pub exit_a: u64,
     pub exit_b: u64,
@@ -3493,6 +3766,7 @@ pub struct ConcurrentUserResult {
     pub verified: bool,
 }
 
+#[cfg(feature = "boot-test")]
 fn failed_concurrent_user_result() -> ConcurrentUserResult {
     ConcurrentUserResult {
         exit_a: 0,
@@ -3503,6 +3777,7 @@ fn failed_concurrent_user_result() -> ConcurrentUserResult {
     }
 }
 
+#[cfg(feature = "boot-test")]
 pub fn concurrent_user_self_test(
     state: &crate::arch::paging::PagingState,
     frames: &mut crate::memory::FrameAllocator,
@@ -3548,6 +3823,7 @@ pub fn concurrent_user_self_test(
     while USER_TASK_EXIT[slot_a].load(Ordering::Acquire) == u64::MAX
         || USER_TASK_EXIT[slot_b].load(Ordering::Acquire) == u64::MAX
     {
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -3576,17 +3852,25 @@ pub fn concurrent_user_self_test(
     }
 }
 
+#[cfg(feature = "boot-test")]
 pub struct TaskExhaustionResult {
     pub spawned_before_full: usize,
+    /// Unelevated programs started before their cap said no.
+    pub unprivileged: usize,
+    /// Slots still free once user programs could take no more.
+    pub reserve: usize,
     pub exhausted_cleanly: bool,
     pub reaped: usize,
     pub recovered: bool,
     pub verified: bool,
 }
 
+#[cfg(feature = "boot-test")]
 fn failed_task_exhaustion_result() -> TaskExhaustionResult {
     TaskExhaustionResult {
         spawned_before_full: 0,
+        unprivileged: 0,
+        reserve: 0,
         exhausted_cleanly: false,
         reaped: 0,
         recovered: false,
@@ -3612,6 +3896,7 @@ fn failed_task_exhaustion_result() -> TaskExhaustionResult {
 /// `frames` arena `main` already mostly spends on earlier self-tests) so
 /// this measures the same limit a real workload would hit, not an
 /// artifact of a smaller, unrelated allocator running out first.
+#[cfg(feature = "boot-test")]
 pub fn task_exhaustion_self_test(state: &crate::arch::paging::PagingState) -> TaskExhaustionResult {
     initialize();
     if stats().tasks != 1 {
@@ -3623,19 +3908,41 @@ pub fn task_exhaustion_self_test(state: &crate::arch::paging::PagingState) -> Ta
     let program = build_spin_probe(1, 42);
     let mut entries: [Option<(usize, crate::arch::paging::ProcessAddressSpace)>; MAX_TASKS - 1] =
         [None; MAX_TASKS - 1];
+    let mut unprivileged = 0usize;
     let mut spawned = 0usize;
-    for entry in entries.iter_mut() {
-        let Some((_, task_slot, space)) = spawn_process(state, &program) else {
-            break;
+    // Unelevated programs first: they stop at their cap, elevated ones then
+    // stop at the kernel's reserve.
+    for unlimited in [false, true] {
+        let capabilities = if unlimited {
+            crate::capability::Capabilities::FULL
+        } else {
+            crate::capability::Capabilities::UNPRIVILEGED
         };
-        *entry = Some((task_slot, space));
-        spawned += 1;
+        while let Some(entry) = entries.get_mut(spawned) {
+            let Some((_, task_slot, space)) = spawn_process_capturing(
+                state,
+                &program,
+                "/bin/program",
+                &[b"/bin/program"],
+                None,
+                None,
+                capabilities,
+            ) else {
+                break;
+            };
+            *entry = Some((task_slot, space));
+            spawned += 1;
+        }
+        if !unlimited {
+            unprivileged = spawned;
+        }
     }
     let overflow_probe = spawn_process(state, &program);
     let overflow_rejected = overflow_probe.is_none();
     if let Some((_, _, space)) = overflow_probe {
         arch::paging::destroy_process(&space);
     }
+    let reserve = MAX_TASKS - stats().tasks;
 
     PREEMPTION_ENABLED.store(1, Ordering::Release);
     let timer_ok = arch::apic::start_timer(1000);
@@ -3651,6 +3958,7 @@ pub fn task_exhaustion_self_test(state: &crate::arch::paging::PagingState) -> Ta
                 USER_TASK_EXIT[*task_slot].load(Ordering::Acquire) == u64::MAX
             })
         {
+            // SAFETY: interrupts wake the halt; nothing is held.
             unsafe {
                 asm!("sti; hlt", options(nomem, nostack));
             }
@@ -3683,6 +3991,7 @@ pub fn task_exhaustion_self_test(state: &crate::arch::paging::PagingState) -> Ta
             while crate::time::monotonic_nanoseconds() < deadline
                 && USER_TASK_EXIT[task_slot].load(Ordering::Acquire) == u64::MAX
             {
+                // SAFETY: interrupts wake the halt; nothing is held.
                 unsafe {
                     asm!("sti; hlt", options(nomem, nostack));
                 }
@@ -3705,6 +4014,8 @@ pub fn task_exhaustion_self_test(state: &crate::arch::paging::PagingState) -> Ta
     let after = stats();
     TaskExhaustionResult {
         spawned_before_full: spawned,
+        unprivileged,
+        reserve,
         // Inclusive of `MAX_TASKS - 1` (the `entries` array's own size, and
         // now the expected outcome with a 16 MiB heap - see the doc comment)
         // rather than requiring it be strictly short of that cap: whichever
@@ -3714,6 +4025,8 @@ pub fn task_exhaustion_self_test(state: &crate::arch::paging::PagingState) -> Ta
         reaped,
         recovered,
         verified: (1..=MAX_TASKS - 1).contains(&spawned)
+            && unprivileged == UNPRIVILEGED_TASKS
+            && reserve == KERNEL_RESERVE
             && overflow_rejected
             && all_exited
             && reaped == spawned
@@ -3728,6 +4041,7 @@ pub fn task_exhaustion_self_test(state: &crate::arch::paging::PagingState) -> Ta
 /// compiler-generated stack probes use - a single jump straight past
 /// several unmapped guard pages is refused as a real overflow, by design,
 /// so the probe must not do that either. Then exits with `exit_code`.
+#[cfg(feature = "boot-test")]
 fn stack_growth_probe(pages: u32, exit_code: u32) -> [u8; 36] {
     let exit_bytes = exit_code.to_le_bytes();
     [
@@ -3773,6 +4087,7 @@ fn stack_growth_probe(pages: u32, exit_code: u32) -> [u8; 36] {
 
 /// Runs one `stack_growth_probe` process to completion and returns its exit
 /// code (or `None` if it never spawned).
+#[cfg(feature = "boot-test")]
 fn run_stack_growth_probe(
     state: &crate::arch::paging::PagingState,
     pages: u32,
@@ -3795,6 +4110,7 @@ fn run_stack_growth_probe(
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -3806,6 +4122,7 @@ fn run_stack_growth_probe(
 }
 
 #[derive(Clone, Copy)]
+#[cfg(feature = "boot-test")]
 pub struct StackGrowthSelfTestResult {
     pub grown_exit: u64,
     pub grown_pages: usize,
@@ -3819,6 +4136,7 @@ pub struct StackGrowthSelfTestResult {
 /// pages mapped for each one it touched - and a second process that tries
 /// to walk past the growth budget entirely does NOT get a clean exit,
 /// proving growth is bounded, not silently unlimited.
+#[cfg(feature = "boot-test")]
 pub fn stack_growth_self_test(
     state: &crate::arch::paging::PagingState,
 ) -> StackGrowthSelfTestResult {
@@ -3836,7 +4154,7 @@ pub fn stack_growth_self_test(
         return result;
     };
     result.grown_exit = grown_exit;
-    let grown_space = unsafe { (*SCHEDULER.0.get()).tasks[grown_slot].process_space };
+    let grown_space = table_ref().tasks[grown_slot].process_space;
     let Some(grown_space) = grown_space else {
         return result;
     };
@@ -3866,7 +4184,7 @@ pub fn stack_growth_self_test(
 
 fn slot_for_id(id: u64) -> Option<usize> {
     arch::disable_interrupts();
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     scheduler.tasks.iter().position(|task| task.id == id)
 }
 
@@ -3932,6 +4250,7 @@ pub fn fork_self_test(state: &crate::arch::paging::PagingState) -> ForkSelfTestR
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -3946,22 +4265,27 @@ pub fn fork_self_test(state: &crate::arch::paging::PagingState) -> ForkSelfTestR
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
     };
     arch::apic::stop_timer();
     PREEMPTION_ENABLED.store(0, Ordering::Release);
-    let child_space = unsafe { (*SCHEDULER.0.get()).tasks[child_slot].process_space };
+    let child_space = table_ref().tasks[child_slot].process_space;
     let Some(child_space) = child_space else {
         return failed_fork_result();
     };
     const STACK_PROBE_OFFSET: u64 = crate::arch::paging::PROCESS_STACK_BYTES - 24;
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let parent_value = unsafe {
         core::ptr::read_volatile(
             (parent_space.stack_physical + STACK_PROBE_OFFSET) as usize as *const u32,
         )
     };
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let child_value = unsafe {
         core::ptr::read_volatile(
             (child_space.stack_physical + STACK_PROBE_OFFSET) as usize as *const u32,
@@ -4079,6 +4403,7 @@ pub fn exec_self_test(state: &crate::arch::paging::PagingState) -> ExecSelfTestR
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4093,22 +4418,27 @@ pub fn exec_self_test(state: &crate::arch::paging::PagingState) -> ExecSelfTestR
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
     };
     arch::apic::stop_timer();
     PREEMPTION_ENABLED.store(0, Ordering::Release);
-    let child_space = unsafe { (*SCHEDULER.0.get()).tasks[child_slot].process_space };
+    let child_space = table_ref().tasks[child_slot].process_space;
     let Some(child_space) = child_space else {
         return failed_exec_result();
     };
     const STACK_PROBE_OFFSET: u64 = crate::arch::paging::PROCESS_STACK_BYTES - 24;
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let parent_value = unsafe {
         core::ptr::read_volatile(
             (parent_space.stack_physical + STACK_PROBE_OFFSET) as usize as *const u32,
         )
     };
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let child_value = unsafe {
         core::ptr::read_volatile(
             (child_space.stack_physical + STACK_PROBE_OFFSET) as usize as *const u32,
@@ -4230,6 +4560,7 @@ pub fn fork_chain_self_test(state: &crate::arch::paging::PagingState) -> ForkCha
         if let (Some(exit_a), Some(b_slot)) = (a_done, b_slot) {
             break (exit_a, b_slot);
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4241,6 +4572,7 @@ pub fn fork_chain_self_test(state: &crate::arch::paging::PagingState) -> ForkCha
         if let (Some(exit_b), Some(c_slot)) = (b_done, c_slot) {
             break (exit_b, c_slot);
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4250,14 +4582,15 @@ pub fn fork_chain_self_test(state: &crate::arch::paging::PagingState) -> ForkCha
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
     };
     arch::apic::stop_timer();
     PREEMPTION_ENABLED.store(0, Ordering::Release);
-    let b_space = unsafe { (*SCHEDULER.0.get()).tasks[b_slot].process_space };
-    let c_space = unsafe { (*SCHEDULER.0.get()).tasks[c_slot].process_space };
+    let b_space = table_ref().tasks[b_slot].process_space;
+    let c_space = table_ref().tasks[c_slot].process_space;
     let (Some(b_space), Some(c_space)) = (b_space, c_space) else {
         return failed_fork_chain_result();
     };
@@ -4360,6 +4693,7 @@ pub fn wait_self_test(state: &crate::arch::paging::PagingState) -> WaitSelfTestR
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4461,6 +4795,7 @@ fn kill_attempt(state: &crate::arch::paging::PagingState) -> KillSelfTestResult 
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4537,6 +4872,7 @@ pub fn getpid_self_test(state: &crate::arch::paging::PagingState) -> GetPidSelfT
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4551,6 +4887,7 @@ pub fn getpid_self_test(state: &crate::arch::paging::PagingState) -> GetPidSelfT
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4564,6 +4901,8 @@ pub fn getpid_self_test(state: &crate::arch::paging::PagingState) -> GetPidSelfT
     // matching that same parent id -- two independent tasks, two syscalls,
     // cross-checked against a value the kernel alone assigned.
     const STACK_PROBE_OFFSET: u64 = crate::arch::paging::PROCESS_STACK_BYTES - 24;
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let parent_pid_value = unsafe {
         core::ptr::read_volatile(
             (parent_space.stack_physical + STACK_PROBE_OFFSET) as usize as *const u32,
@@ -4651,6 +4990,7 @@ pub fn heap_self_test(state: &crate::arch::paging::PagingState) -> HeapSelfTestR
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4665,20 +5005,21 @@ pub fn heap_self_test(state: &crate::arch::paging::PagingState) -> HeapSelfTestR
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
     };
     arch::apic::stop_timer();
     PREEMPTION_ENABLED.store(0, Ordering::Release);
-    let child_space = unsafe { (*SCHEDULER.0.get()).tasks[child_slot].process_space };
+    let child_space = table_ref().tasks[child_slot].process_space;
     let Some(child_space) = child_space else {
         return failed_heap_result();
     };
     // `parent_space` (from `spawn_process`, above) is a snapshot taken before
     // the parent ever ran -- its heap fields are still all zero. Re-read the
     // parent's *live* process_space now that it has actually grown its heap.
-    let live_parent_space = unsafe { (*SCHEDULER.0.get()).tasks[parent_slot].process_space };
+    let live_parent_space = table_ref().tasks[parent_slot].process_space;
     let Some(live_parent_space) = live_parent_space else {
         return failed_heap_result();
     };
@@ -4691,11 +5032,15 @@ pub fn heap_self_test(state: &crate::arch::paging::PagingState) -> HeapSelfTestR
     // 0xbbbbbbbb into what is, from either program's point of view, "the
     // same address".
     const HEAP_PAGE_OFFSET: u64 = 4096 - 8;
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let parent_heap_value = unsafe {
         core::ptr::read_volatile(
             (live_parent_space.heap_frame(1) + HEAP_PAGE_OFFSET) as usize as *const u32,
         )
     };
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let child_heap_value = unsafe {
         core::ptr::read_volatile(
             (child_space.heap_frame(1) + HEAP_PAGE_OFFSET) as usize as *const u32,
@@ -4777,6 +5122,7 @@ pub fn write_syscall_self_test(state: &crate::arch::paging::PagingState) -> Writ
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4844,6 +5190,7 @@ pub fn getrandom_self_test(state: &crate::arch::paging::PagingState) -> GetRando
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4857,9 +5204,13 @@ pub fn getrandom_self_test(state: &crate::arch::paging::PagingState) -> GetRando
     // subsystem rather than a stub returning a fixed value.
     const VALUE_A_OFFSET: u64 = crate::arch::paging::PROCESS_STACK_BYTES - 24;
     const VALUE_B_OFFSET: u64 = crate::arch::paging::PROCESS_STACK_BYTES - 32;
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let value_a = unsafe {
         core::ptr::read_volatile((space.stack_physical + VALUE_A_OFFSET) as usize as *const u64)
     };
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let value_b = unsafe {
         core::ptr::read_volatile((space.stack_physical + VALUE_B_OFFSET) as usize as *const u64)
     };
@@ -4958,6 +5309,7 @@ pub fn linux_fd_isolation_self_test(
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -4994,6 +5346,7 @@ pub fn linux_fd_isolation_self_test(
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5085,6 +5438,7 @@ pub fn linux_fork_fd_self_test(state: &crate::arch::paging::PagingState) -> Linu
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5099,6 +5453,7 @@ pub fn linux_fork_fd_self_test(state: &crate::arch::paging::PagingState) -> Linu
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5200,6 +5555,7 @@ pub fn linux_brk_fork_self_test(state: &crate::arch::paging::PagingState) -> Lin
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5214,6 +5570,7 @@ pub fn linux_brk_fork_self_test(state: &crate::arch::paging::PagingState) -> Lin
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5224,17 +5581,21 @@ pub fn linux_brk_fork_self_test(state: &crate::arch::paging::PagingState) -> Lin
     // must be read LIVE, after the heap actually grew -- a pre-run snapshot
     // would still show zero heap pages (this exact bug was caught and fixed
     // earlier this session in the plain sbrk() self-test).
-    let live_parent_space = unsafe { (*SCHEDULER.0.get()).tasks[parent_slot].process_space };
-    let child_space = unsafe { (*SCHEDULER.0.get()).tasks[child_slot].process_space };
+    let live_parent_space = table_ref().tasks[parent_slot].process_space;
+    let child_space = table_ref().tasks[child_slot].process_space;
     let (Some(live_parent_space), Some(child_space)) = (live_parent_space, child_space) else {
         return failed_linux_brk_fork_result();
     };
     const MARKER_OFFSET: u64 = 4096 - 8;
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let parent_value = unsafe {
         core::ptr::read_volatile(
             (live_parent_space.heap_frame(0) + MARKER_OFFSET) as usize as *const u32,
         )
     };
+    // SAFETY: a frame of this test's own probe process, identity-mapped
+    // and kept until the process is reaped.
     let child_value = unsafe {
         core::ptr::read_volatile((child_space.heap_frame(0) + MARKER_OFFSET) as usize as *const u32)
     };
@@ -5391,6 +5752,7 @@ pub fn linux_mmap_fork_self_test(state: &crate::arch::paging::PagingState) -> Li
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5405,6 +5767,7 @@ pub fn linux_mmap_fork_self_test(state: &crate::arch::paging::PagingState) -> Li
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5413,16 +5776,22 @@ pub fn linux_mmap_fork_self_test(state: &crate::arch::paging::PagingState) -> Li
     PREEMPTION_ENABLED.store(0, Ordering::Release);
     // Read the live per-process mmap-page contents BEFORE reap() runs
     // destroy_process and frees them, same rule the brk/fork test follows.
-    let live_parent_space = unsafe { (*SCHEDULER.0.get()).tasks[parent_slot].process_space };
-    let child_space = unsafe { (*SCHEDULER.0.get()).tasks[child_slot].process_space };
+    let live_parent_space = table_ref().tasks[parent_slot].process_space;
+    let child_space = table_ref().tasks[child_slot].process_space;
     let (Some(live_parent_space), Some(child_space)) = (live_parent_space, child_space) else {
         return failed_linux_mmap_fork_result();
     };
     let parent_marker_reused =
+        // SAFETY: a frame of this test's own probe process, identity-mapped
+        // and kept until the process is reaped.
         unsafe { core::ptr::read_volatile(live_parent_space.mmap_frame(0) as usize as *const u32) };
     let parent_marker_second =
+        // SAFETY: a frame of this test's own probe process, identity-mapped
+        // and kept until the process is reaped.
         unsafe { core::ptr::read_volatile(live_parent_space.mmap_frame(1) as usize as *const u32) };
     let child_marker =
+        // SAFETY: a frame of this test's own probe process, identity-mapped
+        // and kept until the process is reaped.
         unsafe { core::ptr::read_volatile(child_space.mmap_frame(0) as usize as *const u32) };
     let reaped = reap();
     let after = stats();
@@ -5578,6 +5947,7 @@ pub fn fork_close_refcount_self_test(
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5599,7 +5969,7 @@ pub fn fork_close_refcount_self_test(
     }
 }
 
-fn build_file_mmap_probe() -> [u8; 162] {
+fn build_file_mmap_probe() -> [u8; 163] {
     // Writes a real file, then maps it PROT_READ/MAP_PRIVATE through this
     // task's own `process_space` (the `linux_mmap_for_current_task` bridge
     // in scheduler.rs, wired into `syscall.rs`'s `linux_mmap` alongside the
@@ -5612,20 +5982,20 @@ fn build_file_mmap_probe() -> [u8; 162] {
     // mapped page's physical content directly afterward.
     [
         0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax,2 (LINUX_OPEN)
-        0x48, 0x8d, 0x3d, 0x88, 0x00, 0x00, 0x00, // lea rdi,[rip+PATH]
+        0x48, 0x8d, 0x3d, 0x89, 0x00, 0x00, 0x00, // lea rdi,[rip+PATH]
         0xbe, 0x41, 0x02, 0x00, 0x00, // mov esi,0x241 (O_WRONLY|O_CREAT|O_TRUNC)
         0xba, 0xa4, 0x01, 0x00, 0x00, // mov edx,0x1A4 (mode 0644)
         0x0f, 0x05, // syscall -> fd 3
         0xb8, 0x01, 0x00, 0x00, 0x00, // mov eax,1 (LINUX_WRITE)
         0xbf, 0x03, 0x00, 0x00, 0x00, // mov edi,3
-        0x48, 0x8d, 0x35, 0x67, 0x00, 0x00, 0x00, // lea rsi,[rip+DATA]
+        0x48, 0x8d, 0x35, 0x68, 0x00, 0x00, 0x00, // lea rsi,[rip+DATA]
         0xba, 0x04, 0x00, 0x00, 0x00, // mov edx,4
         0x0f, 0x05, // syscall
         0xb8, 0x03, 0x00, 0x00, 0x00, // mov eax,3 (LINUX_CLOSE)
         0xbf, 0x03, 0x00, 0x00, 0x00, // mov edi,3
         0x0f, 0x05, // syscall
         0xb8, 0x02, 0x00, 0x00, 0x00, // mov eax,2 (LINUX_OPEN)
-        0x48, 0x8d, 0x3d, 0x4c, 0x00, 0x00, 0x00, // lea rdi,[rip+PATH]
+        0x48, 0x8d, 0x3d, 0x4d, 0x00, 0x00, 0x00, // lea rdi,[rip+PATH]
         0xbe, 0x00, 0x00, 0x00, 0x00, // mov esi,0 (O_RDONLY)
         0xba, 0x00, 0x00, 0x00, 0x00, // mov edx,0 (mode ignored)
         0x0f, 0x05, // syscall -> fd 3 (slot reused)
@@ -5637,7 +6007,8 @@ fn build_file_mmap_probe() -> [u8; 162] {
         0x41, 0xb8, 0x03, 0x00, 0x00, 0x00, // mov r8d,3 (fd)
         0x41, 0xb9, 0x00, 0x00, 0x00, 0x00, // mov r9d,0 (offset)
         0x0f, 0x05, // syscall -> rax=mapped address or -errno
-        0x85, 0xc0, // test eax,eax
+        // All 64 bits: a mapping can sit above 2 GiB (randomized window).
+        0x48, 0x85, 0xc0, // test rax,rax
         0x78, 0x07, // js L_failed
         0xbf, 0x37, 0x00, 0x00, 0x00, // mov edi,55 (success)
         0xeb, 0x05, // jmp L_exit
@@ -5693,6 +6064,7 @@ pub fn file_mmap_self_test(state: &crate::arch::paging::PagingState) -> FileMmap
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5702,12 +6074,14 @@ pub fn file_mmap_self_test(state: &crate::arch::paging::PagingState) -> FileMmap
     // Read the mapped page's live physical content BEFORE reap() runs
     // destroy_process and frees it - same rule the anonymous mmap/brk
     // fork tests already follow.
-    let live_space = unsafe { (*SCHEDULER.0.get()).tasks[slot].process_space };
+    let live_space = table_ref().tasks[slot].process_space;
     let Some(live_space) = live_space else {
         return failed_file_mmap_result();
     };
     let mut mapped_bytes = [0u8; 4];
     if live_space.mmap_frame(0) != 0 {
+        // SAFETY: a frame of this test's own probe process, identity-mapped
+        // and kept until the process is reaped.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 live_space.mmap_frame(0) as usize as *const u8,
@@ -5792,6 +6166,7 @@ pub fn real_elf_self_test(
         if ticks > 20_000 {
             break u64::MAX;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5810,6 +6185,7 @@ pub fn real_elf_self_test(
 /// Like `real_elf_self_test`, for a program that starts threads: the process
 /// must report `expected_exit` and, once everything is reaped, nothing but
 /// the kernel task may remain.
+#[cfg(feature = "boot-test")]
 pub fn threaded_elf_self_test(
     state: &crate::arch::paging::PagingState,
     code: &[u8],
@@ -5841,6 +6217,7 @@ pub fn wait_tick() {
     unsafe { asm!("sti; hlt", options(nomem, nostack)) };
 }
 
+#[cfg(feature = "boot-test")]
 pub fn threaded_elf_self_test_with(
     state: &crate::arch::paging::PagingState,
     code: &[u8],
@@ -5873,6 +6250,7 @@ pub fn threaded_elf_self_test_with(
             break u64::MAX;
         }
         each_tick();
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5947,6 +6325,7 @@ pub fn real_elf_fork_self_test(
         if value != u64::MAX {
             break value;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
@@ -5956,12 +6335,14 @@ pub fn real_elf_fork_self_test(
     // Read the marker off the PARENT's own (still live) stack before the
     // outer reap() below frees it - same rule every other fork test here
     // follows for reading a physical page back.
-    let live_space = unsafe { (*SCHEDULER.0.get()).tasks[slot].process_space };
+    let live_space = table_ref().tasks[slot].process_space;
     let marker = live_space
         .filter(|space| space.stack_top >= arch::paging::process_stack_base(space.user_slot))
         .map(|space| {
             let byte_offset = space.stack_top - arch::paging::process_stack_base(space.user_slot);
             let address = space.stack_physical + byte_offset - 8;
+            // SAFETY: a frame of this test's own probe process, identity-mapped
+            // and kept until the process is reaped.
             unsafe { core::ptr::read_volatile(address as usize as *const u32) }
         })
         .unwrap_or(0);
@@ -6103,6 +6484,7 @@ pub const LINUX_SIGNAL_CHILD_PROBE: [u8; 227] = [
 /// syscalls at all) with sentinels in rcx/r11 until its handler stored 0x5151:
 /// the handler can only run via timer-return delivery, and the child exits 22
 /// only if `rt_sigreturn` restored rcx, r11 and the flags exactly (else 99).
+#[cfg(feature = "boot-test")]
 pub const LINUX_SIGNAL_SPIN_PROBE: [u8; 259] = [
     0xb8, 0x0c, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f, 0x05, 0x48, 0x89, 0xc3, 0x48, 0x8d, 0xbb, 0x00,
     0x10, 0x00, 0x00, 0xb8, 0x0c, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xb8, 0x39, 0x00, 0x00, 0x00, 0x0f,
@@ -6210,13 +6592,14 @@ pub fn linux_execve_args_self_test(
         if waited > 20_000 {
             break u64::MAX;
         }
+        // SAFETY: interrupts wake the halt; nothing is held.
         unsafe {
             asm!("sti; hlt", options(nomem, nostack));
         }
     };
     arch::apic::stop_timer();
     PREEMPTION_ENABLED.store(0, Ordering::Release);
-    let live_space = unsafe { (*SCHEDULER.0.get()).tasks[slot].process_space };
+    let live_space = table_ref().tasks[slot].process_space;
     let (argc, arg1_matches) = live_space
         .filter(|space| space.stack_top >= arch::paging::process_stack_base(space.user_slot))
         .map(|space| {
@@ -6232,6 +6615,8 @@ pub fn linux_execve_args_self_test(
                 let physical = space.stack_physical + (arg1 - base);
                 let mut text = [0u8; 6];
                 for (index, byte) in text.iter_mut().enumerate() {
+                    // SAFETY: a frame of this test's own probe process, identity-mapped
+                    // and kept until the process is reaped.
                     *byte = unsafe {
                         core::ptr::read_volatile((physical + index as u64) as usize as *const u8)
                     };
@@ -6320,6 +6705,8 @@ extern "C" fn preempt_task_b() -> ! {
 }
 
 fn write_xmm15(value: &[u64; 2]) {
+    // SAFETY: moves between a local buffer and an FPU register the
+    // self-test owns; the asm names the register it clobbers.
     unsafe {
         asm!("movdqu xmm15, [{}]", in(reg) value.as_ptr(), out("xmm15") _, options(nostack));
     }
@@ -6327,6 +6714,8 @@ fn write_xmm15(value: &[u64; 2]) {
 
 fn read_xmm15() -> [u64; 2] {
     let mut value = [0u64; 2];
+    // SAFETY: moves between a local buffer and an FPU register the
+    // self-test owns; the asm names the register it clobbers.
     unsafe {
         asm!("movdqu [{}], xmm15", in(reg) value.as_mut_ptr(), options(nostack));
     }
@@ -6334,6 +6723,8 @@ fn read_xmm15() -> [u64; 2] {
 }
 
 fn write_vector14(value: &[u64; 4]) {
+    // SAFETY: moves between a local buffer and an FPU register the
+    // self-test owns; the asm names the register it clobbers.
     unsafe {
         if arch::fpu::avx_context_enabled() {
             asm!("vmovdqu ymm14, [{}]", in(reg) value.as_ptr(), out("ymm14") _, options(nostack));
@@ -6345,6 +6736,8 @@ fn write_vector14(value: &[u64; 4]) {
 
 fn read_vector14() -> [u64; 4] {
     let mut value = [0u64; 4];
+    // SAFETY: moves between a local buffer and an FPU register the
+    // self-test owns; the asm names the register it clobbers.
     unsafe {
         if arch::fpu::avx_context_enabled() {
             asm!("vmovdqu [{}], ymm14", in(reg) value.as_mut_ptr(), options(nostack));
@@ -6363,6 +6756,8 @@ fn vector14_matches(observed: [u64; 4], expected: [u64; 4]) -> bool {
 }
 
 fn write_x87_control(value: u16) {
+    // SAFETY: moves between a local buffer and an FPU register the
+    // self-test owns; the asm names the register it clobbers.
     unsafe {
         asm!("fldcw [{}]", in(reg) &value, options(nostack));
     }
@@ -6370,6 +6765,8 @@ fn write_x87_control(value: u16) {
 
 fn read_x87_control() -> u16 {
     let mut value = 0u16;
+    // SAFETY: moves between a local buffer and an FPU register the
+    // self-test owns; the asm names the register it clobbers.
     unsafe {
         asm!("fnstcw [{}]", in(reg) &mut value, options(nostack));
     }
@@ -6470,7 +6867,7 @@ pub fn smp_user_self_test(state: &crate::arch::paging::PagingState) -> SmpUserRe
     result.exit_a = USER_TASK_EXIT[slot_a].load(Ordering::Acquire);
     result.exit_b = USER_TASK_EXIT[slot_b].load(Ordering::Acquire);
     {
-        let scheduler = unsafe { &*SCHEDULER.0.get() };
+        let scheduler = table_ref();
         let (a, b) = (&scheduler.tasks[slot_a], &scheduler.tasks[slot_b]);
         result.cpu_a = a.last_cpu as usize;
         result.cpu_b = b.last_cpu as usize;
@@ -6591,8 +6988,7 @@ pub fn smp_programs_self_test(
                 dumps += 1;
                 next_dump += 20_000_000_000;
                 crate::serial::format(format_args!(
-                    "AEROS_WAIT exit={:#x} ticking={ticking} lapic_ticks={}
-",
+                    "AEROS_WAIT exit={:#x} ticking={ticking} lapic_ticks={}\n",
                     USER_TASK_EXIT[slot].load(Ordering::Acquire),
                     arch::interrupts::local_timer_ticks()
                 ));
@@ -6631,10 +7027,9 @@ pub fn smp_programs_self_test(
 /// making progress.
 #[cfg(feature = "boot-test")]
 fn debug_dump() {
-    let scheduler = unsafe { &*SCHEDULER.0.get() };
+    let scheduler = table_ref();
     crate::serial::format(format_args!(
-        "AEROS_DUMP current={} idle_mask={:#x} lock_held_by_me={} lock={:?}
-",
+        "AEROS_DUMP current={} idle_mask={:#x} lock_held_by_me={} lock={:?}\n",
         scheduler.current,
         IDLE_MASK.load(Ordering::Acquire),
         crate::kernel_lock::held_by_me(),
@@ -6642,8 +7037,7 @@ fn debug_dump() {
     ));
     for cpu in 0..MAX_PROCESSORS.min(4) {
         crate::serial::format(format_args!(
-            "AEROS_DUMP cpu={} in_user={} flush={} task={:#x} cr3={:#x}
-",
+            "AEROS_DUMP cpu={} in_user={} flush={} task={:#x} cr3={:#x}\n",
             cpu,
             IN_USER[cpu].load(Ordering::Acquire),
             FLUSH_PENDING[cpu].load(Ordering::Acquire),
@@ -6654,8 +7048,7 @@ fn debug_dump() {
     for (index, task) in scheduler.tasks.iter().enumerate() {
         if task.state != TaskState::Empty {
             crate::serial::format(format_args!(
-                "AEROS_DUMP slot={} id={} tgid={} state={} kill={} cpu={}
-",
+                "AEROS_DUMP slot={} id={} tgid={} state={} kill={} cpu={}\n",
                 index, task.id, task.tgid, task.state as u8, task.kill_pending, task.last_cpu
             ));
         }
@@ -6720,6 +7113,9 @@ pub fn smp_threads_self_test(
     result
 }
 
+/// # Safety
+/// Only ever entered through `switch_context` onto a stack `spawn` laid out,
+/// with the task's entry point in r12.
 #[unsafe(naked)]
 unsafe extern "C" fn task_entry_trampoline() -> ! {
     naked_asm!(
@@ -6733,6 +7129,12 @@ unsafe extern "C" fn task_entry_trampoline() -> ! {
     )
 }
 
+/// Saves the callee-saved registers on this stack, stores its pointer in
+/// `old_rsp` and resumes the stack at `new_rsp`.
+///
+/// # Safety
+/// Interrupts off; `old_rsp` writable; `new_rsp` a stack saved by this
+/// function or laid out by `spawn`.
 #[unsafe(naked)]
 unsafe extern "C" fn switch_context(old_rsp: *mut u64, new_rsp: u64) {
     naked_asm!(

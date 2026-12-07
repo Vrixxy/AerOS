@@ -5,7 +5,9 @@
 
 use super::*;
 
-const BUNDLES: usize = 16;
+const BUNDLES: usize = 64;
+/// Bundles one process may have waiting, so it can't take them all.
+const PER_PROCESS: usize = 8;
 /// The most descriptors one message carries (Linux allows 253).
 const PER_MESSAGE: usize = 16;
 const SOL_SOCKET: u32 = 1;
@@ -20,6 +22,8 @@ pub(super) struct Bundle {
     to_end_b: bool,
     fds: [ProcessFd; PER_MESSAGE],
     count: usize,
+    /// The sending process.
+    owner: u64,
 }
 
 impl Bundle {
@@ -29,6 +33,7 @@ impl Bundle {
         to_end_b: false,
         fds: [ProcessFd::EMPTY; PER_MESSAGE],
         count: 0,
+        owner: 0,
     };
 }
 
@@ -52,6 +57,7 @@ pub(super) fn collect(process_fd: &ProcessFd, control: u64, length: u64) -> Resu
         used: true,
         pair: process_fd.handle,
         to_end_b: !process_fd.unix_end_b,
+        owner: crate::scheduler::current_task_pid_for_linux().unwrap_or(0),
         ..Bundle::EMPTY
     };
     let length = length.min(4096);
@@ -91,7 +97,12 @@ pub(super) fn collect(process_fd: &ProcessFd, control: u64, length: u64) -> Resu
         }
         offset += message_length.next_multiple_of(8);
     }
-    if !IN_FLIGHT.lock().iter().any(|slot| !slot.used) {
+    let slots = IN_FLIGHT.lock();
+    let mine = slots
+        .iter()
+        .filter(|slot| slot.used && slot.owner == bundle.owner)
+        .count();
+    if mine >= PER_PROCESS || !slots.iter().any(|slot| !slot.used) {
         return Err(109);
     }
     Ok(bundle)

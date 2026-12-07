@@ -48,6 +48,8 @@ struct Queue {
     key: i32,
     sequence: u64,
     mode: u16,
+    /// Made by an elevated program (see `reachable`).
+    privileged: bool,
     count: usize,
     messages: [Message; QUEUE_MESSAGES],
 }
@@ -58,6 +60,7 @@ impl Queue {
         key: 0,
         sequence: 0,
         mode: 0,
+        privileged: false,
         count: 0,
         messages: [Message::EMPTY; QUEUE_MESSAGES],
     };
@@ -69,6 +72,7 @@ struct SemaphoreSet {
     key: i32,
     sequence: u64,
     mode: u16,
+    privileged: bool,
     count: usize,
     values: [i32; SEMAPHORES],
 }
@@ -79,6 +83,7 @@ impl SemaphoreSet {
         key: 0,
         sequence: 0,
         mode: 0,
+        privileged: false,
         count: 0,
         values: [0; SEMAPHORES],
     };
@@ -122,7 +127,7 @@ pub(super) fn message_queue_get(key: i32, flags: u64) -> u64 {
         Err(failure) => failure,
         Ok(Some(slot)) => identifier(slot, table[slot].sequence),
         Ok(None) => {
-            let Some(slot) = table.iter().position(|queue| !queue.used) else {
+            let Some(slot) = shared_slot(&table[..], |queue| !queue.used, 1) else {
                 return error(28);
             };
             let sequence = next_sequence();
@@ -131,6 +136,7 @@ pub(super) fn message_queue_get(key: i32, flags: u64) -> u64 {
                 key,
                 sequence,
                 mode: (flags & 0o777) as u16,
+                privileged: super::may_override_file_protection(),
                 ..Queue::EMPTY
             };
             identifier(slot, sequence)
@@ -138,10 +144,18 @@ pub(super) fn message_queue_get(key: i32, flags: u64) -> u64 {
     }
 }
 
+/// Every AerOS program is uid 0, so the mode's owner bits say nothing. What
+/// an elevated program made stays its own: a program that has not elevated
+/// reaches it only if the creator opened it to others (mode `0o006`).
+fn reachable(privileged: bool, mode: u16) -> bool {
+    !privileged || mode & 0o006 == 0o006 || super::may_override_file_protection()
+}
+
 fn queue_slot(table: &[Queue; QUEUES], id: u64) -> Option<usize> {
     let slot = (id % ID_STRIDE) as usize;
     let queue = table.get(slot)?;
-    (queue.used && queue.sequence == id / ID_STRIDE).then_some(slot)
+    (queue.used && queue.sequence == id / ID_STRIDE && reachable(queue.privileged, queue.mode))
+        .then_some(slot)
 }
 
 pub(super) fn message_send(id: u64, kind: i64, data: &[u8], flags: u64) -> Result<(), u64> {
@@ -297,7 +311,7 @@ pub(super) fn semaphore_get(key: i32, count: u64, flags: u64) -> u64 {
             if count == 0 || count > SEMAPHORES as u64 {
                 return error(22);
             }
-            let Some(slot) = table.iter().position(|set| !set.used) else {
+            let Some(slot) = shared_slot(&table[..], |set| !set.used, 1) else {
                 return error(28);
             };
             let sequence = next_sequence();
@@ -306,6 +320,7 @@ pub(super) fn semaphore_get(key: i32, count: u64, flags: u64) -> u64 {
                 key,
                 sequence,
                 mode: (flags & 0o777) as u16,
+                privileged: super::may_override_file_protection(),
                 count: count as usize,
                 ..SemaphoreSet::EMPTY
             };
@@ -317,7 +332,8 @@ pub(super) fn semaphore_get(key: i32, count: u64, flags: u64) -> u64 {
 fn set_slot(table: &[SemaphoreSet; SEMAPHORE_SETS], id: u64) -> Option<usize> {
     let slot = (id % ID_STRIDE) as usize;
     let set = table.get(slot)?;
-    (set.used && set.sequence == id / ID_STRIDE).then_some(slot)
+    (set.used && set.sequence == id / ID_STRIDE && reachable(set.privileged, set.mode))
+        .then_some(slot)
 }
 
 /// One `sembuf`: semaphore number, operation, flags.
@@ -590,6 +606,7 @@ struct Segment {
     key: i32,
     sequence: u64,
     mode: u16,
+    privileged: bool,
     size: usize,
     pages: usize,
     removed: bool,
@@ -602,6 +619,7 @@ impl Segment {
         key: 0,
         sequence: 0,
         mode: 0,
+        privileged: false,
         size: 0,
         pages: 0,
         removed: false,
@@ -636,7 +654,10 @@ fn reap_segments(table: &mut [Segment; SEGMENTS]) {
 fn segment_slot(table: &[Segment; SEGMENTS], id: u64) -> Option<usize> {
     let slot = (id % ID_STRIDE) as usize;
     let segment = table.get(slot)?;
-    (segment.used && segment.sequence == id / ID_STRIDE).then_some(slot)
+    (segment.used
+        && segment.sequence == id / ID_STRIDE
+        && reachable(segment.privileged, segment.mode))
+    .then_some(slot)
 }
 
 pub(super) fn shared_memory_get(key: i32, size: u64, flags: u64) -> u64 {
@@ -658,7 +679,7 @@ pub(super) fn shared_memory_get(key: i32, size: u64, flags: u64) -> u64 {
             if size == 0 || pages > SEGMENT_PAGES {
                 return error(22);
             }
-            let Some(slot) = table.iter().position(|segment| !segment.used) else {
+            let Some(slot) = shared_slot(&table[..], |segment| !segment.used, 1) else {
                 return error(28);
             };
             let mut frames = [0u64; SEGMENT_PAGES];
@@ -680,6 +701,7 @@ pub(super) fn shared_memory_get(key: i32, size: u64, flags: u64) -> u64 {
                 key,
                 sequence,
                 mode: (flags & 0o777) as u16,
+                privileged: super::may_override_file_protection(),
                 size: size as usize,
                 pages,
                 removed: false,
@@ -982,4 +1004,21 @@ pub(super) fn self_test() -> bool {
         && timed
         && removed_set
         && shared_memory_self_test()
+}
+
+/// S16: a queue an elevated program made with mode 0600 is out of reach of
+/// a program that has not elevated, and its creator still uses it.
+#[cfg(feature = "boot-test")]
+pub(super) fn privilege_self_test() -> bool {
+    let id = message_queue_get(0x5eed_0016, IPC_CREAT | 0o600);
+    if id > u32::MAX as u64 {
+        return false;
+    }
+    let saved = super::current_capabilities();
+    super::set_capabilities(crate::capability::Capabilities::UNPRIVILEGED);
+    let refused = message_send(id, 1, b"x", IPC_NOWAIT).is_err();
+    super::set_capabilities(saved);
+    let allowed = message_send(id, 1, b"x", IPC_NOWAIT).is_ok();
+    let removed = message_control(id, IPC_RMID, 0) == 0;
+    refused && allowed && removed
 }

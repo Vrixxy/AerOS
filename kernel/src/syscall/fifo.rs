@@ -25,9 +25,10 @@ pub(super) fn mark(inode: u64) -> bool {
     if nodes.contains(&inode) {
         return true;
     }
-    match nodes.iter_mut().find(|slot| **slot == 0) {
-        Some(slot) => {
-            *slot = inode;
+    // Unelevated programs leave some entries for the others (rule 22).
+    match super::shared_slot(&nodes[..], |slot| *slot == 0, 4) {
+        Some(index) => {
+            nodes[index] = inode;
             true
         }
         None => false,
@@ -66,7 +67,7 @@ pub(super) fn open(inode: u64, read: bool, write: bool, nonblocking: bool, cloex
         {
             Some(slot) => slot,
             None => {
-                let Some(slot) = pipes.iter().position(|pipe| !pipe.used) else {
+                let Some(slot) = user_pipe_slot(&pipes) else {
                     return error(24);
                 };
                 pipes[slot] = Pipe {

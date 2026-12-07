@@ -10,7 +10,7 @@
 //! this existed unless something explicitly calls `add_rule`.
 //!
 //! Deliberately simple: destination protocol (TCP/UDP/any) plus destination
-//! port (or any port), IPv4 only, no stateful connection tracking, no NAT,
+//! port (or any port), IPv4 and IPv6, no stateful connection tracking, no NAT,
 //! no outbound filtering (`transmit` is untouched - a real firewall often
 //! filters both directions, but this kernel's own outbound traffic is
 //! trusted code, not something that needs blocking from itself). A dropped
@@ -77,11 +77,21 @@ pub fn dropped_count() -> u64 {
     DROPPED.load(Ordering::Relaxed)
 }
 
-/// Destination (protocol, port) of an IPv4 TCP/UDP frame - `None` for
-/// anything else (ARP, IPv6, other IP protocols, or a frame too short to
-/// hold a full header), which `blocks()` always lets through: this filter
-/// only ever matches what it can confidently parse, never guesses.
+/// Destination (protocol, port) of an IPv4 or IPv6 TCP/UDP frame - `None`
+/// for anything else (ARP, other IP protocols, IPv6 extension headers, or a
+/// frame too short to hold a full header), which `blocks()` lets through:
+/// this filter only matches what it can confidently parse, never guesses.
 fn parse_destination(packet: &[u8]) -> Option<(Protocol, u16)> {
+    // A rule meant for a port applies over IPv6 too.
+    if packet.get(12..14) == Some(&[0x86, 0xdd]) {
+        let protocol = match *packet.get(20)? {
+            6 => Protocol::Tcp,
+            17 => Protocol::Udp,
+            _ => return None,
+        };
+        let port = packet.get(56..58)?;
+        return Some((protocol, u16::from_be_bytes([port[0], port[1]])));
+    }
     if packet.len() < 34 || packet[12..14] != [0x08, 0x00] {
         return None;
     }
@@ -158,6 +168,13 @@ pub fn self_test() -> FirewallReport {
     let arp = [0u8; 38]; // EtherType 0x0000, matches no IPv4 branch at all
 
     let empty_passes = !blocks(&tcp_80) && !blocks(&udp_80) && !blocks(&arp);
+    // The same TCP port 80 over IPv6.
+    let mut tcp6_80 = [0u8; 58];
+    tcp6_80[12] = 0x86;
+    tcp6_80[13] = 0xdd;
+    tcp6_80[14] = 0x60;
+    tcp6_80[20] = 6;
+    tcp6_80[56..58].copy_from_slice(&80u16.to_be_bytes());
 
     let before_dropped = dropped_count();
     let rule_added = add_rule(Protocol::Tcp, 80);
@@ -165,6 +182,7 @@ pub fn self_test() -> FirewallReport {
     let port_mismatch_passes = !blocks(&tcp_81);
     let protocol_mismatch_passes = !blocks(&udp_80);
     let dropped_counted = dropped_count() == before_dropped + 1;
+    let port_match_blocks = port_match_blocks && blocks(&tcp6_80);
 
     clear_rules();
     let any_port_blocks_all = {

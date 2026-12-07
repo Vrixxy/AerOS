@@ -48,6 +48,8 @@ pub enum Failure {
     NotInstalled,
     NoPrevious,
     Missing,
+    /// An update older than what this machine runs or has run.
+    Older,
     Storage(VfsError),
 }
 
@@ -55,6 +57,7 @@ impl Failure {
     pub fn message(self) -> &'static str {
         match self {
             Self::NoTrustedKeys => "no trusted keys (add one with `pkg trust`)",
+            Self::Older => "this update is older than the system it would replace",
             Self::BadSignature => "signature does not match any trusted key",
             Self::Malformed => "malformed package",
             Self::BadName => "invalid package name or version",

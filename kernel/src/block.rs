@@ -342,8 +342,21 @@ fn pressure_allows_caching() -> bool {
     crate::oom::pressure() == crate::oom::Pressure::Normal
 }
 
+/// Whether `count` sectors from `lba` can be numbered and fit in `bytes`.
+/// Sector numbers can come from a crafted disk's partition table or file
+/// system, so a bad one fails here instead of overflowing further down.
+fn request_valid(lba: u64, count: usize, bytes: usize) -> bool {
+    lba.checked_add(count as u64).is_some()
+        && count
+            .checked_mul(SECTOR)
+            .is_some_and(|needed| needed <= bytes)
+}
+
 /// Reads sectors through the cache; `buffer` holds `count * 512` bytes.
 pub fn read(disk: Disk, lba: u64, count: usize, buffer: &mut [u8]) -> bool {
+    if !request_valid(lba, count, buffer.len()) {
+        return false;
+    }
     if !cacheable(disk) {
         let mut done = 0;
         while done < count {
@@ -444,6 +457,9 @@ fn read_ahead(disk: Disk, number: u64) {
 
 /// Writes sectors through to the device, keeping cached copies current.
 pub fn write(disk: Disk, lba: u64, count: usize, data: &[u8]) -> bool {
+    if !request_valid(lba, count, data.len()) {
+        return false;
+    }
     let mut done = 0;
     while done < count {
         let run = (count - done).min(MAX_RUN);

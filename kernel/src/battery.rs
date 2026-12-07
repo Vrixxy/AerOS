@@ -72,9 +72,11 @@ pub fn level(now: u64) -> Option<Level> {
         for node in &nodes[..count] {
             let battery = acpi_devices::read_battery(aml, *node);
             if let Some(percent) = battery.percent() {
-                let health = (battery.design_capacity != 0 && battery.full_capacity != 0).then(|| {
-                    (battery.full_capacity as u64 * 100 / battery.design_capacity as u64).min(100) as u8
-                });
+                let health =
+                    (battery.design_capacity != 0 && battery.full_capacity != 0).then(|| {
+                        (battery.full_capacity as u64 * 100 / battery.design_capacity as u64)
+                            .min(100) as u8
+                    });
                 let charge_mw = (battery.charging && battery.rate != 0).then(|| {
                     if battery.current_units {
                         (battery.rate as u64 * battery.voltage_mv as u64 / 1000) as u32
@@ -140,4 +142,67 @@ pub fn describe(level: Option<Level>, out: &mut impl Write) {
         ),
         Some(level) => write!(out, "{}%", level.percent),
     };
+}
+
+/// How often the lid is asked when the firmware announces nothing.
+const LID_POLL_NS: u64 = 1_000_000_000;
+
+struct Lid {
+    scanned: bool,
+    node: Option<u16>,
+    read_ns: u64,
+    changes: u32,
+    closed: bool,
+}
+
+static LID: TicketLock<Lid> = TicketLock::new(Lid {
+    scanned: false,
+    node: None,
+    read_ns: 0,
+    changes: u32::MAX,
+    closed: false,
+});
+
+/// Whether the laptop's lid is shut (false on a machine without one).
+pub fn lid_closed(now: u64) -> bool {
+    let changes = crate::acpi_events::device_changes();
+    let (scanned, node) = {
+        let lid = LID.lock();
+        if lid.scanned && lid.node.is_none() {
+            return false;
+        }
+        if lid.changes == changes && now.saturating_sub(lid.read_ns) < LID_POLL_NS {
+            return lid.closed;
+        }
+        (lid.scanned, lid.node)
+    };
+    if !crate::acpi_ns::report().loaded {
+        let mut lid = LID.lock();
+        lid.scanned = true;
+        lid.node = None;
+        return false;
+    }
+    let (node, open) = crate::acpi_ns::with(|aml| {
+        let inventory = if scanned {
+            acpi_devices::Inventory {
+                batteries: [0; MAX_BATTERIES],
+                battery_count: 0,
+                adapters: [0; acpi_devices::MAX_ADAPTERS],
+                adapter_count: 0,
+                lid: node,
+                zones: [0; acpi_devices::MAX_ZONES],
+                zone_count: 0,
+            }
+        } else {
+            acpi_devices::scan(aml)
+        };
+        (inventory.lid, acpi_devices::lid_open(aml, &inventory))
+    });
+    let mut lid = LID.lock();
+    lid.scanned = true;
+    lid.node = node;
+    lid.read_ns = now.max(1);
+    lid.changes = changes;
+    lid.closed = open == Some(false);
+    lid.closed
 }

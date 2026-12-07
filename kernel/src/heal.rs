@@ -26,6 +26,7 @@ const FILES: [&[u8]; 6] = [
     b"INITRD",
 ];
 /// Free space the copies always leave on the boot partition.
+#[cfg_attr(feature = "boot-test", allow(dead_code))]
 const RESERVE: u64 = 32 << 20;
 const DIRECTORY: &[u8] = b"HEAL";
 const MANIFEST: &[u8] = b"HEAL.DAT";
@@ -91,6 +92,7 @@ fn name_of(index: u8) -> &'static str {
     core::str::from_utf8(FILES[index as usize]).unwrap_or("?")
 }
 
+#[cfg_attr(feature = "boot-test", allow(dead_code))]
 fn hash(fs: &mut Fs, node: &mut Node, buffer: &mut [u8]) -> Option<[u8; 32]> {
     let mut sha = Sha256::new();
     let mut offset = 0u64;
@@ -110,11 +112,16 @@ fn mount() -> Option<crate::fatfs::Box64> {
     Fs::mount(disk, start).ok()
 }
 
+#[cfg_attr(feature = "boot-test", allow(dead_code))]
 fn blank_job(image: &[u8; 32], baseline: bool) -> Job {
     Job {
         image: *image,
         baseline,
-        items: [Item { index: 0, size: 0, digest: [0; 32] }; FILES.len()],
+        items: [Item {
+            index: 0,
+            size: 0,
+            digest: [0; 32],
+        }; FILES.len()],
         count: 0,
         at: 0,
         phase: Phase::Start,
@@ -131,6 +138,7 @@ fn blank_job(image: &[u8; 32], baseline: bool) -> Job {
 
 /// Reads and hashes the system files and decides what the desktop loop has
 /// to copy. Runs on a spare processor at boot; writes nothing.
+#[cfg_attr(feature = "boot-test", allow(dead_code))]
 pub fn run(image: &[u8; 32]) {
     let Some(mut volume) = mount() else {
         crate::serial::format(format_args!("AEROS_HEAL failed: mount\n"));
@@ -146,7 +154,11 @@ pub fn run(image: &[u8; 32]) {
     }
     let _ = STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
     let mut buffer = BUFFER.lock();
-    let dir = fs.find(root, DIRECTORY).ok().filter(Node::is_directory).map(|node| node.as_dir());
+    let dir = fs
+        .find(root, DIRECTORY)
+        .ok()
+        .filter(Node::is_directory)
+        .map(|node| node.as_dir());
     let used = dir.map_or(0, |dir| {
         FILES
             .iter()
@@ -181,25 +193,38 @@ pub fn run(image: &[u8; 32]) {
             let mut digest = [0u8; 32];
             digest.copy_from_slice(&entry[9..41]);
             job.checked += 1;
-            let live = fs.find(root, name).ok().and_then(|mut node| hash(fs, &mut node, &mut buffer[..]));
+            let live = fs
+                .find(root, name)
+                .ok()
+                .and_then(|mut node| hash(fs, &mut node, &mut buffer[..]));
             if live == Some(digest) {
                 continue;
             }
-            let backup = fs.find(dir, name).ok().and_then(|mut node| hash(fs, &mut node, &mut buffer[..]));
+            let backup = fs
+                .find(dir, name)
+                .ok()
+                .and_then(|mut node| hash(fs, &mut node, &mut buffer[..]));
             if backup == Some(digest) {
-                job.items[job.count] = Item { index, size: 0, digest };
+                job.items[job.count] = Item {
+                    index,
+                    size: 0,
+                    digest,
+                };
                 job.count += 1;
             } else {
                 job.broken += 1;
                 job.first_broken.get_or_insert(index);
-                crate::serial::format(format_args!("AEROS_HEAL {} damaged, no good copy\n", name_of(index)));
+                crate::serial::format(format_args!(
+                    "AEROS_HEAL {} damaged, no good copy\n",
+                    name_of(index)
+                ));
             }
         }
     } else {
         job = blank_job(image, true);
-        let mut free = fs
-            .info()
-            .map_or(0, |info| info.free_clusters as u64 * info.bytes_per_cluster as u64);
+        let mut free = fs.info().map_or(0, |info| {
+            info.free_clusters as u64 * info.bytes_per_cluster as u64
+        });
         for (index, &name) in FILES.iter().enumerate() {
             let Ok(mut live) = fs.find(root, name) else {
                 continue;
@@ -208,14 +233,23 @@ pub fn run(image: &[u8; 32]) {
                 continue;
             }
             let size = live.size as u64;
-            let old_copy = dir.and_then(|dir| fs.find(dir, name).ok()).map_or(0, |node| node.size as u64);
+            let old_copy = dir
+                .and_then(|dir| fs.find(dir, name).ok())
+                .map_or(0, |node| node.size as u64);
             if free + old_copy < size + RESERVE {
-                crate::serial::format(format_args!("AEROS_HEAL {} no room for a copy\n", name_of(index as u8)));
+                crate::serial::format(format_args!(
+                    "AEROS_HEAL {} no room for a copy\n",
+                    name_of(index as u8)
+                ));
                 continue;
             }
             free = free + old_copy - size;
             if let Some(digest) = hash(fs, &mut live, &mut buffer[..]) {
-                job.items[job.count] = Item { index: index as u8, size, digest };
+                job.items[job.count] = Item {
+                    index: index as u8,
+                    size,
+                    digest,
+                };
                 job.count += 1;
             }
         }
@@ -241,7 +275,10 @@ fn heal_dir(fs: &mut Fs) -> Option<u32> {
     match fs.find(root, DIRECTORY) {
         Ok(node) if node.is_directory() => Some(node.as_dir()),
         Ok(_) => None,
-        Err(_) => fs.create_dir(root, DIRECTORY).ok().map(|node| node.as_dir()),
+        Err(_) => fs
+            .create_dir(root, DIRECTORY)
+            .ok()
+            .map(|node| node.as_dir()),
     }
 }
 
@@ -263,7 +300,11 @@ fn step(fs: &mut Fs, job: &mut Job, buffer: &mut [u8]) -> bool {
                 return false;
             };
             let root = fs.root().as_dir();
-            let (from, to) = if job.baseline { (root, dir) } else { (dir, root) };
+            let (from, to) = if job.baseline {
+                (root, dir)
+            } else {
+                (dir, root)
+            };
             let (Ok(source), Some(target)) = (fs.find(from, name), replace(fs, to, name)) else {
                 next(job);
                 return true;
@@ -282,7 +323,8 @@ fn step(fs: &mut Fs, job: &mut Job, buffer: &mut [u8]) -> bool {
                 job.phase = Phase::Verify;
                 job.offset = 0;
                 job.sha = Some(Sha256::new());
-            } else if matches!(fs.write_at(&mut target, job.offset, &buffer[..read]), Ok(n) if n == read) {
+            } else if matches!(fs.write_at(&mut target, job.offset, &buffer[..read]), Ok(n) if n == read)
+            {
                 job.offset += read as u64;
             } else {
                 next(job);
@@ -302,7 +344,10 @@ fn step(fs: &mut Fs, job: &mut Job, buffer: &mut [u8]) -> bool {
             job.offset += read as u64;
             job.target = Some(target);
             if read == 0 {
-                let good = job.sha.take().is_some_and(|sha| sha.finish() == item.digest);
+                let good = job
+                    .sha
+                    .take()
+                    .is_some_and(|sha| sha.finish() == item.digest);
                 job.done[job.at] = good;
                 crate::serial::format(format_args!(
                     "AEROS_HEAL {} {}\n",
@@ -340,21 +385,31 @@ fn finish(fs: &mut Fs, job: &Job) -> Outcome {
         let written = heal_dir(fs).and_then(|dir| replace(fs, dir, MANIFEST)).is_some_and(|mut node| {
             matches!(fs.write_at(&mut node, 0, &bytes[..length]), Ok(n) if n == length)
         });
-        let bytes_saved = (0..job.count).filter(finished).map(|slot| job.items[slot].size).sum::<u64>();
+        let bytes_saved = (0..job.count)
+            .filter(finished)
+            .map(|slot| job.items[slot].size)
+            .sum::<u64>();
         USED.store(bytes_saved, Ordering::Release);
-        crate::serial::format(format_args!("AEROS_HEAL baseline files={saved} manifest={written}\n"));
+        crate::serial::format(format_args!(
+            "AEROS_HEAL baseline files={saved} manifest={written}\n"
+        ));
         return Outcome::default();
     }
     let repaired = (0..job.count).filter(finished).count() as u8;
-    let first_broken = job
-        .first_broken
-        .or_else(|| (0..job.count).find(|slot| !finished(slot)).map(|slot| job.items[slot].index));
+    let first_broken = job.first_broken.or_else(|| {
+        (0..job.count)
+            .find(|slot| !finished(slot))
+            .map(|slot| job.items[slot].index)
+    });
     crate::serial::format(format_args!(
         "AEROS_HEAL checked={} repaired={repaired} broken={}\n",
         job.checked,
         job.broken as usize + job.count - repaired as usize
     ));
-    Outcome { repaired, first_broken }
+    Outcome {
+        repaired,
+        first_broken,
+    }
 }
 
 /// From the desktop loop: copies a little of whatever the boot check asked
@@ -407,7 +462,10 @@ pub fn tick() {
 
 fn announce(outcome: Outcome) {
     if outcome.repaired > 0 {
-        crate::audit::record("HEAL", format_args!("repaired {} system file(s)", outcome.repaired));
+        crate::audit::record(
+            "HEAL",
+            format_args!("repaired {} system file(s)", outcome.repaired),
+        );
         crate::notify::push(
             1,
             "System files repaired",
@@ -420,7 +478,9 @@ fn announce(outcome: Outcome) {
         let mut body: crate::shell::Text<120> = crate::shell::Text::new();
         let _ = core::fmt::Write::write_fmt(
             &mut body,
-            format_args!("{name} is damaged and so is its safe copy. Run AerOS Setup again to fix it."),
+            format_args!(
+                "{name} is damaged and so is its safe copy. Run AerOS Setup again to fix it."
+            ),
         );
         crate::notify::push(1, "System file damaged", body.as_str());
     }
@@ -439,7 +499,8 @@ pub fn enabled() -> bool {
 
 /// Whether copies are being taken or put back right now.
 pub fn busy() -> bool {
-    JOB.try_lock().is_none_or(|job| job.is_some()) || PLAN.try_lock().is_none_or(|plan| plan.is_some())
+    JOB.try_lock().is_none_or(|job| job.is_some())
+        || PLAN.try_lock().is_none_or(|plan| plan.is_some())
 }
 
 /// Bytes `/HEAL` takes, once the boot check has looked.
@@ -459,10 +520,13 @@ pub fn set_enabled(on: bool) -> bool {
     let fs = volume.get();
     let root = fs.root().as_dir();
     let done = if on {
-        fs.find(root, OFF_FLAG).map_or(true, |node| fs.remove(&node).is_ok())
+        fs.find(root, OFF_FLAG)
+            .map_or(true, |node| fs.remove(&node).is_ok())
     } else {
         let flagged = fs.find(root, OFF_FLAG).is_ok()
-            || fs.create_file(root, OFF_FLAG).is_ok_and(|mut node| fs.write_at(&mut node, 0, b"off\r\n").is_ok());
+            || fs
+                .create_file(root, OFF_FLAG)
+                .is_ok_and(|mut node| fs.write_at(&mut node, 0, b"off\r\n").is_ok());
         if let Ok(heal) = fs.find(root, DIRECTORY)
             && heal.is_directory()
         {
@@ -487,7 +551,10 @@ pub fn set_enabled(on: bool) -> bool {
         if !on {
             USED.store(0, Ordering::Release);
         }
-        crate::audit::record("HEAL", format_args!("self-heal turned {}", if on { "on" } else { "off" }));
+        crate::audit::record(
+            "HEAL",
+            format_args!("self-heal turned {}", if on { "on" } else { "off" }),
+        );
     }
     done
 }

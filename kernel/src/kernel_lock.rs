@@ -124,8 +124,7 @@ fn lock_unconditionally(cpu: usize) {
             #[cfg(feature = "boot-test")]
             if spins == 400_000_000 {
                 crate::serial::format(format_args!(
-                    "AEROS_LOCK_STUCK cpu={} ticket={} serving={} owner={}
-",
+                    "AEROS_LOCK_STUCK cpu={} ticket={} serving={} owner={}\n",
                     cpu,
                     ticket,
                     LOCK.serving.load(Ordering::Acquire),

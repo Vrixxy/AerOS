@@ -133,6 +133,8 @@ $virtioSignature = [System.Text.Encoding]::ASCII.GetBytes("AEROS-VIRTIO-BLK")
 # A swap area from sector 4096: the first page carries the swap signature.
 $swapSignature = [System.Text.Encoding]::ASCII.GetBytes("SWAPSPACE2")
 [Array]::Copy($swapSignature, 0, $virtioBytes, 4096 * 512 + 4086, $swapSignature.Length)
+$swapLabel = [System.Text.Encoding]::ASCII.GetBytes("aeros-swap")
+[Array]::Copy($swapLabel, 0, $virtioBytes, 4096 * 512 + 1052, $swapLabel.Length)
 # The TLS test roots: a 32-bit length then the DER, four sectors each.
 foreach ($rootDisk in @(@{ File = "TLSRSA.DER"; Sector = 100 }, @{ File = "TLSEC.DER"; Sector = 108 })) {
     $der = [System.IO.File]::ReadAllBytes((Join-Path $tlsDir $rootDisk.File))
@@ -453,6 +455,15 @@ if ($output -notmatch "AEROS_COMPAT guest=debian13-amd64 vmx=(true|false) svm=(t
 if ($output -notmatch "AEROS_SVM svm_supported=true npt_supported=true svm_enabled=true locked_off=false guest_ram_bytes=33554432 .* halted=true console_len=10 console_ok=true high_marker=0xcafef00d guest_marker=0xae052d05 verified=true") {
     throw "AerOS hardware-virtualization guest run failed`n$output"
 }
+if ($output -notmatch "AEROS_VM_CPUID x2apic=true hypervisor=true hidden=true clock=true verified=true") {
+    throw "AerOS Linux guest CPUID would hide its x2APIC (no second CPU, no timer)`n$output"
+}
+if ($output -notmatch "AEROS_VM_START_FALLBACK plan=true parse=true verified=true") {
+    throw "AerOS Linux start fallback (two vCPUs after two failed starts) failed`n$output"
+}
+if ($output -notmatch "AEROS_VM_MSR_WRITES denied=true allowed=true reads=true verified=true") {
+    throw "AerOS Linux guest could write MSRs that hold AerOS's own processor state`n$output"
+}
 if ($output -notmatch "AEROS_VM64 guest_ram_bytes=33554432 .* halted=true console_len=10 console_ok=true high_marker=0xcafef00d guest_marker=0xae052d05 verified=true") {
     throw "AerOS long-mode guest run failed`n$output"
 }
@@ -510,7 +521,7 @@ if ($output -notmatch "AEROS_REAP mappings=5 released_pages=[1-9][0-9]* free_bef
 if ($output -notmatch "AEROS_PROCESSES spawned=4 reaped=4 highest_pid=4 ready=0 running=0 zombies=0 generations=true init_exit=73 compiled_exit=74 std_exit=75 fault_exit=132 verified=true") {
     throw "AerOS process table validation failed`n$output"
 }
-if ($output -notmatch "AEROS_TMPFS path=/tmp nodes=[0-9]+ directories=$directories files=[0-9]+ mutable_files=1 mutable_bytes=6 handles=0 verified=true") {
+if ($output -notmatch "AEROS_TMPFS path=/tmp nodes=[0-9]+ directories=$directories files=[0-9]+ mutable_files=2 mutable_bytes=10 handles=0 verified=true") {
     throw "AerOS writable tmpfs validation failed`n$output"
 }
 if ($output -notmatch "AEROS_SYSCALL .* calls=161 bootstrap=2 linux=159 exits=4 unknown=0 opens=13 reads=12 writes=10 closes=17 io_bytes=264 clocks=1 random_calls=1 random_bytes=32 compat_calls=73 memory_calls=16 mmaps=6 file_mmaps=1 mprotects=2 munmaps=4 metadata=9 seeks=2 paths=12 resources=1 rseq=1 futex=1 fd_calls=10 dup_calls=4 last_fd=3 signals=12 runtime=8 directories=1 sockets=4 datagrams=2 network_bytes=[3-9][0-9]+ vectored=2 positional=1 access=1 statx=1 wall_clock=2 sleeps=2 chdir=1 relative_paths=5 polls=1 creates=2 renames=2 removes=5 syncs=2 truncates=1 chmods=1 verified=true") {
@@ -708,6 +719,54 @@ if ($output -notmatch "AEROS_HOME present=true formatted=true fat32=false cluste
 if ($output -notmatch "AEROS_HOME_VFS tree=true file_io=true listing=true rename_paths=true cross_mount=true read_only=true remount=true verified=true") {
     throw "AerOS home volume VFS validation failed`n$output"
 }
+if ($output -notmatch "AEROS_OPEN_FILES shared=true detached=true renamed=true consistent=true verified=true") {
+    throw "AerOS open-file consistency validation failed`n$output"
+}
+if ($output -notmatch "AEROS_NOTES_SAVE whole=true refused=true verified=true") {
+    throw "AerOS Notes save validation failed`n$output"
+}
+if ($output -notmatch "AEROS_LINUXSH_QUOTE verified=true") {
+    throw "AerOS Linux shell quoting validation failed`n$output"
+}
+if ($output -notmatch "AEROS_NTP_STEPS slowest_us=[0-9]+ ended=true verified=true") {
+    throw "AerOS background clock-sync validation failed`n$output"
+}
+if ($output -notmatch "AEROS_NTP_BOUNDS verified=true") {
+    throw "AerOS clock-sync bounds validation failed`n$output"
+}
+if ($output -notmatch "AEROS_HARDEN reserved=true data_default=true scope=true locks=true lock_moves=true proc_backing=true program_links=true removable_home=true verified=true") {
+    throw "AerOS file-protection hardening validation failed`n$output"
+}
+if ($output -notmatch "AEROS_AML_WAITS sleep_ms=[0-9]+ loop_ms=[0-9]+ verified=true") {
+    throw "AerOS firmware wait limit validation failed`n$output"
+}
+if ($output -notmatch "AEROS_SCHED_ACCESS bad=0 verified=true") {
+    throw "AerOS scheduler table was used with interrupts on or from a processor without the kernel lock`n$output"
+}
+if ($output -notmatch "AEROS_VM_PORT_WINDOW verified=true") {
+    throw "AerOS hypervisor device port window validation failed`n$output"
+}
+if ($output -notmatch "AEROS_MOVE_ACROSS verified=true") {
+    throw "AerOS cross-volume move validation failed (the copy must match before the original is removed)`n$output"
+}
+if ($output -notmatch "AEROS_STORAGE_RESERVE files=[1-9][0-9]* verified=true") {
+    throw "AerOS file-table reserve validation failed (a program filling /tmp must leave room for the system)`n$output"
+}
+if ($output -notmatch "AEROS_HEAP_FLOOR file_mib=[1-9][0-9]* verified=true") {
+    throw "AerOS kernel heap floor validation failed (a /tmp file must not take the heap the kernel needs)`n$output"
+}
+if ($output -notmatch "AEROS_LESC verified=true") {
+    throw "AerOS Bluetooth Secure Connections key functions validation failed`n$output"
+}
+if ($output -notmatch "AEROS_CRC32 verified=true") {
+    throw "AerOS CRC-32 validation failed`n$output"
+}
+if ($output -notmatch "AEROS_SHARED_TABLES pipes=[0-9]+ verified=true") {
+    throw "AerOS shared-table reserve validation failed`n$output"
+}
+if ($output -notmatch "AEROS_HANDLE_QUOTA first=24 second=24 programs=[0-9]+ kernel=8 verified=true") {
+    throw "AerOS open-file quota validation failed`n$output"
+}
 if ($output -notmatch "AEROS_HDA present=true .* path_found=true bytes_played=[1-9][0-9]* verified=true") {
     throw "AerOS Intel HDA audio driver validation failed`n$output"
 }
@@ -734,6 +793,57 @@ if ($output -notmatch "AEROS_PWRITE created=true verified=true") {
 }
 if ($output -notmatch "AEROS_PIPE verified=true") {
     throw "AerOS pipe validation failed`n$output"
+}
+if ($output -notmatch "AEROS_IPV6_ROUTER_PINNED pinned=true routed=true no_stranger=true refreshed=true verified=true") {
+    throw "AerOS lets another host on the network take over the IPv6 router or DNS server`n$output"
+}
+if ($output -notmatch "AEROS_GUEST_ROUTE syn_dropped=true replies=true own_port=true tiny_dropped=true fragments_follow=true verified=true") {
+    throw "AerOS lets the network open connections to Linux programs, or loses their fragmented replies`n$output"
+}
+if ($output -notmatch "AEROS_AML_BITS find_set_left_32bit=true verified=true") {
+    throw "AerOS ACPI interpreter FindSetLeftBit on 32-bit tables failed`n$output"
+}
+if ($output -notmatch "AEROS_AML_FUZZ tables=300 methods=\d+ ms=\d+ nesting_refused=true nesting_stack=\d+ calls_12=true calls_stack=\d+ budget=\d+ verified=true") {
+    throw "AerOS firmware (AML) interpreter fuzz round failed or a deeply nested table was not refused`n$output"
+}
+if ($output -notmatch "AEROS_AML_STACK deepest=\d+ budget=\d+ verified=true") {
+    throw "AerOS firmware methods use more than half the interpreter stack budget`n$output"
+}
+if ($output -notmatch "AEROS_WPA_FUZZ handshake=true forgeries_refused=true verified=true") {
+    throw "AerOS Wi-Fi handshake did not complete with a simulated access point, or accepted a damaged message`n$output"
+}
+if ($output -notmatch "AEROS_JPEG_CRAFTED verified=true") {
+    throw "AerOS JPEG decoder crashes or accepts a crafted picture`n$output"
+}
+if ($output -notmatch "AEROS_AV_IMPORT long_needle_refused=true bad_text_skipped=true oversize_refused=true verified=true") {
+    throw "AerOS antivirus signature import cuts rules or files instead of refusing them`n$output"
+}
+if ($output -notmatch "AEROS_TCP_BLIND_RESET kept=true challenged=true exact_closes=true verified=true") {
+    throw "AerOS TCP closes a connection on a reset that only lands in the window`n$output"
+}
+if ($output -notmatch "AEROS_TCP_PORTS verified=true") {
+    throw "AerOS TCP hands out predictable ports or starting sequence numbers`n$output"
+}
+if ($output -notmatch "AEROS_FUTEX_SHARE waits=128 verified=true") {
+    throw "AerOS lets one program fill the futex table every program shares`n$output"
+}
+if ($output -notmatch "AEROS_PTY_SHARE taken=\d+ verified=true") {
+    throw "AerOS lets one program take every terminal`n$output"
+}
+if ($output -notmatch "AEROS_E1000_BAD_FRAME verified=true") {
+    throw "AerOS network driver stops at a bad frame instead of skipping it`n$output"
+}
+if ($output -notmatch "AEROS_DHCP_SERVER verified=true") {
+    throw "AerOS DHCP must take the ACK only from the server that offered`n$output"
+}
+if ($output -notmatch "AEROS_DHCP_RENEW_PINNED verified=true") {
+    throw "AerOS DHCP renewal must keep the router address from the first join`n$output"
+}
+if ($output -notmatch "AEROS_NEIGHBORS verified=true") {
+    throw "AerOS neighbor-table validation failed (a LAN frame must not redirect an internet address)`n$output"
+}
+if ($output -notmatch "AEROS_TCP_SYN_FLOOD half_open=[1-9][0-9]* verified=true") {
+    throw "AerOS TCP SYN flood validation failed (forged SYNs must leave sockets to connect out with)`n$output"
 }
 if ($output -notmatch "AEROS_TCP_ENGINE clean=true lossy=true burst_loss=true slow_reader=true refused=true unreachable=true hostile=true sack_receiver=true sack_recovery=true nagle=true retransmits=[1-9][0-9]* fast_retransmits=[1-9][0-9]* peak_cwnd=[0-9]+ verified=true") {
     throw "AerOS TCP engine validation failed`n$output"
@@ -871,7 +981,7 @@ if ($output -notmatch "AEROS_PREEMPT source=lapic ticks=([8-9]|[1-9][0-9]+) work
 if ($output -notmatch "AEROS_CONCURRENT_USER exit_a=77 exit_b=88 switches=[1-9][0-9]* reaped=2 verified=true") {
     throw "AerOS concurrent user-task scheduling validation failed`n$output"
 }
-if ($output -notmatch "AEROS_TASK_EXHAUSTION spawned=[1-9][0-9]* exhausted_cleanly=true reaped=[1-9][0-9]* recovered=true verified=true") {
+if ($output -notmatch "AEROS_TASK_EXHAUSTION spawned=[1-9][0-9]* unprivileged=32 reserve=8 exhausted_cleanly=true reaped=[1-9][0-9]* recovered=true verified=true") {
     throw "AerOS task-table exhaustion validation failed`n$output"
 }
 if ($output -notmatch "AEROS_FORK parent_exit=11 child_exit=22 parent_stack=0xaaaaaaaa child_stack=0xbbbbbbbb reaped=2 verified=true") {
@@ -934,6 +1044,30 @@ if ($output -notmatch "AEROS_MOUNTS bound=[0-9]+ same_file=true listing=true ren
 }
 if ($output -notmatch "AEROS_HOME_FSCK files=[0-9]+ directories=[0-9]+ orphans=0 damaged=false") {
     throw "AerOS home volume mount-time fsck did not report a clean volume`n$output"
+}
+if ($output -notmatch "AEROS_FAT_SLOTS verified=true") {
+    throw "AerOS refused-filesystem-slot validation failed (a full mount table must be an error, not a crash)`n$output"
+}
+if ($output -notmatch "AEROS_TLS_FUZZ handshakes=[1-9][0-9]* reached_decrypt=true verified=true") {
+    throw "AerOS TLS handshake fuzzing failed`n$output"
+}
+if ($output -notmatch "AEROS_X509_FUZZ certificates=[1-9][0-9]* chains=[1-9][0-9]* real_chain=true only_signed=true verified=true") {
+    throw "AerOS certificate parser fuzzing failed`n$output"
+}
+if ($output -notmatch "AEROS_NINEP_FUZZ messages=[1-9][0-9]* session=true contained=true verified=true") {
+    throw "AerOS 9P file server fuzzing (Linux guest file sharing) failed`n$output"
+}
+if ($output -notmatch "AEROS_DESKTOP_ICONS positions_file=true placed_at_click=true renamed=true drag_kept=true verified=true") {
+    throw "AerOS desktop items (place, rename, drag) failed`n$output"
+}
+if ($output -notmatch "AEROS_FILES_NEW folder_case_kept=true file_stem_replaced=true escape_keeps=true verified=true") {
+    throw "AerOS Files: new folder/file with an in-place name failed`n$output"
+}
+if ($output -notmatch "AEROS_STORE_CACHE_FUZZ round_trip=true survived=true verified=true") {
+    throw "AerOS saved Linux app list parser failed its fuzz round`n$output"
+}
+if ($output -notmatch "AEROS_NINEP_SIGNIN before_sign_in_closed=true after_sign_in_open=true verified=true") {
+    throw "AerOS Linux file share served the home folder before sign-in`n$output"
 }
 if ($output -notmatch "AEROS_FUZZ iterations=[1-9][0-9]* elapsed_ms=[0-9]+ verified=true") {
     throw "AerOS parser fuzzing did not complete`n$output"
@@ -1015,6 +1149,9 @@ if ($output -notmatch "AEROS_MEASURE entries=2 image_measured=true status=no-ref
 }
 if ($output -notmatch "AEROS_MEASURE_TEST entries=2 image_measured=true register_chain=true file_hash=true seal_matches=true tamper_detected=true no_reference=true verified=true") {
     throw "AerOS measured-boot self-test failed`n$output"
+}
+if ($output -notmatch "AEROS_UPDATE_RACE refused=true verified=true") {
+    throw "AerOS update rollback check can be raced (an old signed image swapped around the checks was installed)`n$output"
 }
 if ($output -notmatch "AEROS_UPDATE applied=true previous_kept=true bad_signature_rejected=true tampered_rejected=true untrusted_rejected=true rollback=true crash_cases=[0-9]+ torn=0 verified=true") {
     throw "AerOS signed update test failed`n$output"
@@ -1122,6 +1259,9 @@ if ($output -notmatch "AEROS_WINDOW_ANIMATION mirror=true monotonic=true centere
 }
 if ($output -notmatch "AEROS_TEXT_WRAP verified=true") {
     throw "AerOS browser text-processing validation failed`n$output"
+}
+if ($output -notmatch "AEROS_KEY_QUEUE verified=true") {
+    throw "AerOS keyboard queue validation failed (a prefixed key must be queued whole or not at all)`n$output"
 }
 if ($output -notmatch "AEROS_KEYBOARD controller=true routed=true vector=52 queued=0 dropped=0 verified=true") {
     throw "AerOS PS/2 keyboard validation failed`n$output"

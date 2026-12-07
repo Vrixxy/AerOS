@@ -312,14 +312,14 @@ const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 const MAX_PATH: usize = 256;
 mod aio;
 mod extra;
-mod keys;
-mod mq;
-mod perf;
 mod fdpass;
 mod fifo;
 mod flock;
 mod futex;
 mod inotify;
+mod keys;
+mod mq;
+mod perf;
 mod posixshm;
 mod ptrace;
 mod records;
@@ -487,6 +487,9 @@ static SOCKETS: TicketLock<[UdpSocket; SOCKET_COUNT]> =
     TicketLock::new([UdpSocket::EMPTY; SOCKET_COUNT]);
 
 const PIPE_COUNT: usize = 32;
+/// Pipe slots unelevated programs leave free, so the Terminal can always
+/// capture a program's output.
+const PIPE_RESERVE: usize = 6;
 const PIPE_BUFFER_BYTES: usize = 64 * 1024;
 /// Writes up to this size reach a pipe whole or not at all (POSIX `PIPE_BUF`).
 const PIPE_ATOMIC_BYTES: usize = 4096;
@@ -954,7 +957,7 @@ fn eventfd_write(slot: usize, source: &[u8]) -> Result<usize, u64> {
 fn create_single_fd_pipe(template: Pipe, close_on_exec: bool, writable: bool) -> Result<u64, u64> {
     let slot = {
         let mut pipes = PIPES.lock();
-        let Some(slot) = pipes.iter().position(|pipe| !pipe.used) else {
+        let Some(slot) = user_pipe_slot(&pipes) else {
             return Err(24);
         };
         pipes[slot] = Pipe {
@@ -2363,6 +2366,9 @@ fn fork_snapshot(frame: &LinuxSyscallFrame) -> crate::arch::user::ForkSnapshot {
 }
 
 fn linux_fork(frame: &LinuxSyscallFrame) -> u64 {
+    if !crate::scheduler::user_task_room() {
+        return error(11);
+    }
     let snapshot = fork_snapshot(frame);
     crate::scheduler::fork_current_user_task(&snapshot).unwrap_or_else(|| {
         crate::oom::relieve();
@@ -2396,6 +2402,9 @@ fn clone_task(
 ) -> u64 {
     if flags & CLONE_NAMESPACES != 0 {
         return error(22);
+    }
+    if !crate::scheduler::user_task_room() {
+        return error(11);
     }
     let snapshot = fork_snapshot(frame);
     if flags & CLONE_THREAD != 0 {
@@ -2884,6 +2893,8 @@ pub extern "C" fn aeros_linux_syscall_dispatch(frame: *mut LinuxSyscallFrame) ->
 }
 
 fn syscall_inner(frame: *mut LinuxSyscallFrame) -> u64 {
+    // SAFETY: the entry stub passes the frame it just pushed on this task's
+    // kernel stack; it outlives this call and nothing else refers to it.
     let frame = unsafe { &mut *frame };
     if crate::scheduler::is_traced() {
         return ptrace::traced_syscall(frame);
@@ -4661,7 +4672,7 @@ fn linux_pipe2(fds_address: u64, flags: u64) -> u64 {
     let close_on_exec = flags & O_CLOEXEC != 0;
     let slot = {
         let mut pipes = PIPES.lock();
-        let Some(slot) = pipes.iter().position(|pipe| !pipe.used) else {
+        let Some(slot) = user_pipe_slot(&pipes) else {
             return error(24);
         };
         pipes[slot] = Pipe {
@@ -4791,10 +4802,7 @@ fn create_udp_socket(
     echo: bool,
 ) -> Result<u64, u64> {
     let mut sockets = SOCKETS.lock();
-    let index = sockets
-        .iter()
-        .position(|socket| !socket.open)
-        .ok_or(24u64)?;
+    let index = shared_slot(&sockets[..], |socket| !socket.open, SOCKET_RESERVE).ok_or(24u64)?;
     let binding = if echo {
         crate::udp::bind_echo()?
     } else {
@@ -4943,7 +4951,7 @@ fn linux_socketpair(domain: u64, kind: u64, protocol: u64, fds_address: u64) -> 
         return error(14);
     }
     let mut pairs = UNIX_PAIRS.lock();
-    let Some(slot) = pairs.iter().position(|pair| !pair.used) else {
+    let Some(slot) = shared_slot(&pairs[..], |pair| !pair.used, UNIX_PAIR_RESERVE) else {
         return error(24);
     };
     let creator = current_process_id() as u32;
@@ -5064,7 +5072,8 @@ fn unix_bind_apply(fd_index: usize, name: &[u8]) -> u64 {
     {
         return error(98);
     }
-    let Some(slot) = listeners.iter().position(|listener| !listener.used) else {
+    let Some(slot) = shared_slot(&listeners[..], |listener| !listener.used, LISTENER_RESERVE)
+    else {
         return error(24);
     };
     let mut stored_name = [0u8; UNIX_NAME_CAP];
@@ -5128,7 +5137,7 @@ fn unix_connect_apply(fd_index: usize, name: &[u8]) -> u64 {
         return error(111);
     };
     let mut pairs = UNIX_PAIRS.lock();
-    let Some(pair_slot) = pairs.iter().position(|pair| !pair.used) else {
+    let Some(pair_slot) = shared_slot(&pairs[..], |pair| !pair.used, UNIX_PAIR_RESERVE) else {
         return error(24);
     };
     pairs[pair_slot] = UnixPair {
@@ -5574,8 +5583,165 @@ fn has_capability(capability: u32) -> bool {
     current_capabilities().has(capability)
 }
 
+/// Whether a program with these capabilities is past the per-user task cap
+/// (Linux lets CAP_SYS_RESOURCE and CAP_SYS_ADMIN past RLIMIT_NPROC).
+pub(crate) fn capabilities_unlimited(capabilities: crate::capability::Capabilities) -> bool {
+    capabilities.has(crate::capability::CAP_SYS_RESOURCE)
+        || capabilities.has(crate::capability::CAP_SYS_ADMIN)
+}
+
+pub(crate) fn state_unlimited(state: &ProcessState) -> bool {
+    capabilities_unlimited(state.capabilities)
+}
+
+pub(crate) fn caller_unlimited() -> bool {
+    capabilities_unlimited(current_capabilities())
+}
+
+/// Runs `body` with the capabilities of a program that hasn't elevated, then
+/// puts the caller's back (boot-test checks of the per-program limits).
+#[cfg(feature = "boot-test")]
+pub(crate) fn as_unelevated<R>(body: impl FnOnce() -> R) -> R {
+    let saved = current_capabilities();
+    set_capabilities(crate::capability::Capabilities::UNPRIVILEGED);
+    let result = body();
+    set_capabilities(saved);
+    result
+}
+
+/// Whether the running program may take a slot of a table every program
+/// shares, with `free` slots left: unelevated programs leave `reserve` of
+/// them for the system and elevated programs.
+pub(crate) fn may_take_shared(free: usize, reserve: usize) -> bool {
+    free > reserve || caller_unlimited()
+}
+
+/// B8: unelevated programs leave the pipe reserve free and hold at most
+/// their share of record locks; elevated ones may go further. Returns
+/// (pipes an unelevated program got, verified).
+#[cfg(feature = "boot-test")]
+pub(crate) fn shared_tables_self_test() -> (usize, bool) {
+    let saved = current_capabilities();
+    let mut pipes = PIPES.lock();
+    let free = pipes.iter().filter(|pipe| !pipe.used).count();
+    let mut taken = [0usize; PIPE_COUNT];
+    let mut count = 0;
+    set_capabilities(crate::capability::Capabilities::UNPRIVILEGED);
+    while let Some(slot) = user_pipe_slot(&pipes) {
+        pipes[slot].used = true;
+        taken[count] = slot;
+        count += 1;
+    }
+    let records_capped = records::share_self_test(false);
+    drop(pipes);
+    let epoll_capped = epoll_share(false);
+    let pipes = PIPES.lock();
+    set_capabilities(saved);
+    let elevated = user_pipe_slot(&pipes).is_some() && records::share_self_test(true);
+    drop(pipes);
+    let elevated = elevated && epoll_share(true);
+    let mut pipes = PIPES.lock();
+    for slot in &taken[..count] {
+        pipes[*slot] = Pipe::EMPTY;
+    }
+    let restored = pipes.iter().filter(|pipe| !pipe.used).count() == free;
+    drop(pipes);
+    (
+        count,
+        count + PIPE_RESERVE == free
+            && records_capped
+            && epoll_capped
+            && elevated
+            && restored
+            && current_capabilities() == saved,
+    )
+}
+
+#[cfg(feature = "boot-test")]
+pub fn futex_share_self_test() -> (usize, bool) {
+    futex::share_self_test()
+}
+
+#[cfg(feature = "boot-test")]
+pub fn pty_share_self_test() -> (usize, bool) {
+    tty::pty_share_self_test()
+}
+
+/// Slots unelevated programs leave free in the shared socket and epoll
+/// tables (B8, rule 22), so one program can't use them all up.
+const SOCKET_RESERVE: usize = 4;
+const UNIX_PAIR_RESERVE: usize = 4;
+const LISTENER_RESERVE: usize = 4;
+const EPOLL_RESERVE: usize = 4;
+
+/// The first slot of a table every program shares that `free` accepts, if
+/// the running program may take one (`may_take_shared` with `reserve`).
+pub(crate) fn shared_slot<T>(
+    table: &[T],
+    free: impl Fn(&T) -> bool,
+    reserve: usize,
+) -> Option<usize> {
+    let count = table.iter().filter(|entry| free(entry)).count();
+    if !may_take_shared(count, reserve) {
+        return None;
+    }
+    table.iter().position(free)
+}
+
+/// Creates epoll instances until refused, then closes them. Unelevated
+/// (`elevated` false): refused with exactly `EPOLL_RESERVE` left. Elevated:
+/// at least one more than that was taken.
+#[cfg(feature = "boot-test")]
+fn epoll_share(elevated: bool) -> bool {
+    // The boot test counts the calls `/bin/init` makes; these aren't its.
+    let counted = (
+        CLOSES.load(Ordering::Relaxed),
+        COMPAT_CALLS.load(Ordering::Relaxed),
+    );
+    let before = EPOLL_INSTANCES
+        .lock()
+        .iter()
+        .filter(|instance| !instance.used)
+        .count();
+    let mut opened = [0u64; EPOLL_INSTANCE_COUNT];
+    let mut count = 0;
+    while count < opened.len() {
+        let result = linux_epoll_create1(0);
+        if result > u64::MAX - 4096 {
+            break;
+        }
+        opened[count] = result;
+        count += 1;
+    }
+    let left = EPOLL_INSTANCES
+        .lock()
+        .iter()
+        .filter(|instance| !instance.used)
+        .count();
+    for descriptor in &opened[..count] {
+        let _ = linux_close(*descriptor);
+    }
+    CLOSES.store(counted.0, Ordering::Relaxed);
+    COMPAT_CALLS.store(counted.1, Ordering::Relaxed);
+    if elevated {
+        before > EPOLL_RESERVE && count > before - EPOLL_RESERVE
+    } else {
+        before > EPOLL_RESERVE && left == EPOLL_RESERVE && count == before - EPOLL_RESERVE
+    }
+}
+
+/// A free pipe slot for the running program (`may_take_shared`).
+fn user_pipe_slot(pipes: &PipeTable) -> Option<usize> {
+    let free = pipes.iter().filter(|pipe| !pipe.used).count();
+    if !may_take_shared(free, PIPE_RESERVE) {
+        return None;
+    }
+    pipes.iter().position(|pipe| !pipe.used)
+}
+
 /// Drops capabilities for the duration of a call and checks that each
 /// gated operation then refuses with EPERM and succeeds again afterwards.
+#[cfg(feature = "boot-test")]
 pub(crate) fn capability_enforcement_self_test() -> bool {
     use crate::capability::{
         ALL, CAP_CHOWN, CAP_NET_BIND_SERVICE, CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_NICE,
@@ -5630,7 +5796,14 @@ pub(crate) fn capability_enforcement_self_test() -> bool {
 
     set_capabilities(crate::capability::Capabilities::UNPRIVILEGED);
     let account = || vfs::open_file("/data/ACCOUNT.DAT", true, false, false, 0o600, true);
-    let files_refused = account() == Err(vfs::VfsError::PermissionDenied)
+    set_capabilities(saved);
+    let ipc_private = sysv::privilege_self_test();
+    set_capabilities(crate::capability::Capabilities::UNPRIVILEGED);
+    // S18, S20: no kernel log and no low ports without elevating.
+    let files_refused = ipc_private
+        && linux_syslog(3, 0, 16) == error(1)
+        && !bind_port_allowed(80)
+        && account() == Err(vfs::VfsError::PermissionDenied)
         && vfs::create_directory("/data/QUAR/PROBE", 0o700).is_err()
         && vfs::open_file("/data/AVSIG.DAT", true, false, true, 0o644, true)
             == Err(vfs::VfsError::PermissionDenied)
@@ -7365,7 +7538,7 @@ fn linux_epoll_create1(flags: u64) -> u64 {
         return error(22);
     }
     let mut instances = EPOLL_INSTANCES.lock();
-    let Some(index) = instances.iter().position(|instance| !instance.used) else {
+    let Some(index) = shared_slot(&instances[..], |instance| !instance.used, EPOLL_RESERVE) else {
         return error(24);
     };
     instances[index] = EpollInstance {
@@ -8206,6 +8379,9 @@ fn linux_writev(descriptor: u64, vectors: u64, count: u64) -> u64 {
     {
         return error(9);
     }
+    if process_fd.standard == DEVICE_FULL {
+        return error(28);
+    }
     let Ok(count) = usize::try_from(count) else {
         return error(22);
     };
@@ -8774,8 +8950,13 @@ fn linux_ioctl(descriptor: u64, request: u64, address: u64) -> u64 {
     }
     #[cfg(feature = "linux-drivers")]
     if process_fd.standard == DEVICE_DRM {
-        let result = crate::linux::drm_ioctl((process_fd.handle & 0xffff) as i32, request as u32, address);
-        return if result < 0 { error((-result) as u64) } else { result as u64 };
+        let result =
+            crate::linux::drm_ioctl((process_fd.handle & 0xffff) as i32, request as u32, address);
+        return if result < 0 {
+            error((-result) as u64)
+        } else {
+            result as u64
+        };
     }
     if let Some(result) = tty::ioctl(&process_fd, request, address) {
         return result;
@@ -10922,6 +11103,7 @@ fn linux_prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64) -> u
 /// then restores the original limit and confirms the identical allocation
 /// now succeeds - proving this isn't a one-way ratchet that breaks fd
 /// allocation for the rest of boot.
+#[cfg(feature = "boot-test")]
 pub(crate) fn rlimit_nofile_self_test() -> bool {
     let original = LIMITS.lock()[RLIMIT_NOFILE];
     LIMITS.lock()[RLIMIT_NOFILE][0] = 3;
@@ -11892,6 +12074,13 @@ fn linux_getdents(descriptor: u64, address: u64, capacity: u64) -> u64 {
 fn linux_syslog(action: u64, address: u64, length: u64) -> u64 {
     match action {
         0 | 1 | 5 | 6 | 7 | 8 => 0,
+        // The log holds the Linux console, network and device details.
+        2..=4
+            if !has_capability(crate::capability::CAP_SYSLOG)
+                && !has_capability(crate::capability::CAP_SYS_ADMIN) =>
+        {
+            error(1)
+        }
         2..=4 => {
             let Ok(length) = usize::try_from(length) else {
                 return error(22);
@@ -12449,6 +12638,11 @@ fn linux_openat(directory: u64, path_address: u64, flags: u64, mode: u64) -> u64
         };
     }
     if let Some(minor) = drm_minor(path) {
+        // The primary node sets modes and owns the screen: a program could
+        // draw a fake sign-in over it. Programs get the render node.
+        if minor < 128 && !has_capability(crate::capability::CAP_SYS_ADMIN) {
+            return error(13);
+        }
         #[cfg(feature = "linux-drivers")]
         {
             let handle = crate::linux::drm_open(minor);
@@ -12612,14 +12806,22 @@ const DEVICE_PTMX: u8 = 8;
 /// lib/drm_bridge.c, in the low 16 bits, the minor above): ioctls go to the
 /// Linux GPU driver.
 const DEVICE_DRM: u8 = 9;
+/// `/dev/full`: reads zeros, every write fails with ENOSPC.
+const DEVICE_FULL: u8 = 10;
 
 /// The DRM minor a `/dev/dri` path names: cardN = N, renderD128+N = 128+N.
 fn drm_minor(path: &str) -> Option<u32> {
     let name = path.strip_prefix("/dev/dri/")?;
     let minor = if let Some(number) = name.strip_prefix("renderD") {
-        number.parse::<u32>().ok().filter(|n| (128..192).contains(n))?
+        number
+            .parse::<u32>()
+            .ok()
+            .filter(|n| (128..192).contains(n))?
     } else {
-        name.strip_prefix("card")?.parse::<u32>().ok().filter(|n| *n < 64)?
+        name.strip_prefix("card")?
+            .parse::<u32>()
+            .ok()
+            .filter(|n| *n < 64)?
     };
     Some(minor)
 }
@@ -12629,7 +12831,8 @@ fn drm_minor(path: &str) -> Option<u32> {
 fn special_device_number(path: &str) -> Option<u64> {
     let terminal = tty::device_number(path);
     #[cfg(feature = "linux-drivers")]
-    let terminal = terminal.or_else(|| drm_minor(path).map(|minor| drm_device_number(minor as u64)));
+    let terminal =
+        terminal.or_else(|| drm_minor(path).map(|minor| drm_device_number(minor as u64)));
     terminal
 }
 
@@ -12657,6 +12860,7 @@ fn device_kind(path: &str) -> Option<u8> {
     match path.strip_prefix("/dev/")? {
         "null" => Some(DEVICE_NULL),
         "zero" => Some(DEVICE_ZERO),
+        "full" => Some(DEVICE_FULL),
         "urandom" | "random" => Some(DEVICE_RANDOM),
         "tty" | "console" | "stdout" | "stderr" => Some(3),
         _ => None,
@@ -12931,6 +13135,9 @@ fn write_to(process_fd: ProcessFd, address: u64, requested: u64) -> u64 {
         || process_fd.standard == 1
     {
         return error(9);
+    }
+    if process_fd.standard == DEVICE_FULL {
+        return error(28);
     }
     if process_fd.unix_socket && unix_keeps_messages(process_fd.handle) {
         return unix_message_write(&process_fd, address, requested);
@@ -13215,7 +13422,7 @@ fn install_unix_socket_fd(handle: u32, end_b: bool, close_on_exec: bool) -> Opti
 fn install_unix_datagram_fd(close_on_exec: bool) -> Option<u64> {
     let slot = {
         let mut pairs = UNIX_PAIRS.lock();
-        let slot = pairs.iter().position(|pair| !pair.used)?;
+        let slot = shared_slot(&pairs[..], |pair| !pair.used, UNIX_PAIR_RESERVE)?;
         pairs[slot] = UnixPair {
             used: true,
             message: true,
@@ -13261,7 +13468,8 @@ fn unix_datagram_bind(inbox: usize, name: &[u8]) -> u64 {
     {
         return error(98);
     }
-    let Some(slot) = listeners.iter().position(|listener| !listener.used) else {
+    let Some(slot) = shared_slot(&listeners[..], |listener| !listener.used, LISTENER_RESERVE)
+    else {
         return error(24);
     };
     let mut stored_name = [0u8; UNIX_NAME_CAP];
@@ -13427,6 +13635,7 @@ pub(crate) fn proc_open_descriptors(visit: &mut dyn FnMut(usize, &str)) {
                 match process_fd.standard {
                     DEVICE_NULL => "/dev/null",
                     DEVICE_ZERO => "/dev/zero",
+                    DEVICE_FULL => "/dev/full",
                     DEVICE_RANDOM => "/dev/urandom",
                     DEVICE_PTMX => "/dev/ptmx",
                     _ => "/dev/console",

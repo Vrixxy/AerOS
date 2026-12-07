@@ -43,6 +43,8 @@ try {
     $features = @()
     if ($BootTest) { $features += "boot-test" }
     if ($LinuxDrivers) { $features += "linux-drivers" }
+    # Extra features for one-off builds, e.g. $env:AEROS_EXTRA_FEATURES = "serial-stamps" to time a boot.
+    if ($env:AEROS_EXTRA_FEATURES) { $features += $env:AEROS_EXTRA_FEATURES -split "," }
     if ($features.Count -gt 0) {
         cargo build --release --target x86_64-unknown-uefi --features ($features -join ",")
     } else {

@@ -44,6 +44,9 @@ struct Slabs {
     caches: [Cache; CLASSES],
 }
 
+// SAFETY: every `Slab` pointer is a 4 KiB heap page this cache took and
+// owns (header first, objects after), linked only on its class's list, and
+// all of it is touched only under the `SLABS` lock.
 unsafe impl Send for Slabs {}
 
 static SLABS: TicketLock<Slabs> = TicketLock::new(Slabs {
@@ -75,10 +78,12 @@ impl Slabs {
         let slab = page.as_ptr().cast::<Slab>();
         let mut head: *mut u8 = core::ptr::null_mut();
         for index in (0..capacity).rev() {
+            // SAFETY: an object slot of the fresh page: `HEADER + index * size` < 4 KiB for `index` < `capacity`.
             let object = unsafe { page.as_ptr().add(HEADER + index * size) };
             unsafe { object.cast::<*mut u8>().write(head) };
             head = object;
         }
+        // SAFETY: a slab of this cache (see the note on `Slabs`).
         unsafe {
             slab.write(Slab {
                 magic: MAGIC,
@@ -98,6 +103,7 @@ impl Slabs {
 
     fn link(&mut self, class: usize, slab: *mut Slab) {
         let cache = &mut self.caches[class];
+        // SAFETY: a slab of this cache (see the note on `Slabs`).
         unsafe {
             (*slab).previous = core::ptr::null_mut();
             (*slab).next = cache.partial;
@@ -110,6 +116,7 @@ impl Slabs {
 
     fn unlink(&mut self, class: usize, slab: *mut Slab) {
         let cache = &mut self.caches[class];
+        // SAFETY: a slab of this cache (see the note on `Slabs`).
         unsafe {
             let previous = (*slab).previous;
             let next = (*slab).next;
@@ -132,6 +139,7 @@ impl Slabs {
             slab = self.new_slab(class)?;
             self.link(class, slab);
         }
+        // SAFETY: a slab of this cache (see the note on `Slabs`).
         let object = unsafe {
             let object = (*slab).free;
             (*slab).free = object.cast::<*mut u8>().read();
@@ -141,6 +149,7 @@ impl Slabs {
             }
             object
         };
+        // SAFETY: the object just taken off this slab's free list, `SIZES[class]` bytes.
         unsafe { core::ptr::write_bytes(object, 0, SIZES[class]) };
         let cache = &mut self.caches[class];
         cache.in_use += 1;
@@ -156,6 +165,7 @@ impl Slabs {
         if offset < HEADER || !(offset - HEADER).is_multiple_of(size) {
             return false;
         }
+        // SAFETY: a slab of this cache (see the note on `Slabs`).
         unsafe {
             if (*slab).magic != MAGIC || (*slab).class != class {
                 return false;
@@ -189,6 +199,7 @@ impl Slabs {
         let mut count = 0;
         let mut slab = self.caches[class].partial;
         while !slab.is_null() {
+            // SAFETY: a slab of this cache (see the note on `Slabs`).
             unsafe {
                 if (*slab).used == 0 {
                     count += 1;
@@ -201,6 +212,7 @@ impl Slabs {
 
     fn drop_slab(&mut self, class: usize, slab: *mut Slab) {
         self.unlink(class, slab);
+        // SAFETY: a slab of this cache (see the note on `Slabs`).
         unsafe { (*slab).magic = 0 };
         if let Some(page) = NonNull::new(slab.cast::<u8>()) {
             HEAP.deallocate(page);
@@ -215,6 +227,7 @@ impl Slabs {
         for class in 0..CLASSES {
             let mut slab = self.caches[class].partial;
             while !slab.is_null() {
+                // SAFETY: a slab of this cache (see the note on `Slabs`).
                 let next = unsafe { (*slab).next };
                 if unsafe { (*slab).used } == 0 {
                     self.drop_slab(class, slab);
@@ -297,6 +310,7 @@ pub fn self_test() -> bool {
             continue;
         };
         ok &= (pointer.as_ptr() as usize).is_multiple_of(align);
+        // SAFETY: an allocation this test just made, `size` bytes.
         unsafe { core::ptr::write_bytes(pointer.as_ptr(), index as u8 | 1, size) };
         *slot = Some((pointer, layout));
     }
@@ -304,6 +318,7 @@ pub fn self_test() -> bool {
         if let Some((pointer, layout)) = slot {
             let expected = index as u8 | 1;
             ok &= (0..layout.size())
+                // SAFETY: an allocation this test just made, `size` bytes.
                 .all(|byte| unsafe { pointer.as_ptr().add(byte).read() } == expected);
         }
     }

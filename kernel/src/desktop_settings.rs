@@ -1,7 +1,15 @@
 use super::*;
 
 pub(super) const PAGES: [&str; 9] = [
-    "Network", "Bluetooth", "Display", "Sound", "Keyboard", "Time", "Power", "Account", "About",
+    "Network",
+    "Bluetooth",
+    "Display",
+    "Sound",
+    "Keyboard",
+    "Time",
+    "Power",
+    "Account",
+    "About",
 ];
 const PAGE_NETWORK: u8 = 0;
 const PAGE_BLUETOOTH: u8 = 1;
@@ -41,7 +49,14 @@ fn design(base: Rect, x: i32, y: i32, width: i32, height: i32) -> Rect {
 
 /// The pages the sidebar lists, in order (Bluetooth is a card on the overview).
 const SIDEBAR: [u8; 8] = [
-    PAGE_NETWORK, PAGE_DISPLAY, PAGE_SOUND, PAGE_KEYBOARD, PAGE_TIME, PAGE_POWER, PAGE_ACCOUNT, PAGE_ABOUT,
+    PAGE_NETWORK,
+    PAGE_DISPLAY,
+    PAGE_SOUND,
+    PAGE_KEYBOARD,
+    PAGE_TIME,
+    PAGE_POWER,
+    PAGE_ACCOUNT,
+    PAGE_ABOUT,
 ];
 
 fn sidebar(base: Rect) -> Rect {
@@ -110,7 +125,12 @@ fn display_track(cell: Rect) -> Rect {
 }
 
 fn glass_swatch(pane: Rect, index: usize) -> Rect {
-    let row = Rect::new(pane.x, pane.y + CELL_PITCH, CELL_WIDTH * 2 + 12, CELL_HEIGHT);
+    let row = Rect::new(
+        pane.x,
+        pane.y + CELL_PITCH,
+        CELL_WIDTH * 2 + 12,
+        CELL_HEIGHT,
+    );
     Rect::new(row.x + 82 + index as i32 * 28, row.y + 7, 20, 20)
 }
 
@@ -188,7 +208,12 @@ fn list_row(pane: Rect, page: u8, slot: usize) -> Rect {
 
 /// Settings > Power: the screen-time daily limit (click to step it).
 fn screen_limit_button(pane: Rect) -> Rect {
-    Rect::new(pane.x + SETTING_ROW.width + 24, pane.y + 168, INFO_BOX.width, SETTING_ROW.height)
+    Rect::new(
+        pane.x + SETTING_ROW.width + 24,
+        pane.y + 168,
+        INFO_BOX.width,
+        SETTING_ROW.height,
+    )
 }
 
 const SCREEN_LIMIT_STEPS: [u64; 6] = [0, 60, 120, 180, 240, 360];
@@ -200,7 +225,12 @@ fn cleanup_row(pane: Rect) -> Rect {
 }
 
 fn cleanup_button(pane: Rect) -> Rect {
-    Rect::new(pane.x + SLIDER_ROW.width + 12, pane.y + 265, 120, SETTING_ROW.height)
+    Rect::new(
+        pane.x + SLIDER_ROW.width + 12,
+        pane.y + 265,
+        120,
+        SETTING_ROW.height,
+    )
 }
 
 /// The folders the cleaner empties: (path, folders inside go too).
@@ -209,7 +239,8 @@ fn cleanup_folders() -> [(&'static str, bool); 2] {
 }
 
 /// (bytes, items) the cleaner would free; refreshed every few seconds.
-static CLEANABLE: crate::sync::TicketLock<(u64, u64, usize)> = crate::sync::TicketLock::new((0, 0, 0));
+static CLEANABLE: crate::sync::TicketLock<(u64, u64, usize)> =
+    crate::sync::TicketLock::new((0, 0, 0));
 
 fn cleanable(now: u64) -> (u64, usize) {
     let mut cache = CLEANABLE.lock();
@@ -220,7 +251,9 @@ fn cleanable(now: u64) -> (u64, usize) {
         for (folder, folders) in cleanup_folders() {
             let (count, _) = list_directory(folder, &mut rows);
             for row in &rows[..count] {
-                if row.name_str() != ".origins" && (folders || (!row.is_dir && !row.name_str().starts_with('.'))) {
+                if row.name_str() != ".origins"
+                    && (folders || (!row.is_dir && !row.name_str().starts_with('.')))
+                {
                     bytes += row.size;
                     items += 1;
                 }
@@ -247,7 +280,9 @@ pub(super) fn clean_up_storage() -> (u64, usize) {
             let mut progress = false;
             for row in &rows[..count] {
                 // Folders and hidden files in /tmp belong to running parts of the system.
-                if row.name_str() == ".origins" || (!folders && (row.is_dir || row.name_str().starts_with('.'))) {
+                if row.name_str() == ".origins"
+                    || (!folders && (row.is_dir || row.name_str().starts_with('.')))
+                {
                     continue;
                 }
                 let mut path: shell::Text<256> = shell::Text::new();
@@ -267,7 +302,9 @@ pub(super) fn clean_up_storage() -> (u64, usize) {
     if list_directory(trash_directory(), &mut probe).0 <= 1 {
         let _ = vfs::remove(trash_origins_path().as_str(), false);
     }
-    crate::serial::format(format_args!("AEROS_CLEANUP items={removed} bytes={freed}\n"));
+    crate::serial::format(format_args!(
+        "AEROS_CLEANUP items={removed} bytes={freed}\n"
+    ));
     (freed, removed)
 }
 
@@ -288,9 +325,17 @@ impl DesktopState {
         let on = !crate::heal::enabled();
         let freed = crate::heal::used_bytes().unwrap_or(0);
         if !crate::heal::set_enabled(on) {
-            crate::notify::push(1, "Self-heal", "Couldn't change the setting. The boot partition may be read-only.");
+            crate::notify::push(
+                1,
+                "Self-heal",
+                "Couldn't change the setting. The boot partition may be read-only.",
+            );
         } else if on {
-            crate::notify::push(1, "Self-heal on", "AerOS will save copies of its system files the next time it starts.");
+            crate::notify::push(
+                1,
+                "Self-heal on",
+                "AerOS will save copies of its system files the next time it starts.",
+            );
         } else {
             let mut body = ClockBuffer56::new();
             let _ = body.write_str("Copies deleted, ");
@@ -324,29 +369,18 @@ fn power_button(pane: Rect, index: usize) -> Rect {
     )
 }
 
-/// Settings > Account: the iPhone clipboard switch, its details and a
-/// button for a fresh pairing code, beside the account box.
-fn phone_toggle(pane: Rect) -> Rect {
-    Rect::new(pane.x + INFO_BOX.width + 12, pane.y, pane.width - INFO_BOX.width - 12, SETTING_ROW.height)
-}
-
-fn phone_info(pane: Rect) -> Rect {
-    let toggle = phone_toggle(pane);
-    Rect::new(toggle.x, toggle.y + below(SETTING_ROW.height), toggle.width, 64)
-}
-
-fn phone_code_button(pane: Rect) -> Rect {
-    let info = phone_info(pane);
-    Rect::new(info.x, info.bottom() + STACK_GAP, 110, SETTING_ROW.height)
-}
-
 /// Settings > Power: the self-heal switch under the power buttons.
 fn heal_toggle(pane: Rect) -> Rect {
     power_button(pane, 4)
 }
 
 fn heal_status(pane: Rect) -> Rect {
-    Rect::new(pane.x + SETTING_ROW.width + 24, heal_toggle(pane).y, INFO_BOX.width, SETTING_ROW.height)
+    Rect::new(
+        pane.x + SETTING_ROW.width + 24,
+        heal_toggle(pane).y,
+        INFO_BOX.width,
+        SETTING_ROW.height,
+    )
 }
 
 fn account_button(pane: Rect, index: usize) -> Rect {
@@ -456,8 +490,17 @@ impl DesktopState {
                 let mut changed = false;
                 for (index, swatch) in GLASS_SWATCHES.iter().enumerate() {
                     if glass_swatch(pane, index).expand(3).contains(point) {
-                        let alpha = if optics.tint.alpha == 0 { swatch.alpha } else { optics.tint.alpha };
-                        optics.tint = Rgba::new(swatch.red, swatch.green, swatch.blue, if index == 0 { 0 } else { alpha });
+                        let alpha = if optics.tint.alpha == 0 {
+                            swatch.alpha
+                        } else {
+                            optics.tint.alpha
+                        };
+                        optics.tint = Rgba::new(
+                            swatch.red,
+                            swatch.green,
+                            swatch.blue,
+                            if index == 0 { 0 } else { alpha },
+                        );
                         changed = true;
                     }
                 }
@@ -517,7 +560,10 @@ impl DesktopState {
                         .iter()
                         .position(|&step| step == now)
                         .map_or(0, |index| (index + 1) % SCREEN_LIMIT_STEPS.len());
-                    SCREEN_LIMIT_MINUTES.store(SCREEN_LIMIT_STEPS[next], core::sync::atomic::Ordering::Relaxed);
+                    SCREEN_LIMIT_MINUTES.store(
+                        SCREEN_LIMIT_STEPS[next],
+                        core::sync::atomic::Ordering::Relaxed,
+                    );
                     SCREEN_LIMIT_WARNED.store(false, core::sync::atomic::Ordering::Relaxed);
                     return Some(DesktopAction::Redraw);
                 }
@@ -542,14 +588,6 @@ impl DesktopState {
                 }
             }
             PAGE_ACCOUNT => {
-                if phone_toggle(pane).contains(point) {
-                    let _ = crate::phonelink::set_enabled(!crate::phonelink::enabled());
-                    return Some(DesktopAction::Redraw);
-                }
-                if crate::phonelink::enabled() && phone_code_button(pane).contains(point) {
-                    let _ = crate::phonelink::renew_code();
-                    return Some(DesktopAction::Redraw);
-                }
                 if account_button(pane, 0).contains(point) {
                     self.lock_session();
                     return Some(DesktopAction::Redraw);
@@ -565,8 +603,12 @@ impl DesktopState {
                     self.set_app(DesktopApp::Terminal);
                     self.terminal_passwd_stage = Some(PasswdStage::Current);
                     self.terminal_passwd_duress = true;
-                    self.terminal_push_line("Duress PIN: signing in with it opens a decoy session with locked");
-                    self.terminal_push_line("folders, hidden items and hidden apps gone. Leave it empty to remove it.");
+                    self.terminal_push_line(
+                        "Duress PIN: signing in with it opens a decoy session with locked",
+                    );
+                    self.terminal_push_line(
+                        "folders, hidden items and hidden apps gone. Leave it empty to remove it.",
+                    );
                     self.terminal_push_line("Current password:");
                     return Some(DesktopAction::Redraw);
                 }
@@ -618,9 +660,14 @@ impl DesktopState {
             return None;
         }
         let base = window_base_rect(DesktopApp::Settings);
-        [home_device_card(base), home_bluetooth_card(base), home_sound_card(base), home_wifi_card(base)]
-            .iter()
-            .position(|card| card.contains(point))
+        [
+            home_device_card(base),
+            home_bluetooth_card(base),
+            home_sound_card(base),
+            home_wifi_card(base),
+        ]
+        .iter()
+        .position(|card| card.contains(point))
     }
 
     pub(super) fn settings_key(&mut self, key: DesktopKey) -> Option<DesktopAction> {
@@ -641,9 +688,14 @@ impl DesktopState {
                 match page {
                     PAGE_DISPLAY => {
                         let now = crate::time::monotonic_nanoseconds();
-                        self.set_brightness((self.brightness as i32 + step).clamp(8, 100) as u8, now);
+                        self.set_brightness(
+                            (self.brightness as i32 + step).clamp(8, 100) as u8,
+                            now,
+                        );
                     }
-                    PAGE_SOUND => self.set_volume_to((self.volume as i32 + step).clamp(0, 100) as u8),
+                    PAGE_SOUND => {
+                        self.set_volume_to((self.volume as i32 + step).clamp(0, 100) as u8)
+                    }
                     _ => {
                         let next = if key == DesktopKey::Right {
                             page + 1
@@ -714,16 +766,25 @@ fn draw_toggle_row(
     );
     let switch = Rect::new(bounds.right() - 69, bounds.y + 5, 65, 27);
     // Slides across with a little squash at speed, the track fading green.
-    let key = label
-        .bytes()
-        .fold(0x811c_9dc5u32, |hash, byte| (hash ^ byte as u32).wrapping_mul(0x0100_0193));
-    let t = motion::tween_bool(motion::tween_key(1, key ^ (bounds.y as u32) << 20), on, crate::time::monotonic_nanoseconds());
+    let key = label.bytes().fold(0x811c_9dc5u32, |hash, byte| {
+        (hash ^ byte as u32).wrapping_mul(0x0100_0193)
+    });
+    let t = motion::tween_bool(
+        motion::tween_key(1, key ^ (bounds.y as u32) << 20),
+        on,
+        crate::time::monotonic_nanoseconds(),
+    );
     let off = Rgba::new(80, 80, 80, 255);
     let mix = |a: u8, b: u8| lerp_i32(a as i32, b as i32, t.clamp(0, 1_000)) as u8;
     painter.fill_rounded_rect(
         layout.rect(switch),
         layout.radii(CornerRadii::all(switch.height / 2)),
-        Rgba::new(mix(off.red, ON.red), mix(off.green, ON.green), mix(off.blue, ON.blue), 255),
+        Rgba::new(
+            mix(off.red, ON.red),
+            mix(off.green, ON.green),
+            mix(off.blue, ON.blue),
+            255,
+        ),
     );
     let stretch = 6 * (500 - (t.clamp(0, 1_000) - 500).abs()) / 500;
     let knob = Rect::new(
@@ -907,12 +968,21 @@ const SWITCH_ON: Rgba = Rgba::new(47, 140, 245, 255);
 fn draw_sidebar_backdrop(painter: &mut Painter<'_>, layout: Layout, base: Rect) {
     let side = layout.rect(sidebar(base));
     let corner = layout.scale.logical(30);
-    painter.fill_rounded_rect(side, CornerRadii::new(corner, 0, 0, corner), Rgba::new(0, 0, 0, 207));
+    painter.fill_rounded_rect(
+        side,
+        CornerRadii::new(corner, 0, 0, corner),
+        Rgba::new(0, 0, 0, 207),
+    );
     if side.width <= 0 || side.height <= 0 {
         return;
     }
     // Each wave: its height (in the 1214 px design) at the left and right edge.
-    const WAVES: [(i32, i32, u8); 4] = [(462, 375, 9), (900, 590, 7), (1190, 790, 9), (1300, 1150, 6)];
+    const WAVES: [(i32, i32, u8); 4] = [
+        (462, 375, 9),
+        (900, 590, 7),
+        (1190, 790, 9),
+        (1300, 1150, 6),
+    ];
     let height = side.height as i64;
     let mut edges = [0i32; WAVES.len()];
     for x in 0..side.width {
@@ -958,22 +1028,41 @@ fn draw_sidebar_icon(painter: &mut Painter<'_>, layout: Layout, page: usize, ico
             let box_ = layout.rect(icon);
             let (w, h) = (box_.width, box_.height);
             let at = |x: i32, y: i32, width: i32, height: i32| {
-                Rect::new(box_.x + w * x / 100, box_.y + h * y / 100, (w * width / 100).max(1), (h * height / 100).max(1))
+                Rect::new(
+                    box_.x + w * x / 100,
+                    box_.y + h * y / 100,
+                    (w * width / 100).max(1),
+                    (h * height / 100).max(1),
+                )
             };
             let accent = Rgba::opaque(47, 140, 245);
             painter.fill_rounded_rect(at(4, 34, 26, 32), CornerRadii::all(w / 20), accent);
             for step in 0..8 {
                 let grow = step * 4;
-                painter.fill_rounded_rect(at(26 + step * 3, 34 - grow, 4, 32 + grow * 2), CornerRadii::all(0), accent);
+                painter.fill_rounded_rect(
+                    at(26 + step * 3, 34 - grow, 4, 32 + grow * 2),
+                    CornerRadii::all(0),
+                    accent,
+                );
             }
             let thin = (w / 14).max(1) as u8;
             for (index, size) in [36, 60].iter().enumerate() {
-                let ring = at(40 + index as i32 * 4 - size / 2 + 18, 50 - size / 2, *size, *size);
+                let ring = at(
+                    40 + index as i32 * 4 - size / 2 + 18,
+                    50 - size / 2,
+                    *size,
+                    *size,
+                );
                 let clip = painter.clip();
                 let right = Rect::new(box_.x + w * 62 / 100 + index as i32 * w / 10, box_.y, w, h);
                 if let Some(visible) = clip.intersect(right) {
                     let _ = painter.set_clip(visible);
-                    painter.stroke_rounded_rect(ring, CornerRadii::all(ring.width / 2), thin, accent);
+                    painter.stroke_rounded_rect(
+                        ring,
+                        CornerRadii::all(ring.width / 2),
+                        thin,
+                        accent,
+                    );
                     let _ = painter.set_clip(clip);
                 }
             }
@@ -985,21 +1074,35 @@ fn draw_sidebar_icon(painter: &mut Painter<'_>, layout: Layout, page: usize, ico
             return;
         }
     };
-    painter.draw_rgba_scaled(layout.rect(icon), desktop_icon(art), DESKTOP_ICON_SIZE, DESKTOP_ICON_SIZE);
+    painter.draw_rgba_scaled(
+        layout.rect(icon),
+        desktop_icon(art),
+        DESKTOP_ICON_SIZE,
+        DESKTOP_ICON_SIZE,
+    );
 }
 const PAGE_NETWORK_USIZE: usize = PAGE_NETWORK as usize;
 
 /// The design's switch: blue track when on, a white knob.
 fn draw_switch(painter: &mut Painter<'_>, layout: Layout, bounds: Rect, on: bool, key: u32) {
-    let t = motion::tween_bool(motion::tween_key(1, 0x5e70_0000 ^ key), on, crate::time::monotonic_nanoseconds())
-        .clamp(0, 1_000);
+    let t = motion::tween_bool(
+        motion::tween_key(1, 0x5e70_0000 ^ key),
+        on,
+        crate::time::monotonic_nanoseconds(),
+    )
+    .clamp(0, 1_000);
     let off = Rgba::opaque(72, 72, 72);
     let mix = |a: u8, b: u8| lerp_i32(a as i32, b as i32, t) as u8;
     let track = layout.rect(bounds);
     painter.fill_rounded_rect(
         track,
         CornerRadii::all(track.height / 2),
-        Rgba::new(mix(off.red, SWITCH_ON.red), mix(off.green, SWITCH_ON.green), mix(off.blue, SWITCH_ON.blue), 255),
+        Rgba::new(
+            mix(off.red, SWITCH_ON.red),
+            mix(off.green, SWITCH_ON.green),
+            mix(off.blue, SWITCH_ON.blue),
+            255,
+        ),
     );
     let pad = (track.height / 8).max(1);
     let size = track.height - pad * 2;
@@ -1044,9 +1147,19 @@ fn draw_card(painter: &mut Painter<'_>, layout: Layout, card: Rect, index: usize
 
 /// The overview Settings opens on: who is signed in, this device, and quick
 /// Bluetooth, sound and Wi-Fi cards (each opens its page).
-fn draw_home(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state: &DesktopState, base: Rect) {
+fn draw_home(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    state: &DesktopState,
+    base: Rect,
+) {
     let now = crate::time::monotonic_nanoseconds();
-    let entering = motion::entrance(motion::tween_key(3, 1), state.window_launch_at_ns as i32, now);
+    let entering = motion::entrance(
+        motion::tween_key(3, 1),
+        state.window_launch_at_ns as i32,
+        now,
+    );
     let layout = shift_layout_y(layout, (1_000 - entering) * 14 / 1_000);
     let disc = design(base, 594, 147, 306, 0);
     let avatar = Rect::new(disc.x, disc.y, disc.width, disc.width);
@@ -1059,41 +1172,105 @@ fn draw_home(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state:
     draw_profile_picture(painter, layout, avatar);
     let name = design(base, 960, 222, 0, 0);
     let name_text = state.username_str();
-    text(painter, layout, font, Point::new(name.x, name.y), if name_text.is_empty() { "AerOS" } else { name_text }, 13, INK);
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(name.x, name.y),
+        if name_text.is_empty() {
+            "AerOS"
+        } else {
+            name_text
+        },
+        13,
+        INK,
+    );
     let role = design(base, 960, 286, 0, 0);
-    text(painter, layout, font, Point::new(role.x, role.y), "Administrator", 8, Color::rgb(120, 120, 120));
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(role.x, role.y),
+        "Administrator",
+        8,
+        Color::rgb(120, 120, 120),
+    );
 
     let device = home_device_card(base);
     draw_card(painter, layout, device, 0);
     let icon = design(base, 627, 553, 68, 0);
     painter.draw_rgba_scaled(
-        layout.rect(Rect::new(icon.x, device.y + (device.height - icon.width) / 2, icon.width, icon.width)),
+        layout.rect(Rect::new(
+            icon.x,
+            device.y + (device.height - icon.width) / 2,
+            icon.width,
+            icon.width,
+        )),
         desktop_icon(15),
         DESKTOP_ICON_SIZE,
         DESKTOP_ICON_SIZE,
     );
     let label = design(base, 747, 0, 480, 0);
-    text(painter, layout, font, Point::new(label.x, device.y + device.height / 2 - 8), "AerOS PC", 13, INK);
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(label.x, device.y + device.height / 2 - 8),
+        "AerOS PC",
+        13,
+        INK,
+    );
 
     let bluetooth = home_bluetooth_card(base);
     draw_card(painter, layout, bluetooth, 1);
     let title = design(base, 619, 731, 0, 0);
-    text(painter, layout, font, Point::new(title.x, title.y), "Bluetooth", 7, INK);
-    draw_switch(painter, layout, home_bluetooth_switch(base), state.bluetooth, 1);
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(title.x, title.y),
+        "Bluetooth",
+        7,
+        INK,
+    );
+    draw_switch(
+        painter,
+        layout,
+        home_bluetooth_switch(base),
+        state.bluetooth,
+        1,
+    );
     let mut devices = [crate::btusb::Device::EMPTY; 8];
-    let count = if crate::btusb::present() { crate::btusb::devices(&mut devices) } else { 0 };
+    let count = if crate::btusb::present() {
+        crate::btusb::devices(&mut devices)
+    } else {
+        0
+    };
     let mut shown = 0;
-    for device in devices[..count].iter().filter(|device| device.name_len > 0).take(HOME_ROWS) {
-        let row = design(base, 619, 790 + shown as i32 * 58, 250, 30);
+    for device in devices[..count]
+        .iter()
+        .filter(|device| device.name_len > 0)
+        .take(HOME_ROWS)
+    {
+        let row = design(base, 619, 790 + shown * 58, 250, 30);
         painter.draw_rgba_scaled(
             layout.rect(Rect::new(row.x, row.y, row.height, row.height)),
             desktop_icon(10),
             DESKTOP_ICON_SIZE,
             DESKTOP_ICON_SIZE,
         );
-        let name = core::str::from_utf8(&device.name[..device.name_len.min(32)]).unwrap_or("Device");
+        let name =
+            core::str::from_utf8(&device.name[..device.name_len.min(32)]).unwrap_or("Device");
         let at = design(base, 672, 0, 0, 0);
-        text(painter, layout, font, Point::new(at.x, row.y + 1), name, 5, INK);
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(at.x, row.y + 1),
+            name,
+            5,
+            INK,
+        );
         shown += 1;
     }
     if shown == 0 {
@@ -1105,30 +1282,76 @@ fn draw_home(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state:
         } else {
             "Bluetooth is off"
         };
-        text(painter, layout, font, Point::new(at.x, at.y), note, 5, INK_SOFT);
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(at.x, at.y),
+            note,
+            5,
+            INK_SOFT,
+        );
     }
 
     let sound = home_sound_card(base);
     draw_card(painter, layout, sound, 2);
     let title = design(base, 960, 731, 0, 0);
-    text(painter, layout, font, Point::new(title.x, title.y), "Sound", 7, INK);
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(title.x, title.y),
+        "Sound",
+        7,
+        INK,
+    );
     draw_switch(painter, layout, home_sound_switch(base), !state.muted, 2);
     let check = design(base, 960, 782, 30, 30);
-    painter.fill_rounded_rect(layout.rect(check), layout.radii(CornerRadii::all(2)), Rgba::opaque(222, 222, 222));
+    painter.fill_rounded_rect(
+        layout.rect(check),
+        layout.radii(CornerRadii::all(2)),
+        Rgba::opaque(222, 222, 222),
+    );
     let caption = design(base, 1008, 778, 0, 0);
-    text(painter, layout, font, Point::new(caption.x, caption.y), "System", 4, INK);
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(caption.x, caption.y),
+        "System",
+        4,
+        INK,
+    );
     let track = home_volume_track(base);
-    painter.fill_rounded_rect(layout.rect(track), layout.radii(CornerRadii::all(track.height / 2)), Rgba::opaque(255, 255, 255));
-    let level = if state.muted { 0 } else { state.volume.min(100) as i32 };
+    painter.fill_rounded_rect(
+        layout.rect(track),
+        layout.radii(CornerRadii::all(track.height / 2)),
+        Rgba::opaque(255, 255, 255),
+    );
+    let level = if state.muted {
+        0
+    } else {
+        state.volume.min(100) as i32
+    };
     let filled = track.width * level / 100;
     painter.fill_rounded_rect(
-        layout.rect(Rect::new(track.x, track.y, filled.max(track.height), track.height)),
+        layout.rect(Rect::new(
+            track.x,
+            track.y,
+            filled.max(track.height),
+            track.height,
+        )),
         layout.radii(CornerRadii::all(track.height / 2)),
         Rgba::opaque(110, 110, 110),
     );
     let knob = design(base, 0, 0, 22, 0).width;
     painter.fill_rounded_rect(
-        layout.rect(Rect::new(track.x + filled - knob / 2, track.y + track.height / 2 - knob / 2, knob, knob)),
+        layout.rect(Rect::new(
+            track.x + filled - knob / 2,
+            track.y + track.height / 2 - knob / 2,
+            knob,
+            knob,
+        )),
         layout.radii(CornerRadii::all(knob / 2)),
         Rgba::opaque(110, 110, 110),
     );
@@ -1136,11 +1359,23 @@ fn draw_home(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state:
     let wifi = home_wifi_card(base);
     draw_card(painter, layout, wifi, 3);
     let title = design(base, 1345, 566, 0, 0);
-    text(painter, layout, font, Point::new(title.x, title.y), "WiFi", 13, INK);
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(title.x, title.y),
+        "WiFi",
+        13,
+        INK,
+    );
     let wifi_on = state.wifi && !state.airplane;
     draw_switch(painter, layout, home_wifi_switch(base), wifi_on, 3);
     let mut networks = [crate::mt7921::Network::EMPTY; 6];
-    let count = if crate::mt7921::present() && wifi_on { crate::mt7921::networks(&mut networks) } else { 0 };
+    let count = if crate::mt7921::present() && wifi_on {
+        crate::mt7921::networks(&mut networks)
+    } else {
+        0
+    };
     for (slot, network) in networks[..count].iter().enumerate() {
         let row = design(base, 1352, 688 + slot as i32 * 62, 400, 38);
         painter.draw_rgba_scaled(
@@ -1149,9 +1384,22 @@ fn draw_home(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state:
             DESKTOP_ICON_SIZE,
             DESKTOP_ICON_SIZE,
         );
-        let name = core::str::from_utf8(&network.ssid[..network.ssid_len.min(32)]).unwrap_or("Network");
+        let name =
+            core::str::from_utf8(&network.ssid[..network.ssid_len.min(32)]).unwrap_or("Network");
         let at = design(base, 1452, 0, 0, 0);
-        text(painter, layout, font, Point::new(at.x, row.y + 2), if name.is_empty() { "Hidden network" } else { name }, 6, INK);
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(at.x, row.y + 2),
+            if name.is_empty() {
+                "Hidden network"
+            } else {
+                name
+            },
+            6,
+            INK,
+        );
     }
     if count == 0 {
         let at = design(base, 1352, 700, 0, 0);
@@ -1162,7 +1410,15 @@ fn draw_home(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state:
         } else {
             "Wi-Fi is off"
         };
-        text(painter, layout, font, Point::new(at.x, at.y), note, 6, INK_SOFT);
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(at.x, at.y),
+            note,
+            6,
+            INK_SOFT,
+        );
     }
 }
 
@@ -1195,7 +1451,12 @@ pub(super) fn draw_settings(
             hover_glow(painter, layout, 1, index, row, 14, 40);
         }
         let icon = design(base, 82, 0, 66, 66);
-        let icon = Rect::new(icon.x, row.y + (row.height - icon.width) / 2, icon.width, icon.width);
+        let icon = Rect::new(
+            icon.x,
+            row.y + (row.height - icon.width) / 2,
+            icon.width,
+            icon.width,
+        );
         draw_sidebar_icon(painter, layout, index, icon);
         let label = design(base, 200, 0, 280, 10);
         centered_text(
@@ -1213,9 +1474,16 @@ pub(super) fn draw_settings(
         return;
     }
     let pane = pane(base);
-    let entering = motion::entrance(motion::tween_key(3, 0), state.window_launch_at_ns as i32, now);
+    let entering = motion::entrance(
+        motion::tween_key(3, 0),
+        state.window_launch_at_ns as i32,
+        now,
+    );
     let travel = motion::slide(motion::tween_key(3, 2), page as i32, now);
-    let layout = shift_layout_y(layout, (1_000 - entering) * 14 / 1_000 + travel * 18 / 1_000);
+    let layout = shift_layout_y(
+        layout,
+        (1_000 - entering) * 14 / 1_000 + travel * 18 / 1_000,
+    );
     text(
         painter,
         layout,
@@ -1264,14 +1532,27 @@ pub(super) fn draw_settings(
                 state.brightness,
             );
             let optics = crate::aerui::glass_optics();
-            let row = Rect::new(pane.x, pane.y + CELL_PITCH, CELL_WIDTH * 2 + 12, CELL_HEIGHT);
+            let row = Rect::new(
+                pane.x,
+                pane.y + CELL_PITCH,
+                CELL_WIDTH * 2 + 12,
+                CELL_HEIGHT,
+            );
             painter.stroke_rounded_rect(
                 layout.rect(row),
                 layout.radii(CornerRadii::all(row.height / 2)),
                 1,
                 OUTLINE,
             );
-            text(painter, layout, font, Point::new(row.x + 12, row.y + 13), "Glass", 10, INK);
+            text(
+                painter,
+                layout,
+                font,
+                Point::new(row.x + 12, row.y + 13),
+                "Glass",
+                10,
+                INK,
+            );
             for (index, swatch) in GLASS_SWATCHES.iter().enumerate() {
                 let dot = glass_swatch(pane, index);
                 let chosen = if index == 0 {
@@ -1286,12 +1567,20 @@ pub(super) fn draw_settings(
                 } else {
                     Rgba::new(swatch.red, swatch.green, swatch.blue, 255)
                 };
-                painter.fill_rounded_rect(layout.rect(dot), layout.radii(CornerRadii::all(10)), shown);
+                painter.fill_rounded_rect(
+                    layout.rect(dot),
+                    layout.radii(CornerRadii::all(10)),
+                    shown,
+                );
                 painter.stroke_rounded_rect(
                     layout.rect(dot.expand(if chosen { 2 } else { 0 })),
                     layout.radii(CornerRadii::all(12)),
                     if chosen { 2 } else { 1 },
-                    if chosen { Rgba::new(255, 255, 255, 255) } else { Rgba::new(255, 255, 255, 70) },
+                    if chosen {
+                        Rgba::new(255, 255, 255, 255)
+                    } else {
+                        Rgba::new(255, 255, 255, 70)
+                    },
                 );
             }
             for (index, (label, column, row)) in GLASS_SLIDERS.iter().enumerate() {
@@ -1303,7 +1592,15 @@ pub(super) fn draw_settings(
                         1,
                         OUTLINE,
                     );
-                    text(painter, layout, font, Point::new(cell.x + 48, cell.y + 13), "Reset glass", 10, INK);
+                    text(
+                        painter,
+                        layout,
+                        font,
+                        Point::new(cell.x + 48, cell.y + 13),
+                        "Reset glass",
+                        10,
+                        INK,
+                    );
                     continue;
                 }
                 draw_slider_row(
@@ -1418,7 +1715,13 @@ pub(super) fn draw_settings(
             let mut most = ClockBuffer56::new();
             let top = SCREEN_TIME_APPS
                 .iter()
-                .map(|&(app, name)| (SCREEN_TIME_MS[app as usize % SCREEN_TIME_MS.len()].load(core::sync::atomic::Ordering::Relaxed), name))
+                .map(|&(app, name)| {
+                    (
+                        SCREEN_TIME_MS[app as usize % SCREEN_TIME_MS.len()]
+                            .load(core::sync::atomic::Ordering::Relaxed),
+                        name,
+                    )
+                })
                 .max_by_key(|&(used, _)| used)
                 .filter(|&(used, _)| used >= 60_000);
             match top {
@@ -1434,8 +1737,16 @@ pub(super) fn draw_settings(
                 painter,
                 layout,
                 font,
-                Rect::new(pane.x + SETTING_ROW.width + 24, pane.y + 84, INFO_BOX.width, 72),
-                &[("Screen time", today.as_str()), ("Most used", most.as_str())],
+                Rect::new(
+                    pane.x + SETTING_ROW.width + 24,
+                    pane.y + 84,
+                    INFO_BOX.width,
+                    72,
+                ),
+                &[
+                    ("Screen time", today.as_str()),
+                    ("Most used", most.as_str()),
+                ],
             );
             let limit_button = screen_limit_button(pane);
             painter.stroke_rounded_rect(
@@ -1453,9 +1764,24 @@ pub(super) fn draw_settings(
                     let _ = write!(limit_label, "Daily limit: {} h", minutes / 60);
                 }
             }
-            centered_text(painter, layout, font, limit_button, limit_label.as_str(), 12, INK);
+            centered_text(
+                painter,
+                layout,
+                font,
+                limit_button,
+                limit_label.as_str(),
+                12,
+                INK,
+            );
             let heal_on = crate::heal::enabled();
-            draw_toggle_row(painter, layout, font, heal_toggle(pane), "Self-heal", heal_on);
+            draw_toggle_row(
+                painter,
+                layout,
+                font,
+                heal_toggle(pane),
+                "Self-heal",
+                heal_on,
+            );
             let mut copies = ClockBuffer56::new();
             match (heal_on, crate::heal::used_bytes()) {
                 (false, _) => {
@@ -1469,7 +1795,13 @@ pub(super) fn draw_settings(
                     let _ = copies.write_str("At next start");
                 }
             }
-            draw_info_box(painter, layout, font, heal_status(pane), &[("Copies", copies.as_str())]);
+            draw_info_box(
+                painter,
+                layout,
+                font,
+                heal_status(pane),
+                &[("Copies", copies.as_str())],
+            );
             for (index, label) in ["Lock", "Sleep", "Restart", "Shut down"].iter().enumerate() {
                 let button = power_button(pane, index);
                 painter.stroke_rounded_rect(
@@ -1492,39 +1824,10 @@ pub(super) fn draw_settings(
                     ("Password", "Forgot it? Use the sign-in screen"),
                 ],
             );
-            let phone_on = crate::phonelink::enabled();
-            draw_toggle_row(painter, layout, font, phone_toggle(pane), "iPhone clipboard", phone_on);
-            if phone_on {
-                let mut address = ClockBuffer56::new();
-                if crate::net::is_ready() {
-                    let [a, b, c, d] = crate::net::local_address();
-                    let _ = write!(address, "{a}.{b}.{c}.{d}:{}", crate::phonelink::PORT);
-                } else {
-                    let _ = address.write_str("Join Wi-Fi first");
-                }
-                let code = crate::phonelink::code();
-                let status = crate::phonelink::status();
-                draw_info_box(
-                    painter,
-                    layout,
-                    font,
-                    phone_info(pane),
-                    &[
-                        ("Address", address.as_str()),
-                        ("Code", core::str::from_utf8(&code).unwrap_or("")),
-                        ("Status", if status.is_empty() { "Starting" } else { status }),
-                    ],
-                );
-                let button = phone_code_button(pane);
-                painter.stroke_rounded_rect(
-                    layout.rect(button),
-                    layout.radii(CornerRadii::all(button.height / 2)),
-                    1,
-                    OUTLINE,
-                );
-                centered_text(painter, layout, font, button, "New code", 12, INK);
-            }
-            for (index, label) in ["Lock now", "Change password", "Duress PIN"].iter().enumerate() {
+            for (index, label) in ["Lock now", "Change password", "Duress PIN"]
+                .iter()
+                .enumerate()
+            {
                 let button = account_button(pane, index);
                 painter.stroke_rounded_rect(
                     layout.rect(button),
@@ -1581,12 +1884,23 @@ pub(super) fn draw_settings(
                     ("Account", state.username_str()),
                 ],
             );
-            draw_hardware(painter, layout, font, Rect::new(pane.x, pane.y + 135, pane.width, 120));
+            draw_hardware(
+                painter,
+                layout,
+                font,
+                Rect::new(pane.x, pane.y + 135, pane.width, 120),
+            );
             let (bytes, items) = cleanable(crate::time::monotonic_nanoseconds());
             let mut waste = ClockBuffer56::new();
             push_size(&mut waste, bytes);
             let _ = write!(waste, " in {items} item(s)");
-            draw_info_box(painter, layout, font, cleanup_row(pane), &[("Trash and temp", waste.as_str())]);
+            draw_info_box(
+                painter,
+                layout,
+                font,
+                cleanup_row(pane),
+                &[("Trash and temp", waste.as_str())],
+            );
             let button = cleanup_button(pane);
             painter.stroke_rounded_rect(
                 layout.rect(button),
@@ -1704,7 +2018,8 @@ impl DesktopState {
         let visible = (self.app == DesktopApp::Settings && self.settings_page == PAGE_NETWORK)
             || self.overlay == Overlay::Quick;
         let mut devices = [crate::btusb::Device::EMPTY; BT_ROWS];
-        let bt = (crate::btusb::devices(&mut devices) as u64 | (u64::from(crate::btusb::scanning()) << 32))
+        let bt = (crate::btusb::devices(&mut devices) as u64
+            | (u64::from(crate::btusb::scanning()) << 32))
             ^ crate::btusb::link_signature() << 40;
         let bt_changed = BT_SIGNATURE.swap(bt, Ordering::Relaxed) != bt;
         let bt_visible = self.app == DesktopApp::Settings && self.settings_page == PAGE_BLUETOOTH;
@@ -1793,7 +2108,11 @@ impl DesktopState {
                     SLOW_READINGS.store(readings + 1, Relaxed);
                     if readings + 1 == 3 {
                         let mut body = ClockBuffer56::new();
-                        let _ = write!(body, "Only {} W. The charger or cable may be weak.", power / 1000);
+                        let _ = write!(
+                            body,
+                            "Only {} W. The charger or cable may be weak.",
+                            power / 1000
+                        );
                         crate::notify::push(1, "Charging slowly", body.as_str());
                     }
                 }
@@ -2035,7 +2354,8 @@ static BT_SIGNATURE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU
 fn bluetooth_rows(pane: Rect, devices: &[crate::btusb::Device]) -> usize {
     let named = devices.iter().filter(|device| device.name_len > 0).count();
     let unnamed = devices.len() - named;
-    let room = ((pane.height - WIFI_LIST_TOP) / (ROW + ROW_GAP)).max(1) as usize - usize::from(unnamed > 0);
+    let room = ((pane.height - WIFI_LIST_TOP) / (ROW + ROW_GAP)).max(1) as usize
+        - usize::from(unnamed > 0);
     named.min(room)
 }
 
@@ -2043,7 +2363,9 @@ fn bluetooth_row_at(pane: Rect, point: Point) -> Option<crate::btusb::Device> {
     let mut devices = [crate::btusb::Device::EMPTY; BT_ROWS];
     let count = crate::btusb::devices(&mut devices);
     let shown = bluetooth_rows(pane, &devices[..count]);
-    (0..shown).find(|&slot| wifi_row(pane, slot).contains(point)).map(|slot| devices[slot])
+    (0..shown)
+        .find(|&slot| wifi_row(pane, slot).contains(point))
+        .map(|slot| devices[slot])
 }
 
 /// Settings > Bluetooth: what the last scan heard, named devices first.
@@ -2051,7 +2373,15 @@ fn bluetooth_row_at(pane: Rect, point: Point) -> Option<crate::btusb::Device> {
 /// Clicking a keyboard or mouse pairs it.
 fn draw_bluetooth(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, pane: Rect) {
     if !crate::btusb::present() {
-        text(painter, layout, font, Point::new(pane.x, pane.y + 10), "No Bluetooth adapter found.", 11, INK_SOFT);
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(pane.x, pane.y + 10),
+            "No Bluetooth adapter found.",
+            11,
+            INK_SOFT,
+        );
         return;
     }
     let scanning = crate::btusb::scanning();
@@ -2069,12 +2399,27 @@ fn draw_bluetooth(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, p
         Ok(status) if !status.is_empty() => status,
         _ => "Click a keyboard or mouse to pair it.",
     };
-    text(painter, layout, font, Point::new(pane.x, pane.y + 12), header, 10, INK_SOFT);
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(pane.x, pane.y + 12),
+        header,
+        10,
+        INK_SOFT,
+    );
     let mut devices = [crate::btusb::Device::EMPTY; BT_ROWS];
     let count = crate::btusb::devices(&mut devices);
-    let named = devices[..count].iter().filter(|device| device.name_len > 0).count();
+    let named = devices[..count]
+        .iter()
+        .filter(|device| device.name_len > 0)
+        .count();
     let unnamed = count - named;
-    let arriving = motion::entrance(motion::tween_key(12, 1), count as i32, crate::time::monotonic_nanoseconds());
+    let arriving = motion::entrance(
+        motion::tween_key(12, 1),
+        count as i32,
+        crate::time::monotonic_nanoseconds(),
+    );
     let shown_rows = bluetooth_rows(pane, &devices[..count]);
     for (slot, device) in devices[..shown_rows].iter().enumerate() {
         let shown = motion::stagger(arriving, slot);
@@ -2083,24 +2428,39 @@ fn draw_bluetooth(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, p
         }
         let mut row = wifi_row(pane, slot);
         row.x += (1_000 - shown) * 16 / 1_000;
-        painter.stroke_rounded_rect(layout.rect(row), layout.radii(CornerRadii::all(row.height / 2)), 1, OUTLINE);
-        text(painter, layout, font, Point::new(row.x + 14, row.y + 8), device.name(), 11, INK);
+        painter.stroke_rounded_rect(
+            layout.rect(row),
+            layout.radii(CornerRadii::all(row.height / 2)),
+            1,
+            OUTLINE,
+        );
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(row.x + 14, row.y + 8),
+            device.name(),
+            11,
+            INK,
+        );
         text(
             painter,
             layout,
             font,
             Point::new(row.right() - 200, row.y + 9),
-            crate::btusb::link_status(device.address).unwrap_or(if crate::btusb::paired(device.address) {
-                "Paired"
-            } else {
-                match device.kind {
-                    1 => "Keyboard",
-                    2 => "Mouse",
-                    3 => "Input device",
-                    _ if device.low_energy => "Bluetooth LE",
-                    _ => "Bluetooth",
-                }
-            }),
+            crate::btusb::link_status(device.address).unwrap_or(
+                if crate::btusb::paired(device.address) {
+                    "Paired"
+                } else {
+                    match device.kind {
+                        1 => "Keyboard",
+                        2 => "Mouse",
+                        3 => "Input device",
+                        _ if device.low_energy => "Bluetooth LE",
+                        _ => "Bluetooth",
+                    }
+                },
+            ),
             9,
             INK_SOFT,
         );
@@ -2109,18 +2469,23 @@ fn draw_bluetooth(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, p
             -80..=-66 => 2,
             _ => 1,
         };
-        draw_signal(painter, layout, Point::new(row.right() - 30, row.y + 7), bars);
+        draw_signal(
+            painter,
+            layout,
+            Point::new(row.right() - 30, row.y + 7),
+            bars,
+        );
     }
     let below = shown_rows;
     let mut note = ClockBuffer56::new();
     let message = if count == 0 {
-        if scanning { "Looking for devices..." } else { "Nothing found. Try Refresh." }
+        if scanning {
+            "Looking for devices..."
+        } else {
+            "Nothing found. Try Refresh."
+        }
     } else if unnamed > 0 {
-        let _ = write!(
-            note,
-            "{} more without a name nearby",
-            unnamed,
-        );
+        let _ = write!(note, "{} more without a name nearby", unnamed,);
         note.as_str()
     } else {
         ""
@@ -2399,7 +2764,11 @@ fn draw_hardware(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, bo
     if usb > 0 {
         let _ = write!(storage, ", USB drive {} GB", usb * 512 / 1_000_000_000);
     }
-    let wifi = if crate::mt7921::present() { "MediaTek MT7921 / MT7961" } else { "No supported card found" };
+    let wifi = if crate::mt7921::present() {
+        "MediaTek MT7921 / MT7961"
+    } else {
+        "No supported card found"
+    };
     let mut battery = ClockBuffer56::new();
     match crate::battery::level(crate::time::monotonic_nanoseconds()) {
         Some(level) => {

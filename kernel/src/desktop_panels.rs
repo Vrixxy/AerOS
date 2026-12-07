@@ -162,23 +162,43 @@ const WIFI_MENU_ROWS: usize = 6;
 static WIFI_MENU_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn wifi_menu_row(row: usize) -> Rect {
-    Rect::new(WIFI_MENU.x + 10, WIFI_MENU.y + 10 + row as i32 * 20, WIFI_MENU.width - 20, 19)
+    Rect::new(
+        WIFI_MENU.x + 10,
+        WIFI_MENU.y + 10 + row as i32 * 20,
+        WIFI_MENU.width - 20,
+        19,
+    )
 }
 
 /// The strongest networks heard, strongest first.
 fn wifi_menu_networks(out: &mut [crate::mt7921::Network; 24]) -> usize {
     let count = crate::mt7921::networks(out);
-    out[..count].sort_unstable_by(|a, b| b.rssi.cmp(&a.rssi));
+    out[..count].sort_unstable_by_key(|device| core::cmp::Reverse(device.rssi));
     count.min(WIFI_MENU_ROWS)
 }
 
-fn draw_wifi_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state: &DesktopState, now: u64) {
+fn draw_wifi_menu(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    state: &DesktopState,
+    now: u64,
+) {
     let open = WIFI_MENU_OPEN.load(Ordering::Relaxed) && state.overlay == Overlay::Quick;
-    let shown = motion::tween(motion::tween_key(24, 0), if open { 1_000 } else { 0 }, motion::POP, now);
+    let shown = motion::tween(
+        motion::tween_key(24, 0),
+        if open { 1_000 } else { 0 },
+        motion::POP,
+        now,
+    );
     if shown < 30 {
         return;
     }
-    let layout = grow_from(layout, Point::new(WIFI_MENU.x + WIFI_MENU.width / 2, WIFI_MENU.y), shown.clamp(0, 1_000));
+    let layout = grow_from(
+        layout,
+        Point::new(WIFI_MENU.x + WIFI_MENU.width / 2, WIFI_MENU.y),
+        shown.clamp(0, 1_000),
+    );
     let mut style = FrostStyle::CLEAR;
     style.blur_radius = 14;
     style.tint = Rgba::new(120, 120, 128, 120);
@@ -186,12 +206,27 @@ fn draw_wifi_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, s
     style.border_width = 1;
     style.inner_highlight = Rgba::new(255, 255, 255, 40);
     style.noise_alpha = 3;
-    let _ = frost(painter, layout, WIFI_MENU, CornerRadii::all(22), style, 0x9c71_0001);
+    let _ = frost(
+        painter,
+        layout,
+        WIFI_MENU,
+        CornerRadii::all(22),
+        style,
+        0x9c71_0001,
+    );
     let mut networks = [crate::mt7921::Network::EMPTY; 24];
     let count = wifi_menu_networks(&mut networks);
     let white = Color::rgb(255, 255, 255);
     if count == 0 {
-        text(painter, layout, font, Point::new(WIFI_MENU.x + 18, WIFI_MENU.y + 16), "Looking for networks...", 9, white);
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(WIFI_MENU.x + 18, WIFI_MENU.y + 16),
+            "Looking for networks...",
+            9,
+            white,
+        );
         return;
     }
     let status = crate::mt7921::status();
@@ -215,7 +250,12 @@ fn draw_wifi_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, s
         for bar in 0..3 {
             let height = 3 + bar * 2;
             painter.fill_rounded_rect(
-                layout.rect(Rect::new(bounds.x + 8 + bar * 3, bounds.y + 14 - height, 2, height)),
+                layout.rect(Rect::new(
+                    bounds.x + 8 + bar * 3,
+                    bounds.y + 14 - height,
+                    2,
+                    height,
+                )),
                 layout.radii(CornerRadii::all(1)),
                 Rgba::new(255, 255, 255, if bar < bars { 255 } else { 90 }),
             );
@@ -239,7 +279,8 @@ pub(super) const POWER_MENU: Rect = Rect::new(424, 149, 144, 83);
 const POWER_ITEMS: [&str; 3] = ["Shutdown", "Restart", "Sleep"];
 /// Kept open by a click on the power button or the power key, not just hover.
 static POWER_PINNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static POWER_FOCUS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+static POWER_FOCUS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
 
 pub(super) fn pin_power_menu(pinned: bool, focus: Option<usize>) {
     POWER_PINNED.store(pinned, Ordering::Relaxed);
@@ -251,23 +292,42 @@ fn power_pinned() -> bool {
 }
 
 pub(super) fn power_menu_row(row: usize) -> Rect {
-    Rect::new(POWER_MENU.x + 14, POWER_MENU.y + 13 + row as i32 * 19, 92, 17)
+    Rect::new(
+        POWER_MENU.x + 14,
+        POWER_MENU.y + 13 + row as i32 * 19,
+        92,
+        17,
+    )
 }
 
 /// Where the pointer keeps the menu open: the menu and the gap to the button.
 pub(super) fn power_menu_zone() -> Rect {
     let button = quick_circle(2);
-    Rect::new(POWER_MENU.x, POWER_MENU.y, button.x - POWER_MENU.x, POWER_MENU.height)
+    Rect::new(
+        POWER_MENU.x,
+        POWER_MENU.y,
+        button.x - POWER_MENU.x,
+        POWER_MENU.height,
+    )
 }
 
 fn draw_power_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, now: u64) {
     let open = power_menu_open();
-    let shown = motion::tween(motion::tween_key(23, 0), if open { 1_000 } else { 0 }, motion::POP, now);
+    let shown = motion::tween(
+        motion::tween_key(23, 0),
+        if open { 1_000 } else { 0 },
+        motion::POP,
+        now,
+    );
     if shown < 30 {
         return;
     }
     let button = quick_circle(2);
-    let layout = grow_from(layout, Point::new(button.x, button.y + button.height / 2), shown.clamp(0, 1_000));
+    let layout = grow_from(
+        layout,
+        Point::new(button.x, button.y + button.height / 2),
+        shown.clamp(0, 1_000),
+    );
     let mut style = FrostStyle::CLEAR;
     style.blur_radius = 14;
     style.tint = Rgba::new(12, 13, 17, 200);
@@ -275,11 +335,22 @@ fn draw_power_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, 
     style.border_width = 1;
     style.inner_highlight = Rgba::new(255, 255, 255, 30);
     style.noise_alpha = 3;
-    let _ = frost(painter, layout, POWER_MENU, CornerRadii::all(16), style, 0x9c70_0001);
+    let _ = frost(
+        painter,
+        layout,
+        POWER_MENU,
+        CornerRadii::all(16),
+        style,
+        0x9c70_0001,
+    );
     for (row, label) in POWER_ITEMS.iter().enumerate() {
         let bounds = power_menu_row(row);
         let focused = POWER_FOCUS.load(Ordering::Relaxed) == row && power_pinned();
-        let lit = if focused { 1_000 } else { hover_amount(6, 20 + row) };
+        let lit = if focused {
+            1_000
+        } else {
+            hover_amount(6, 20 + row)
+        };
         if lit > 0 {
             painter.fill_rounded_rect(
                 layout.rect(pressed_rect(bounds, 6, 20 + row)),
@@ -574,7 +645,14 @@ pub(super) fn draw_quick(
     // up inside the glass).
     for index in 1..=4 {
         let item = quick_bounds(index);
-        pointer_light(painter, layout, 6, index, item, item.height.min(item.width) / 2);
+        pointer_light(
+            painter,
+            layout,
+            6,
+            index,
+            item,
+            item.height.min(item.width) / 2,
+        );
     }
     draw_power_menu(painter, layout, font, now);
     if state.overlay != Overlay::Quick {
@@ -702,10 +780,18 @@ impl DesktopState {
             let row = POWER_FOCUS.load(Ordering::Relaxed);
             let count = POWER_ITEMS.len();
             match key {
-                DesktopKey::Down | DesktopKey::Tab => {
-                    POWER_FOCUS.store(if row >= count { 0 } else { (row + 1) % count }, Ordering::Relaxed)
-                }
-                DesktopKey::Up => POWER_FOCUS.store(if row >= count { count - 1 } else { (row + count - 1) % count }, Ordering::Relaxed),
+                DesktopKey::Down | DesktopKey::Tab => POWER_FOCUS.store(
+                    if row >= count { 0 } else { (row + 1) % count },
+                    Ordering::Relaxed,
+                ),
+                DesktopKey::Up => POWER_FOCUS.store(
+                    if row >= count {
+                        count - 1
+                    } else {
+                        (row + count - 1) % count
+                    },
+                    Ordering::Relaxed,
+                ),
                 DesktopKey::Activate if row < count => {
                     self.set_overlay(Overlay::None);
                     self.start_power_action(match row {
@@ -753,7 +839,8 @@ impl DesktopState {
     pub(super) fn quick_click(&mut self, point: Point) -> DesktopAction {
         let now = crate::time::monotonic_nanoseconds();
         if power_menu_open()
-            && let Some(row) = (0..POWER_ITEMS.len()).find(|&row| power_menu_row(row).expand(2).contains(point))
+            && let Some(row) =
+                (0..POWER_ITEMS.len()).find(|&row| power_menu_row(row).expand(2).contains(point))
         {
             self.set_overlay(Overlay::None);
             self.start_power_action(match row {
@@ -790,7 +877,12 @@ impl DesktopState {
                 return DesktopAction::Redraw;
             }
         }
-        let wifi_button = Rect::new(QUICK_WIFI.x + 8, QUICK_WIFI.y + 6, QUICK_WIFI.height - 12, QUICK_WIFI.height - 12);
+        let wifi_button = Rect::new(
+            QUICK_WIFI.x + 8,
+            QUICK_WIFI.y + 6,
+            QUICK_WIFI.height - 12,
+            QUICK_WIFI.height - 12,
+        );
         if QUICK_WIFI.contains(point) && !wifi_button.expand(2).contains(point) {
             // The pill opens the list; its round button switches Wi-Fi.
             self.quick_focus = 0;
@@ -841,7 +933,14 @@ fn hud_speaker(painter: &mut Painter<'_>, layout: Layout, center: Point, level: 
         };
         (in_box && !corner) || (in_cone && !cone_tip)
     };
-    paint_shape(painter, layout, center, 19, Rgba::new(217, 217, 217, 255), &body);
+    paint_shape(
+        painter,
+        layout,
+        center,
+        19,
+        Rgba::new(217, 217, 217, 255),
+        &body,
+    );
     let waves = |u: i32, v: i32| {
         if muted {
             return segment_d2(u, v, (380, -300), (900, 300)) <= 75 * 75
@@ -857,7 +956,14 @@ fn hud_speaker(painter: &mut Painter<'_>, layout: Layout, center: Point, level: 
         (level > 0 && ((near && arc_hit(dx, dy, 330, 145)) || round_end(330)))
             || (level > 50 && ((near && arc_hit(dx, dy, 660, 150)) || round_end(660)))
     };
-    paint_shape(painter, layout, center, 19, Rgba::new(160, 160, 164, 255), &waves);
+    paint_shape(
+        painter,
+        layout,
+        center,
+        19,
+        Rgba::new(160, 160, 164, 255),
+        &waves,
+    );
 }
 
 /// The designed brightness mark: a sun drawn as a round core with eight
@@ -873,15 +979,22 @@ fn hud_sun(painter: &mut Painter<'_>, layout: Layout, center: Point) {
         (0, -1000),
         (707, -707),
     ];
-    paint_shape(painter, layout, center, 17, Rgba::new(217, 217, 217, 255), &|u, v| {
-        if u * u + v * v <= 560 * 560 {
-            return true;
-        }
-        PETALS.iter().any(|&(dx, dy)| {
-            let (cx, cy) = (dx * 640 / 1000, dy * 640 / 1000);
-            (u - cx) * (u - cx) + (v - cy) * (v - cy) <= 300 * 300
-        })
-    });
+    paint_shape(
+        painter,
+        layout,
+        center,
+        17,
+        Rgba::new(217, 217, 217, 255),
+        &|u, v| {
+            if u * u + v * v <= 560 * 560 {
+                return true;
+            }
+            PETALS.iter().any(|&(dx, dy)| {
+                let (cx, cy) = (dx * 640 / 1000, dy * 640 / 1000);
+                (u - cx) * (u - cx) + (v - cy) * (v - cy) <= 300 * 300
+            })
+        },
+    );
 }
 
 /// The volume (right) or brightness (left) indicator from the design: a
@@ -923,14 +1036,25 @@ fn hud_bar(
     style.border_width = 1;
     style.inner_highlight = Rgba::new(255, 255, 255, 34);
     style.noise_alpha = 3;
-    let _ = frost(painter, layout, pill, CornerRadii::all(round), style, 0x4d00_0000 ^ left as u32);
+    let _ = frost(
+        painter,
+        layout,
+        pill,
+        CornerRadii::all(round),
+        style,
+        0x4d00_0000 ^ left as u32,
+    );
     let fill_h = pill.height * level.clamp(0, 100) / 100;
     if fill_h > 0 {
         let top = pill.y + pill.height - fill_h;
         let level_rect = Rect::new(pill.x, top, pill.width, fill_h);
         let grey = Rgba::new(192, 192, 192, 51);
         if painter.set_clip(layout.rect(level_rect)) {
-            painter.fill_rounded_rect(layout.rect(pill), layout.radii(CornerRadii::all(round)), grey);
+            painter.fill_rounded_rect(
+                layout.rect(pill),
+                layout.radii(CornerRadii::all(round)),
+                grey,
+            );
             if fill_h < pill.height - 2 {
                 painter.fill_rounded_rect(
                     layout.rect(Rect::new(pill.x, top, pill.width, 1)),
@@ -1258,16 +1382,28 @@ pub(super) fn draw_notify_stack(
         painter.fill_rounded_rect(
             layout.rect(DND_PILL),
             radii,
-            if on { Rgba::new(46, 120, 232, 240) } else { Rgba::new(219, 221, 223, 240) },
+            if on {
+                Rgba::new(46, 120, 232, 240)
+            } else {
+                Rgba::new(219, 221, 223, 240)
+            },
         );
         centered_text(
             painter,
             layout,
             font,
             DND_PILL,
-            if on { "Do not disturb: On" } else { "Do not disturb: Off" },
+            if on {
+                "Do not disturb: On"
+            } else {
+                "Do not disturb: Off"
+            },
             11,
-            if on { Color::rgb(255, 255, 255) } else { Color::rgb(40, 44, 48) },
+            if on {
+                Color::rgb(255, 255, 255)
+            } else {
+                Color::rgb(40, 44, 48)
+            },
         );
     }
 }
@@ -1283,9 +1419,26 @@ pub(super) const CONTEXT_LABELS: [&str; 4] = [
 
 /// Files' right-click menus, as designed: one for an item, one for the
 /// empty space, and the item's "More options".
-const FILES_ITEM_MENU: [&str; 6] = ["Open", "Properties", "Scan with Shield", "Copy", "Cut", "More options"];
-const FILES_SPACE_MENU: [&str; 7] = ["", "New folder", "New file", "Paste", "Open in terminal", "", "Refresh"];
+const FILES_ITEM_MENU: [&str; 6] = [
+    "Open",
+    "Properties",
+    "Scan with Shield",
+    "Copy",
+    "Cut",
+    "More options",
+];
+const FILES_SPACE_MENU: [&str; 7] = [
+    "",
+    "New folder",
+    "New file",
+    "Paste",
+    "Open in terminal",
+    "",
+    "Refresh",
+];
 const FILES_MORE_MENU: [&str; 4] = ["Rename", "Delete", "", "Copy path"];
+/// A desktop item's menu.
+const DESK_ITEM_MENU: [&str; 3] = ["Open", "Rename", "Delete"];
 const FILES_MENU_WIDTH: i32 = 124;
 const FILES_MENU_PITCH: i32 = 18;
 
@@ -1294,6 +1447,7 @@ pub(super) fn context_rows(state: &DesktopState) -> usize {
         1 => FILES_ITEM_MENU.len(),
         2 => FILES_SPACE_MENU.len(),
         3 => FILES_MORE_MENU.len(),
+        4 => DESK_ITEM_MENU.len(),
         _ if state.ctx_app.is_some() => 2,
         _ => CONTEXT_LABELS.len(),
     }
@@ -1302,6 +1456,7 @@ pub(super) fn context_rows(state: &DesktopState) -> usize {
 fn files_menu_label(state: &DesktopState, index: usize) -> &'static str {
     match (state.ctx_files, index) {
         (1, _) => FILES_ITEM_MENU[index],
+        (4, _) => DESK_ITEM_MENU.get(index).copied().unwrap_or(""),
         (2, 0) if SHOW_HIDDEN.load(Ordering::Relaxed) => "Hide hidden items",
         (2, 0) => "Show hidden items",
         (2, 5) => {
@@ -1348,7 +1503,12 @@ fn menu_row(state: &DesktopState, panel: Rect, index: usize) -> Rect {
     if state.ctx_files == 0 {
         return context_row(panel, index);
     }
-    Rect::new(panel.x + 9, panel.y + 11 + index as i32 * FILES_MENU_PITCH, panel.width - 18, 16)
+    Rect::new(
+        panel.x + 9,
+        panel.y + 11 + index as i32 * FILES_MENU_PITCH,
+        panel.width - 18,
+        16,
+    )
 }
 
 fn context_label(state: &DesktopState, index: usize) -> &'static str {
@@ -1397,7 +1557,8 @@ impl DesktopState {
         if !parts.grid.contains(at) {
             return false;
         }
-        let item = (0..self.files_entry_count).find(|&index| files_cell(parts.grid, index).contains(at));
+        let item =
+            (0..self.files_entry_count).find(|&index| files_cell(parts.grid, index).contains(at));
         self.open_context_menu(at);
         self.files_searching = false;
         self.files_path_editing = false;
@@ -1441,11 +1602,8 @@ impl DesktopState {
                 self.motion_until_ns = self.motion_until_ns.max(now + 360_000_000);
             }
             (2, 0) => self.files_toggle_show_hidden(),
-            (2, 1) => {
-                self.files_mode = FilesMode::NamingFolder;
-                self.name_input.clear();
-            }
-            (2, 2) => self.files_new_file(),
+            (2, 1) => self.files_create_new(true),
+            (2, 2) => self.files_create_new(false),
             (2, 3) => self.files_paste(),
             (2, 4) => {
                 self.terminal_cd = self.files_path;
@@ -1453,6 +1611,16 @@ impl DesktopState {
             }
             (2, 5) => self.files_toggle_folder_lock(),
             (2, _) => self.files_reload(),
+            (4, _) => {
+                let Some(item) = super::icons::get().selected else {
+                    return;
+                };
+                match index {
+                    0 => self.desk_open(item),
+                    1 => self.desk_begin_rename(item),
+                    _ => self.desk_delete(item),
+                }
+            }
             (_, 0) => self.files_begin_rename(),
             (_, 1) => self.files_delete_selected(),
             (_, 2) => self.files_toggle_hidden_selected(),
@@ -1515,43 +1683,14 @@ impl DesktopState {
             return;
         }
         match index {
-            0 => {
-                self.open_files();
-                self.files_mode = FilesMode::NamingFolder;
-                self.name_input.clear();
-            }
-            1 => {
-                self.open_files();
-                self.files_new_file();
-            }
+            0 => self.desk_create(true, self.ctx_origin),
+            1 => self.desk_create(false, self.ctx_origin),
             2 => {
                 self.files_reload();
                 self.notes_reload();
             }
             _ => self.set_app(DesktopApp::Terminal),
         }
-    }
-
-    fn files_new_file(&mut self) {
-        for number in 1..100u32 {
-            let mut name: shell::Text<40> = shell::Text::new();
-            if number == 1 {
-                let _ = name.push_str_checked("New file");
-            } else {
-                let mut suffix = ClockBuffer::new();
-                let _ = write!(suffix, "New file {number}");
-                let _ = name.push_str_checked(suffix.as_str());
-            }
-            let target = self.files_child_path(name.as_str());
-            if let Ok(descriptor) = vfs::open_file(target.as_str(), true, true, false, 0o644, true)
-            {
-                let _ = vfs::close(descriptor);
-                self.files_set_status("file created");
-                self.files_reload();
-                return;
-            }
-        }
-        self.files_set_status("could not create a file here");
     }
 
     pub(super) fn context_key(&mut self, key: DesktopKey) -> Option<DesktopAction> {
@@ -1565,11 +1704,19 @@ impl DesktopState {
             }
             DesktopKey::Down | DesktopKey::Tab => {
                 let rows = context_rows(self);
-                self.ctx_focus = if self.ctx_focus >= rows { 0 } else { (self.ctx_focus + 1) % rows }
+                self.ctx_focus = if self.ctx_focus >= rows {
+                    0
+                } else {
+                    (self.ctx_focus + 1) % rows
+                }
             }
             DesktopKey::Up => {
                 let rows = context_rows(self);
-                self.ctx_focus = if self.ctx_focus >= rows { rows - 1 } else { (self.ctx_focus + rows - 1) % rows }
+                self.ctx_focus = if self.ctx_focus >= rows {
+                    rows - 1
+                } else {
+                    (self.ctx_focus + rows - 1) % rows
+                }
             }
             DesktopKey::Activate if self.ctx_focus < context_rows(self) => {
                 let index = self.ctx_focus;
@@ -1670,7 +1817,13 @@ pub(super) fn draw_context(
     }
 }
 
-fn draw_files_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, state: &DesktopState, now: u64) {
+fn draw_files_menu(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    state: &DesktopState,
+    now: u64,
+) {
     let panel = menu_panel(state);
     let pop = ease_out_milli(progress_of(now, state.ctx_at_ns, 220_000_000)) as i32;
     if pop < 30 {
@@ -1684,11 +1837,22 @@ fn draw_files_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, 
     style.border_width = 1;
     style.inner_highlight = Rgba::new(255, 255, 255, 24);
     style.noise_alpha = 3;
-    let _ = frost(painter, layout, panel, CornerRadii::all(19), style, 0x9c72_0001);
+    let _ = frost(
+        painter,
+        layout,
+        panel,
+        CornerRadii::all(19),
+        style,
+        0x9c72_0001,
+    );
     let white = Color::rgb(255, 255, 255);
     for index in 0..context_rows(state) {
         let row = menu_row(state, panel, index);
-        let lit = if index == state.ctx_focus { 1_000 } else { hover_amount(10, index) };
+        let lit = if index == state.ctx_focus {
+            1_000
+        } else {
+            hover_amount(10, index)
+        };
         if lit > 0 {
             painter.fill_rounded_rect(
                 layout.rect(row),
@@ -1696,9 +1860,25 @@ fn draw_files_menu(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, 
                 Rgba::new(69, 155, 248, (lit * 255 / 1_000) as u8),
             );
         }
-        text(painter, layout, font, Point::new(row.x + 7, row.y + 3), context_label(state, index), 10, white);
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(row.x + 7, row.y + 3),
+            context_label(state, index),
+            10,
+            white,
+        );
         if state.ctx_files == 1 && index == FILES_ITEM_MENU.len() - 1 {
-            text(painter, layout, font, Point::new(row.right() - 12, row.y + 3), ">", 10, white);
+            text(
+                painter,
+                layout,
+                font,
+                Point::new(row.right() - 12, row.y + 3),
+                ">",
+                10,
+                white,
+            );
         }
     }
 }

@@ -402,6 +402,57 @@ pub struct Store {
     pub detail: Option<usize>,
     /// First grid row shown.
     pub scroll: usize,
+    /// The last boot's list has been looked for.
+    cache_read: bool,
+}
+
+/// The guest's application list as last published, so Linux apps stay in
+/// the grid and the Store while Linux starts (a launch then waits for it).
+/// Under `/data`, so programs can read it but not change it.
+const CACHE_PATH: &str = "/data/LINUXAPP.DAT";
+const CACHE_MAGIC: &[u8; 4] = b"ALA1";
+const CACHE_RECORD: usize = 48 + 112 + 24;
+pub const CACHE_MAX_BYTES: usize = 8 + LINUX_MAX_APPS * CACHE_RECORD;
+
+/// The cache file's bytes for `apps`: magic, count, then fixed records.
+pub fn encode_cache(apps: &[LinuxApp], out: &mut alloc::vec::Vec<u8>) {
+    out.clear();
+    out.extend_from_slice(CACHE_MAGIC);
+    let count = apps.len().min(LINUX_MAX_APPS);
+    out.extend_from_slice(&(count as u32).to_le_bytes());
+    for app in apps.iter().take(count) {
+        out.extend_from_slice(&app.name);
+        out.extend_from_slice(&app.exec);
+        out.extend_from_slice(&app.category);
+    }
+}
+
+/// Reads a cache file (it came from disk and, before that, the guest): the
+/// number of apps put in `out`, or `None` if it is not exactly well formed.
+/// Every text field ends in a NUL.
+pub fn decode_cache(bytes: &[u8], out: &mut [LinuxApp; LINUX_MAX_APPS]) -> Option<usize> {
+    if bytes.get(..4)? != CACHE_MAGIC {
+        return None;
+    }
+    let count = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+    if count > LINUX_MAX_APPS || bytes.len() != 8 + count.checked_mul(CACHE_RECORD)? {
+        return None;
+    }
+    for (index, slot) in out.iter_mut().enumerate().take(count) {
+        let at = 8 + index * CACHE_RECORD;
+        let record = bytes.get(at..at + CACHE_RECORD)?;
+        let mut app = LinuxApp::EMPTY;
+        app.name.copy_from_slice(record.get(..48)?);
+        app.exec.copy_from_slice(record.get(48..160)?);
+        app.category.copy_from_slice(record.get(160..)?);
+        for field in [&mut app.name[..], &mut app.exec[..], &mut app.category[..]] {
+            if let Some(last) = field.last_mut() {
+                *last = 0;
+            }
+        }
+        *slot = app;
+    }
+    Some(count)
 }
 
 pub const QUERY_MAX: usize = 24;
@@ -415,7 +466,9 @@ unsafe impl Sync for Global {}
 
 static STORE: Global = Global(core::cell::UnsafeCell::new(Store::new()));
 
+#[track_caller]
 pub fn get() -> &'static mut Store {
+    crate::scheduler::expect_desktop();
     // SAFETY: single user (the desktop loop).
     unsafe { &mut *STORE.0.get() }
 }
@@ -435,6 +488,40 @@ impl Store {
             query_len: 0,
             detail: None,
             scroll: 0,
+            cache_read: false,
+        }
+    }
+
+    /// The last boot's list, while the guest has not published one yet.
+    fn read_cache(&mut self) {
+        let mut bytes = alloc::vec![0u8; CACHE_MAX_BYTES + 1];
+        let Ok(descriptor) = crate::vfs::open_file(CACHE_PATH, false, false, false, 0, false)
+        else {
+            return;
+        };
+        let read = crate::vfs::read(descriptor, &mut bytes);
+        let _ = crate::vfs::close(descriptor);
+        let Ok(length) = read else {
+            return;
+        };
+        if let Some(count) = bytes
+            .get(..length)
+            .and_then(|bytes| decode_cache(bytes, &mut self.apps))
+        {
+            self.count = count;
+            crate::serial::format(format_args!(
+                "AEROS_STORE_CACHE apps={count}
+"
+            ));
+        }
+    }
+
+    fn write_cache(&self) {
+        let mut bytes = alloc::vec::Vec::new();
+        encode_cache(&self.apps[..self.count.min(LINUX_MAX_APPS)], &mut bytes);
+        if let Ok(descriptor) = crate::vfs::open_file(CACHE_PATH, true, false, true, 0o644, true) {
+            let _ = crate::vfs::write(descriptor, &bytes, false);
+            let _ = crate::vfs::close(descriptor);
         }
     }
 
@@ -553,8 +640,17 @@ impl Store {
 
     /// Picks up a changed application list / install state from the guest.
     pub fn tick(&mut self) {
+        if !self.cache_read {
+            self.cache_read = true;
+            if !self.listed() {
+                self.read_cache();
+            }
+        }
         if let Some((count, state)) = svm::linux_apps(&mut self.seen, &mut self.apps) {
             self.count = count;
+            if state != 1 && count > 0 {
+                self.write_cache();
+            }
             self.install = match state {
                 1 => InstallState::Installing,
                 2 => InstallState::Done,
@@ -583,6 +679,7 @@ impl Store {
                 len += 1;
             }
         }
+        crate::desktop::note_linux_launch();
         svm::linux_command(3, [0; 4], &command[..len]);
         self.install = InstallState::Installing;
         self.installing = Some(index);
@@ -595,6 +692,7 @@ impl Store {
         let Some(app) = self.app(index) else {
             return false;
         };
+        crate::desktop::note_linux_launch();
         svm::linux_command(3, [0; 4], app.exec_str().as_bytes());
         true
     }

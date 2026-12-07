@@ -235,10 +235,12 @@ pub fn run(filter: &Filter, data: &[u8; DATA_BYTES]) -> u32 {
     RET_KILL_PROCESS
 }
 
+#[cfg(feature = "boot-test")]
 const fn ins(code: u16, jt: u8, jf: u8, k: u32) -> Instruction {
     Instruction { code, jt, jf, k }
 }
 
+#[cfg(feature = "boot-test")]
 pub fn self_test() -> bool {
     let data = |number: u32, first: u64| data_bytes(number, 0, &[first, 0, 0, 0, 0, 0]);
 

@@ -98,7 +98,7 @@ pub enum MountError {
     Full,
 }
 
-const SHM_BACKING: &str = "/tmp/.dev/shm";
+const SHM_BACKING: &str = "/tmp/.shm";
 static SHM_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn below(path: &str, prefix: &str) -> Option<usize> {
@@ -112,7 +112,6 @@ pub fn resolve(path: &str) -> Option<Mapped> {
     // `/dev/shm` is a directory of memory files in the tmpfs (`posixshm`).
     if let Some(at) = below(path, "/dev/shm") {
         if !SHM_READY.swap(true, core::sync::atomic::Ordering::AcqRel) {
-            let _ = crate::vfs::create_directory("/tmp/.dev", 0o755);
             let _ = crate::vfs::create_directory(SHM_BACKING, 0o1777);
         }
         return Some(Mapped::join(SHM_BACKING, &path[at..]));

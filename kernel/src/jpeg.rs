@@ -186,9 +186,10 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Receives and sign-extends an `s`-bit coefficient.
+    /// Receives and sign-extends an `s`-bit coefficient. Callers refuse a
+    /// size over 16; one here reads as 0 instead of overflowing a shift.
     fn receive_extend(&mut self, s: u32) -> i32 {
-        if s == 0 {
+        if s == 0 || s > 16 {
             return 0;
         }
         let value = self.bits(s) as i32;
@@ -487,6 +488,11 @@ impl Decoder<'_> {
         if self.width * self.height > MAX_PIXELS {
             return Err(ImageError::TooLarge);
         }
+        // Every 8x8 block costs at least two bits (its DC code and end of
+        // block), so a file far too short for the size it claims is refused.
+        if self.width * self.height / 256 > self.data.len() {
+            return Err(ImageError::Corrupt);
+        }
         if !(count == 1 || count == 3) || body.len() < 6 + count * 3 {
             return Err(ImageError::Unsupported);
         }
@@ -660,8 +666,11 @@ impl Decoder<'_> {
                                         return Err(ImageError::Corrupt);
                                     }
                                     let s = reader.decode(&dc)? as u32;
+                                    if s > 16 {
+                                        return Err(ImageError::Corrupt);
+                                    }
                                     let diff = reader.receive_extend(s);
-                                    predictor += diff;
+                                    predictor = predictor.wrapping_add(diff);
                                     block[0] = (predictor << al) as i16;
                                 } else if reader.bit() != 0 {
                                     block[0] |= 1 << al;
@@ -790,6 +799,46 @@ fn clamp8(value: i32) -> u8 {
 
 /// Where pixel (x, y) of the stored picture lands after applying an EXIF
 /// orientation (1 = as stored).
+/// Two hand-made files that crashed the decoder (overflow checks are on in
+/// release): a progressive DC code meaning a 200-bit coefficient, and a
+/// baseline block whose coefficients overflowed the 32-bit IDCT. The first
+/// must be refused, the second decoded.
+#[cfg(feature = "boot-test")]
+pub fn crafted_self_test() -> bool {
+    let quant = |out: &mut alloc::vec::Vec<u8>| {
+        out.extend_from_slice(&[0xff, 0xdb, 0, 67, 0]);
+        out.extend_from_slice(&[0xff; 64]);
+    };
+    let frame = |out: &mut alloc::vec::Vec<u8>, marker: u8| {
+        out.extend_from_slice(&[0xff, marker, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+    };
+    let mut progressive = alloc::vec::Vec::new();
+    progressive.extend_from_slice(&[0xff, 0xd8]);
+    quant(&mut progressive);
+    frame(&mut progressive, 0xc2);
+    progressive.extend_from_slice(&[0xff, 0xc4, 0, 20, 0x00, 1]);
+    progressive.extend_from_slice(&[0; 15]);
+    progressive.push(200);
+    progressive.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0x00, 0, 0, 0]);
+    progressive.extend_from_slice(&[0x00, 0xff, 0xd9]);
+
+    let mut baseline = alloc::vec::Vec::new();
+    baseline.extend_from_slice(&[0xff, 0xd8]);
+    quant(&mut baseline);
+    frame(&mut baseline, 0xc0);
+    baseline.extend_from_slice(&[0xff, 0xc4, 0, 20, 0x00, 1]);
+    baseline.extend_from_slice(&[0; 15]);
+    baseline.push(0x0f);
+    baseline.extend_from_slice(&[0xff, 0xc4, 0, 21, 0x10, 0, 2]);
+    baseline.extend_from_slice(&[0; 14]);
+    baseline.extend_from_slice(&[0x1f, 0x00]);
+    baseline.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0x00, 0, 63, 0]);
+    // DC +32767, then a run of one and +32767 (row 1, column 0), then EOB.
+    baseline.extend_from_slice(&[0x7f, 0xff, 0x00, 0x3f, 0xff, 0x00, 0xbf, 0xff, 0xd9]);
+
+    decode(&progressive).is_err() && decode(&baseline).is_ok()
+}
+
 fn orient(orientation: u8, x: usize, y: usize, w: usize, h: usize) -> (usize, usize) {
     match orientation {
         2 => (w - 1 - x, y),
@@ -860,7 +909,7 @@ fn decode_sequential(
     if s > 16 {
         return Err(ImageError::Corrupt);
     }
-    *predictor += reader.receive_extend(s);
+    *predictor = predictor.wrapping_add(reader.receive_extend(s));
     block[0] = *predictor as i16;
     let mut k = 1;
     while k < 64 {
@@ -952,11 +1001,8 @@ fn decode_ac_refine(
                 let position = ZIGZAG[k];
                 if block[position] != 0 {
                     if reader.bit() != 0 && (block[position] & p1) == 0 {
-                        if block[position] >= 0 {
-                            block[position] += p1;
-                        } else {
-                            block[position] += m1;
-                        }
+                        let step = if block[position] >= 0 { p1 } else { m1 };
+                        block[position] = block[position].wrapping_add(step);
                     }
                 } else {
                     r -= 1;
@@ -977,11 +1023,8 @@ fn decode_ac_refine(
         while k <= se {
             let position = ZIGZAG[k];
             if block[position] != 0 && reader.bit() != 0 && (block[position] & p1) == 0 {
-                if block[position] >= 0 {
-                    block[position] += p1;
-                } else {
-                    block[position] += m1;
-                }
+                let step = if block[position] >= 0 { p1 } else { m1 };
+                block[position] = block[position].wrapping_add(step);
             }
             k += 1;
         }
@@ -990,28 +1033,30 @@ fn decode_ac_refine(
     Ok(())
 }
 
-const CONST_BITS: i32 = 13;
-const PASS1_BITS: i32 = 2;
-const FIX_0_298631336: i32 = 2446;
-const FIX_0_390180644: i32 = 3196;
-const FIX_0_541196100: i32 = 4433;
-const FIX_0_765366865: i32 = 6270;
-const FIX_0_899976223: i32 = 7373;
-const FIX_1_175875602: i32 = 9633;
-const FIX_1_501321110: i32 = 12299;
-const FIX_1_847759065: i32 = 15137;
-const FIX_1_961570560: i32 = 16069;
-const FIX_2_053119869: i32 = 16819;
-const FIX_2_562915447: i32 = 20995;
-const FIX_3_072711026: i32 = 25172;
+const CONST_BITS: i64 = 13;
+const PASS1_BITS: i64 = 2;
+const FIX_0_298631336: i64 = 2446;
+const FIX_0_390180644: i64 = 3196;
+const FIX_0_541196100: i64 = 4433;
+const FIX_0_765366865: i64 = 6270;
+const FIX_0_899976223: i64 = 7373;
+const FIX_1_175875602: i64 = 9633;
+const FIX_1_501321110: i64 = 12299;
+const FIX_1_847759065: i64 = 15137;
+const FIX_1_961570560: i64 = 16069;
+const FIX_2_053119869: i64 = 16819;
+const FIX_2_562915447: i64 = 20995;
+const FIX_3_072711026: i64 = 25172;
 
-fn descale(value: i32, bits: i32) -> i32 {
+fn descale(value: i64, bits: i64) -> i64 {
     (value + (1 << (bits - 1))) >> bits
 }
 
 /// One 1-D pass of the accurate integer IDCT over 8 inputs; returns the 8
-/// outputs before the final descaling.
-fn idct_1d(i: [i32; 8]) -> [i32; 8] {
+/// outputs before the final descaling. In 64 bits: a crafted file's
+/// coefficients (up to 32767 x 65535) overflow the usual 32-bit arithmetic,
+/// which panics with overflow checks on; real photos give the same result.
+fn idct_1d(i: [i64; 8]) -> [i64; 8] {
     let z2 = i[2];
     let z3 = i[6];
     let z1 = (z2 + z3) * FIX_0_541196100;
@@ -1057,10 +1102,10 @@ fn idct_1d(i: [i32; 8]) -> [i32; 8] {
 
 /// Dequantizes a coefficient block (natural order) and produces 8x8 samples.
 fn idct_block(coefficients: &[i16], quant: &[u16; 64], output: &mut [u8; 64]) {
-    let mut workspace = [0i32; 64];
+    let mut workspace = [0i64; 64];
     for column in 0..8 {
         let get =
-            |row: usize| coefficients[row * 8 + column] as i32 * quant[row * 8 + column] as i32;
+            |row: usize| coefficients[row * 8 + column] as i64 * quant[row * 8 + column] as i64;
         if (1..8).all(|row| coefficients[row * 8 + column] == 0) {
             let dc = get(0) << PASS1_BITS;
             for row in 0..8 {
@@ -1089,7 +1134,8 @@ fn idct_block(coefficients: &[i16], quant: &[u16; 64], output: &mut [u8; 64]) {
             line[0], line[1], line[2], line[3], line[4], line[5], line[6], line[7],
         ]);
         for (column, value) in result.iter().enumerate() {
-            output[row * 8 + column] = clamp8(descale(*value, CONST_BITS + PASS1_BITS + 3) + 128);
+            let sample = descale(*value, CONST_BITS + PASS1_BITS + 3) + 128;
+            output[row * 8 + column] = sample.clamp(0, 255) as u8;
         }
     }
 }

@@ -258,18 +258,22 @@ pub unsafe fn take_control(
     system_table: *mut SystemTable,
 ) -> Result<BootState, BootError> {
     if system_table.is_null()
+        // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
         || unsafe { (*system_table).header.signature } != SYSTEM_TABLE_SIGNATURE
     {
         return Err(failure(BootStage::SystemTable, 1));
     }
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let services = unsafe { (*system_table).boot_services };
     if services.is_null() {
         return Err(failure(BootStage::BootServices, 2));
     }
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let framebuffer = unsafe { locate_framebuffer(services) }?;
     unsafe { record_boot_partition(services, image) };
     let rsdp = unsafe { find_rsdp(system_table) };
     let mut ap_trampoline = 0x000f_f000u64;
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let trampoline_status = unsafe { ((*services).allocate_pages)(1, 2, 1, &mut ap_trampoline) };
     if trampoline_status != SUCCESS
         || ap_trampoline == 0
@@ -293,6 +297,7 @@ pub unsafe fn take_control(
         let mut descriptor_size = 0usize;
         let mut descriptor_version = 0u32;
         let map_pointer = MEMORY_MAP.0.get().cast::<MemoryDescriptor>();
+        // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
         let map_status = unsafe {
             ((*services).get_memory_map)(
                 &mut map_size,
@@ -311,6 +316,7 @@ pub unsafe fn take_control(
         if descriptor_size < core::mem::size_of::<MemoryDescriptor>() || descriptor_size == 0 {
             return Err(failure(BootStage::MemoryMap, 3));
         }
+        // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
         let exit_status = unsafe { ((*services).exit_boot_services)(image, map_key) };
         if exit_status == SUCCESS {
             let memory = unsafe { collect_memory_map(map_size, descriptor_size) };
@@ -337,10 +343,12 @@ pub fn boot_partition_start() -> Option<u64> {
 }
 
 /// Finds the hard-drive node of the loaded image's device path.
+// SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
 unsafe fn record_boot_partition(services: *mut BootServices, image: Handle) {
     type HandleProtocol =
         unsafe extern "efiapi" fn(Handle, *const Guid, *mut *mut c_void) -> Status;
     let handle_protocol: HandleProtocol =
+        // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
         unsafe { core::mem::transmute::<usize, HandleProtocol>((*services).handle_protocol) };
     let mut loaded: *mut c_void = core::ptr::null_mut();
     if unsafe { handle_protocol(image, &LOADED_IMAGE_GUID, &mut loaded) } != SUCCESS
@@ -348,9 +356,11 @@ unsafe fn record_boot_partition(services: *mut BootServices, image: Handle) {
     {
         return;
     }
+    // SAFETY: the loaded-image protocol the firmware returned; its device handle is at byte 24.
     let device = unsafe { core::ptr::read_unaligned(loaded.cast::<u8>().add(24).cast::<Handle>()) };
     let mut path: *mut c_void = core::ptr::null_mut();
     if device.is_null()
+        // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
         || unsafe { handle_protocol(device, &DEVICE_PATH_GUID, &mut path) } != SUCCESS
         || path.is_null()
     {
@@ -358,16 +368,19 @@ unsafe fn record_boot_partition(services: *mut BootServices, image: Handle) {
     }
     let mut node = path.cast::<u8>();
     for _ in 0..32 {
+        // SAFETY: a device-path node of the firmware's (nodes are at least 4 bytes, checked below; at most 32 are walked).
         let (kind, subtype) = unsafe { (*node, *node.add(1)) };
         let length = unsafe { core::ptr::read_unaligned(node.add(2).cast::<u16>()) } as usize;
         if kind == 0x7f && subtype == 0xff || length < 4 {
             return;
         }
         if kind == 4 && subtype == 1 && length >= 42 {
+            // SAFETY: a hard-drive node, at least 42 bytes (checked).
             let start = unsafe { core::ptr::read_unaligned(node.add(8).cast::<u64>()) };
             BOOT_PARTITION_START.store(start, Ordering::Release);
             return;
         }
+        // SAFETY: the next node of the same firmware path (length >= 4).
         node = unsafe { node.add(length) };
     }
 }
@@ -379,6 +392,7 @@ pub unsafe fn console_print(system_table: *mut SystemTable, text: &str) {
     if system_table.is_null() {
         return;
     }
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let output = unsafe { (*system_table).console_out };
     if output.is_null() {
         return;
@@ -387,12 +401,14 @@ pub unsafe fn console_print(system_table: *mut SystemTable, text: &str) {
     for (slot, unit) in wide[..127].iter_mut().zip(text.encode_utf16()) {
         *slot = unit;
     }
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let print = unsafe { *output.cast::<u8>().add(8).cast::<OutputString>() };
     unsafe { print(output, wide.as_ptr()) };
 }
 
 unsafe fn locate_framebuffer(services: *mut BootServices) -> Result<FrameBufferInfo, BootError> {
     let mut interface: *mut c_void = core::ptr::null_mut();
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let status = unsafe {
         ((*services).locate_protocol)(&raw const GOP_GUID, core::ptr::null_mut(), &mut interface)
     };
@@ -407,24 +423,29 @@ unsafe fn locate_framebuffer(services: *mut BootServices) -> Result<FrameBufferI
         });
     }
     let graphics = interface.cast::<GraphicsOutputProtocol>();
+    // SAFETY: the graphics protocol the firmware returned (not null, checked above).
     let mode = unsafe { (*graphics).mode };
     if mode.is_null() {
         return Err(failure(BootStage::GraphicsMode, 5));
     }
+    // SAFETY: as above.
     let info = unsafe { (*mode).info };
     if info.is_null() {
         return Err(failure(BootStage::GraphicsMode, 6));
     }
+    // SAFETY: as above.
     let format = match unsafe { (*info).pixel_format } {
         0 => PixelFormat::Rgb,
         1 => PixelFormat::Bgr,
         2 => PixelFormat::Bitmask {
+            // SAFETY: as above.
             red: unsafe { (*info).pixel_information.red_mask },
             green: unsafe { (*info).pixel_information.green_mask },
             blue: unsafe { (*info).pixel_information.blue_mask },
         },
         _ => return Err(failure(BootStage::PixelFormat, 7)),
     };
+    // SAFETY: as above.
     let address = unsafe { (*mode).frame_buffer_base };
     let size = unsafe { (*mode).frame_buffer_size };
     let width = unsafe { (*info).horizontal_resolution as usize };
@@ -443,6 +464,7 @@ unsafe fn locate_framebuffer(services: *mut BootServices) -> Result<FrameBufferI
     })
 }
 
+// SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
 unsafe fn find_rsdp(system_table: *mut SystemTable) -> u64 {
     let count = unsafe { (*system_table).table_entries }.min(4096);
     let tables = unsafe { (*system_table).configuration_table };
@@ -451,6 +473,7 @@ unsafe fn find_rsdp(system_table: *mut SystemTable) -> u64 {
     }
     let mut acpi1 = 0u64;
     for index in 0..count {
+        // SAFETY: one of the firmware's configuration tables; `index` < its count (capped at 4096).
         let entry = unsafe { &*tables.add(index) };
         if entry.vendor_guid == ACPI2_GUID {
             return entry.vendor_table as usize as u64;
@@ -466,6 +489,7 @@ unsafe fn collect_memory_map(size: usize, stride: usize) -> BootMemoryMap {
     let mut map = BootMemoryMap::empty();
     let base = MEMORY_MAP.0.get().cast::<u8>();
     for index in 0..size / stride {
+        // SAFETY: a descriptor inside the memory-map buffer the firmware filled; `index` < size / stride.
         let descriptor = unsafe {
             core::ptr::read_unaligned(base.add(index * stride).cast::<MemoryDescriptor>())
         };
@@ -555,6 +579,7 @@ fn hardware_random() -> (u64, bool) {
         for _ in 0..16 {
             let value: u64;
             let valid: u8;
+            // SAFETY: `rdrand` only writes its two outputs.
             unsafe {
                 core::arch::asm!("rdrand {}", "setc {}", out(reg) value, out(reg_byte) valid, options(nomem, nostack));
             }
@@ -565,6 +590,7 @@ fn hardware_random() -> (u64, bool) {
             }
         }
     }
+    // SAFETY: reading the time-stamp counter has no side effects.
     let tsc = unsafe { core::arch::x86_64::_rdtsc() };
     // The counter is mixed in either way, so a weak generator still varies.
     (
@@ -578,6 +604,7 @@ fn hardware_random() -> (u64, bool) {
 pub fn image_base(entry: usize) -> Option<usize> {
     let mut page = entry & !0xfff;
     for _ in 0..(160 * 1024 * 1024 / 4096) {
+        // SAFETY: pages of the loaded image, walked down from its entry point (the firmware maps the whole image).
         let header = unsafe { core::slice::from_raw_parts(page as *const u8, 4096) };
         if let Some(pe) = crate::aslr::parse(header)
             && page + pe.entry_rva == entry
@@ -605,10 +632,12 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
         None
     };
     if system_table.is_null()
+        // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
         || unsafe { (*system_table).header.signature } != SYSTEM_TABLE_SIGNATURE
     {
         return fail(1);
     }
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let services = unsafe { (*system_table).boot_services };
     if services.is_null() {
         return fail(1);
@@ -617,6 +646,7 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
         return fail(2);
     };
     let Some(pe) =
+        // SAFETY: the first page of the loaded image (its headers).
         crate::aslr::parse(unsafe { core::slice::from_raw_parts(base as *const u8, 4096) })
     else {
         return fail(2);
@@ -631,6 +661,7 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
     let mut descriptor_size = 0usize;
     let mut descriptor_version = 0u32;
     let map_pointer = MEMORY_MAP.0.get().cast::<MemoryDescriptor>();
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let status = unsafe {
         ((*services).get_memory_map)(
             &mut map_size,
@@ -649,6 +680,7 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
     let mut count = 0;
     let map_base = MEMORY_MAP.0.get().cast::<u8>();
     for index in 0..map_size / descriptor_size {
+        // SAFETY: a descriptor inside the memory-map buffer the firmware filled; `index` < size / stride.
         let descriptor = unsafe {
             core::ptr::read_unaligned(
                 map_base
@@ -681,6 +713,7 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
         let mut address = start;
         // Address allocation, as loader code (so it stays executable).
         let status =
+            // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
             unsafe { ((*services).allocate_pages)(2, 1, size / 4096, &mut address as *mut u64) };
         if status == SUCCESS && address == start {
             chosen = Some(start as usize);
@@ -695,8 +728,27 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
         return fail(5);
     };
 
+    // The headers and every section must fit the new place before anything
+    // is copied there (`aslr::parse` doesn't check section ranges).
+    let fits = pe.size_of_headers <= size
+        && pe.sections[..pe.section_count].iter().all(|section| {
+            section
+                .rva
+                .checked_add(section.raw_size.min(section.virtual_size))
+                .is_some_and(|end| end <= size)
+        });
+    if !fits {
+        // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
+        let free_pages: unsafe extern "efiapi" fn(u64, usize) -> Status =
+            unsafe { core::mem::transmute((*services).free_pages) };
+        // SAFETY: as above; the pages allocated for the copy.
+        unsafe { free_pages(new_base as u64, size / 4096) };
+        return fail(6);
+    }
     // Copy what the image holds (headers and each section's data); the rest,
     // including the large zeroed working memory, is zero in the new place.
+    // SAFETY: `new_base..+size` was just allocated from the firmware for the
+    // copy; the headers and every section fit inside it (checked above).
     unsafe {
         core::ptr::write_bytes(new_base as *mut u8, 0, size);
         core::ptr::copy_nonoverlapping(base as *const u8, new_base as *mut u8, pe.size_of_headers);
@@ -710,6 +762,8 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
         }
     }
     let delta = (new_base as u64).wrapping_sub(base as u64);
+    // SAFETY: the fresh copy, `size_of_image` bytes; the relocation table was
+    // bounds-checked by `aslr::parse`.
     let applied = match unsafe {
         crate::aslr::apply_relocations(
             new_base as *mut u8,
@@ -721,6 +775,7 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
     } {
         Ok(applied) => applied,
         Err(_) => {
+            // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
             let free_pages: unsafe extern "efiapi" fn(u64, usize) -> Status =
                 unsafe { core::mem::transmute((*services).free_pages) };
             unsafe { free_pages(new_base as u64, size / 4096) };
@@ -729,6 +784,7 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
     };
     // The copy starts with its own record filled in.
     let record = (core::ptr::addr_of!(RELOCATION) as usize - base + new_base) as *const Relocation;
+    // SAFETY: `record` is `RELOCATION` inside the fresh copy.
     unsafe {
         (*record).origin.store(base, Ordering::Relaxed);
         (*record).relocations.store(applied, Ordering::Relaxed);
@@ -752,6 +808,7 @@ pub unsafe fn release_origin(system_table: *mut SystemTable) {
     if origin == 0 || RELOCATION.freed.swap(1, Ordering::Relaxed) != 0 || system_table.is_null() {
         return;
     }
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let services = unsafe { (*system_table).boot_services };
     if services.is_null() {
         return;
@@ -760,10 +817,12 @@ pub unsafe fn release_origin(system_table: *mut SystemTable) {
         return;
     };
     let Some(pe) =
+        // SAFETY: the first page of the loaded image (its headers).
         crate::aslr::parse(unsafe { core::slice::from_raw_parts(base as *const u8, 4096) })
     else {
         return;
     };
+    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
     let free_pages: unsafe extern "efiapi" fn(u64, usize) -> Status =
         unsafe { core::mem::transmute((*services).free_pages) };
     unsafe { free_pages(origin as u64, pe.size_of_image.div_ceil(4096)) };

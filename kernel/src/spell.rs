@@ -33,7 +33,10 @@ fn blocks() -> crate::sync::TicketGuard<'static, (usize, [u32; BLOCK_MAX])> {
 
 fn first_word(offset: usize) -> &'static [u8] {
     let start = offset + 1;
-    let end = WORDS[start..].iter().position(|&b| b == b'\n').map_or(WORDS.len(), |n| start + n);
+    let end = WORDS[start..]
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(WORDS.len(), |n| start + n);
     &WORDS[start..end]
 }
 

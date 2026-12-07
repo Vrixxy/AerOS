@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace AerOSSetup
@@ -62,7 +63,37 @@ namespace AerOSSetup
             return new ZipArchive(stream, ZipArchiveMode.Read);
         }
 
-        /// Writes every file to `root`, reporting progress in bytes.
+        /// Checks the archive against the hash built into this (signed)
+        /// program, so a copy whose AerOS files were swapped after signing
+        /// installs nothing.
+        public static void Verify(Action<long, long, string> progress)
+        {
+            if (PayloadHash.Expected.Length != 64)
+                throw new InvalidOperationException("This copy of AerOS Setup can't check its AerOS files. Download it again.");
+            long start = Find(out long length);
+            if (start < 0)
+                throw new InvalidOperationException("This copy of AerOS Setup has no AerOS files inside it.");
+            using var sha = SHA256.Create();
+            using var window = new Window(File.OpenRead(ExePath), start, length);
+            var buffer = new byte[1 << 20];
+            long done = 0;
+            int read;
+            while ((read = window.Read(buffer, 0, buffer.Length)) > 0)
+            {
+                sha.TransformBlock(buffer, 0, read, null, 0);
+                done += read;
+                progress(0, 1, "Checking the AerOS files (" + (done * 100 / Math.Max(1, length)) + "%)");
+            }
+            sha.TransformFinalBlock(buffer, 0, 0);
+            var actual = new StringBuilder(64);
+            foreach (byte value in sha.Hash)
+                actual.Append(value.ToString("x2"));
+            if (!string.Equals(actual.ToString(), PayloadHash.Expected, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("The AerOS files inside this copy of AerOS Setup were changed. Download it again from the official page.");
+        }
+
+        /// Writes every file to `root`, reporting progress in bytes. Callers
+        /// run `Verify` first, before they change any disk.
         public static void Extract(string root, Action<long, long, string> progress)
         {
             using var archive = Open(out var stream);

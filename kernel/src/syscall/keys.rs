@@ -16,6 +16,8 @@ const EKEYREVOKED: u64 = 128;
 const EDQUOT: u64 = 122;
 const EOPNOTSUPP: u64 = 95;
 const KEYS: usize = 32;
+/// Most keys one process may hold.
+const PER_PROCESS: usize = 8;
 const PAYLOAD: usize = 2048;
 const NAME: usize = 64;
 /// The serial of the one keyring the special keyring ids stand for.
@@ -80,7 +82,9 @@ fn keyring_valid(id: u64) -> bool {
 }
 
 fn find_key(table: &mut [Key; KEYS], serial: i32) -> Option<&mut Key> {
-    table.iter_mut().find(|key| key.serial != 0 && key.serial == serial)
+    table
+        .iter_mut()
+        .find(|key| key.serial != 0 && key.serial == serial)
 }
 
 fn mine(key: &Key) -> bool {
@@ -95,7 +99,11 @@ pub(super) fn add_key(kind: u64, description: u64, payload: u64, length: u64, ke
         Err(errno) => return error(errno),
     };
     let Some(kind) = kind else {
-        return error(if kind_name.starts_with(b"keyring") { EOPNOTSUPP } else { 19 });
+        return error(if kind_name.starts_with(b"keyring") {
+            EOPNOTSUPP
+        } else {
+            19
+        });
     };
     let mut name = [0u8; NAME];
     let name_len = match read_string(description, &mut name) {
@@ -117,12 +125,26 @@ pub(super) fn add_key(kind: u64, description: u64, payload: u64, length: u64, ke
     }
     let group = crate::scheduler::current_group();
     let mut table = TABLE.lock();
+    // Only their process can reach keys, so they go when it ends (zeroed:
+    // payloads are secrets).
+    for key in table.iter_mut() {
+        if key.serial != 0 && key.group != 0 && !crate::scheduler::task_exists(key.group) {
+            *key = EMPTY;
+        }
+    }
     let existing = table.iter().position(|key| {
         key.serial != 0
             && key.group == group
             && key.kind == kind
             && key.description[..key.description_len] == name[..name_len]
     });
+    let held = table
+        .iter()
+        .filter(|key| key.serial != 0 && key.group == group)
+        .count();
+    if existing.is_none() && held >= PER_PROCESS {
+        return error(EDQUOT);
+    }
     let index = match existing.or_else(|| table.iter().position(|key| key.serial == 0)) {
         Some(index) => index,
         None => return error(EDQUOT),
@@ -262,7 +284,11 @@ pub(super) fn keyctl(operation: u64, a: [u64; 6]) -> u64 {
                     if !mine(key) {
                         return error(EACCES);
                     }
-                    let kind = if key.kind == Kind::User { "user" } else { "logon" };
+                    let kind = if key.kind == Kind::User {
+                        "user"
+                    } else {
+                        "logon"
+                    };
                     let mut writer = Cursor::new(&mut text);
                     let _ = write!(writer, "{kind};0;0;{:08x};", key.permissions);
                     let description =

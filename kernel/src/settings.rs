@@ -153,7 +153,9 @@ pub fn load() -> bool {
     let Ok(length) = read else {
         return false;
     };
-    if (length != BASE_BYTES && length != FULL_BYTES && length != GLASS_BYTES) || &bytes[..4] != MAGIC {
+    if (length != BASE_BYTES && length != FULL_BYTES && length != GLASS_BYTES)
+        || &bytes[..4] != MAGIC
+    {
         return false;
     }
     crate::rtc::set_timezone_index(bytes[4] as usize);
@@ -213,71 +215,229 @@ fn app_key(name: &str) -> u64 {
 }
 
 const LOCKED_PATH: &str = "/data/LOCKED.DAT";
+const LOCKED_MAGIC: &[u8; 4] = b"ALK2";
 const LOCKED_MAX: usize = 16;
-static LOCKED: crate::sync::TicketLock<(bool, [u64; LOCKED_MAX])> =
-    crate::sync::TicketLock::new((false, [0; LOCKED_MAX]));
+const LOCKED_PATH_BYTES: usize = 240;
 
-fn locked_list() -> crate::sync::TicketGuard<'static, (bool, [u64; LOCKED_MAX])> {
+/// A locked folder: its path, or only its hash for a lock saved before paths
+/// were kept (filled in the first time the path is seen).
+#[derive(Clone, Copy)]
+struct FolderLock {
+    key: u64,
+    length: u8,
+    path: [u8; LOCKED_PATH_BYTES],
+}
+
+impl FolderLock {
+    const EMPTY: Self = Self {
+        key: 0,
+        length: 0,
+        path: [0; LOCKED_PATH_BYTES],
+    };
+
+    fn path(&self) -> Option<&str> {
+        (self.length > 0)
+            .then(|| core::str::from_utf8(&self.path[..self.length as usize]).ok())
+            .flatten()
+    }
+
+    fn set_path(&mut self, path: &str) -> bool {
+        if path.is_empty() || path.len() > LOCKED_PATH_BYTES {
+            return false;
+        }
+        self.key = app_key(path);
+        self.path[..path.len()].copy_from_slice(path.as_bytes());
+        self.length = path.len() as u8;
+        true
+    }
+}
+
+static LOCKED: crate::sync::TicketLock<(bool, [FolderLock; LOCKED_MAX])> =
+    crate::sync::TicketLock::new((false, [FolderLock::EMPTY; LOCKED_MAX]));
+
+/// `path` is `folder` or inside it (case-insensitively, as on FAT).
+pub(crate) fn within(path: &str, folder: &str) -> bool {
+    let (path, folder) = (path.as_bytes(), folder.as_bytes());
+    path.len() >= folder.len()
+        && path[..folder.len()].eq_ignore_ascii_case(folder)
+        && (path.len() == folder.len() || path[folder.len()] == b'/')
+}
+
+fn locked_list() -> crate::sync::TicketGuard<'static, (bool, [FolderLock; LOCKED_MAX])> {
     let mut list = LOCKED.lock();
     if !list.0 {
         list.0 = true;
-        if let Ok(descriptor) = vfs::open_file(LOCKED_PATH, false, false, false, 0, false) {
-            let mut bytes = [0u8; LOCKED_MAX * 8];
+        let mut bytes = [0u8; 4096];
+        // The list is the system's own file (secret to programs), read on
+        // behalf of whichever caller needs a lock decided.
+        let read = vfs::as_system(|| {
+            let descriptor = vfs::open_file(LOCKED_PATH, false, false, false, 0, false).ok()?;
             let read = vfs::read(descriptor, &mut bytes).unwrap_or(0);
             let _ = vfs::close(descriptor);
-            for (slot, chunk) in bytes[..read - read % 8].chunks_exact(8).enumerate() {
-                list.1[slot] = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
-            }
-        }
+            Some(read)
+        })
+        .unwrap_or(0);
+        parse_locks(&bytes[..read], &mut list.1);
     }
     list
 }
 
+fn parse_locks(bytes: &[u8], out: &mut [FolderLock; LOCKED_MAX]) {
+    let Some(mut rest) = bytes.strip_prefix(LOCKED_MAGIC) else {
+        for (slot, chunk) in out.iter_mut().zip(bytes.chunks_exact(8)) {
+            slot.key = u64::from_le_bytes(chunk.try_into().unwrap_or([0; 8]));
+        }
+        return;
+    };
+    for slot in out.iter_mut() {
+        let Some((&length, tail)) = rest.split_first() else {
+            return;
+        };
+        let length = length as usize;
+        if length == 0 {
+            let Some(hash) = tail.get(..8) else {
+                return;
+            };
+            slot.key = u64::from_le_bytes(hash.try_into().unwrap_or([0; 8]));
+            rest = &tail[8..];
+        } else {
+            let Some(path) = tail
+                .get(..length)
+                .and_then(|path| core::str::from_utf8(path).ok())
+            else {
+                return;
+            };
+            slot.set_path(path);
+            rest = &tail[length..];
+        }
+    }
+}
+
+fn save_locks(entries: &[FolderLock; LOCKED_MAX]) -> bool {
+    let mut bytes = [0u8; 4 + LOCKED_MAX * (1 + LOCKED_PATH_BYTES)];
+    bytes[..4].copy_from_slice(LOCKED_MAGIC);
+    let mut length = 4;
+    for entry in entries.iter().filter(|entry| entry.key != 0) {
+        match entry.path() {
+            Some(path) => {
+                bytes[length] = path.len() as u8;
+                bytes[length + 1..length + 1 + path.len()].copy_from_slice(path.as_bytes());
+                length += 1 + path.len();
+            }
+            None => {
+                bytes[length + 1..length + 9].copy_from_slice(&entry.key.to_le_bytes());
+                length += 9;
+            }
+        }
+    }
+    vfs::as_system(|| {
+        let Ok(descriptor) = vfs::open_file(LOCKED_PATH, true, false, true, 0o600, true) else {
+            return false;
+        };
+        let written = vfs::write(descriptor, &bytes[..length], false) == Ok(length);
+        let _ = vfs::close(descriptor);
+        written
+    })
+}
+
 /// The password-locked folder `path` is in (itself or a parent): the length
-/// of that folder's path within `path`.
+/// of that folder's path within `path`. `path` should be normalised
+/// (`vfs::normalize`); the desktop's own paths always are.
 pub fn locked_folder(path: &str) -> Option<usize> {
-    let list = locked_list();
-    if list.1.iter().all(|&key| key == 0) {
+    let mut list = locked_list();
+    if list.1.iter().all(|entry| entry.key == 0) {
         return None;
     }
     let trimmed = path.trim_end_matches('/');
-    trimmed
+    let end = trimmed
         .match_indices('/')
         .map(|(at, _)| at)
         .filter(|&at| at > 0)
         .chain(core::iter::once(trimmed.len()))
-        .find(|&end| end > 0 && list.1.contains(&app_key(&trimmed[..end])))
+        .find(|&end| {
+            end > 0 && {
+                let key = app_key(&trimmed[..end]);
+                list.1.iter().any(|entry| entry.key == key)
+            }
+        })?;
+    let key = app_key(&trimmed[..end]);
+    if let Some(entry) = list
+        .1
+        .iter_mut()
+        .find(|entry| entry.key == key && entry.length == 0)
+        && entry.set_path(&trimmed[..end])
+    {
+        save_locks(&list.1);
+    }
+    Some(end)
+}
+
+/// Whether a locked folder is `folder` itself or somewhere inside it (so
+/// moving or deleting `folder` would take the lock with it). True as well
+/// while an old lock's path is still unknown.
+pub fn locked_under(folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    locked_list().1.iter().any(|entry| {
+        entry.key != 0
+            && match entry.path() {
+                Some(path) => within(path, folder),
+                None => true,
+            }
+    })
+}
+
+/// Keeps the locks of folders that moved from `from` to `to` (a rename).
+pub fn locked_folders_moved(from: &str, to: &str) {
+    let (from, to) = (from.trim_end_matches('/'), to.trim_end_matches('/'));
+    let mut list = locked_list();
+    let mut changed = false;
+    for entry in list.1.iter_mut() {
+        let Some(path) = entry.path() else {
+            continue;
+        };
+        if !within(path, from) {
+            continue;
+        }
+        let mut moved = [0u8; LOCKED_PATH_BYTES];
+        let tail = &path.as_bytes()[from.len()..];
+        if to.len() + tail.len() > LOCKED_PATH_BYTES {
+            continue;
+        }
+        moved[..to.len()].copy_from_slice(to.as_bytes());
+        moved[to.len()..to.len() + tail.len()].copy_from_slice(tail);
+        let length = to.len() + tail.len();
+        let mut updated = FolderLock::EMPTY;
+        if core::str::from_utf8(&moved[..length]).is_ok_and(|path| updated.set_path(path)) {
+            *entry = updated;
+            changed = true;
+        }
+    }
+    if changed {
+        save_locks(&list.1);
+    }
 }
 
 /// Locks a folder behind the account password, or removes the lock.
 pub fn set_folder_locked(path: &str, locked: bool) -> bool {
-    let key = app_key(path.trim_end_matches('/'));
+    let path = path.trim_end_matches('/');
+    let key = app_key(path);
     let mut list = locked_list();
     let entries = &mut list.1;
     if locked {
-        if !entries.contains(&key) {
-            let Some(free) = entries.iter_mut().find(|slot| **slot == 0) else {
+        if !entries.iter().any(|entry| entry.key == key) {
+            let Some(free) = entries.iter_mut().find(|entry| entry.key == 0) else {
                 return false;
             };
-            *free = key;
+            if !free.set_path(path) {
+                return false;
+            }
         }
     } else {
-        for slot in entries.iter_mut().filter(|slot| **slot == key) {
-            *slot = 0;
+        for entry in entries.iter_mut().filter(|entry| entry.key == key) {
+            *entry = FolderLock::EMPTY;
         }
     }
-    let mut bytes = [0u8; LOCKED_MAX * 8];
-    let mut length = 0;
-    for &key in entries.iter().filter(|&&key| key != 0) {
-        bytes[length..length + 8].copy_from_slice(&key.to_le_bytes());
-        length += 8;
-    }
-    let Ok(descriptor) = vfs::open_file(LOCKED_PATH, true, false, true, 0o644, true) else {
-        return false;
-    };
-    let written = vfs::write(descriptor, &bytes[..length], false) == Ok(length);
-    let _ = vfs::close(descriptor);
-    written
+    save_locks(entries)
 }
 
 fn hidden_list() -> crate::sync::TicketGuard<'static, (bool, [u64; HIDDEN_MAX])> {

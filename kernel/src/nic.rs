@@ -177,6 +177,8 @@ enum Side {
 enum Route {
     One(Side),
     Both,
+    /// Nobody (`route_shared`).
+    Drop,
 }
 
 static GUEST_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -193,7 +195,12 @@ struct Queue {
 
 impl Queue {
     const fn new() -> Self {
-        Self { frames: [[0; FRAME]; QUEUED], lengths: [0; QUEUED], head: 0, count: 0 }
+        Self {
+            frames: [[0; FRAME]; QUEUED],
+            lengths: [0; QUEUED],
+            head: 0,
+            count: 0,
+        }
     }
 
     fn push(&mut self, frame: &[u8]) {
@@ -230,34 +237,170 @@ struct Queues {
 struct QueueCell(core::cell::UnsafeCell<Queues>);
 // SAFETY: only touched while `RINGS` is held.
 unsafe impl Sync for QueueCell {}
-static QUEUES: QueueCell = QueueCell(core::cell::UnsafeCell::new(Queues { host: Queue::new(), guest: Queue::new() }));
+static QUEUES: QueueCell = QueueCell(core::cell::UnsafeCell::new(Queues {
+    host: Queue::new(),
+    guest: Queue::new(),
+}));
 
 fn route(frame: &[u8]) -> Route {
-    if !GUEST_ACTIVE.load(Ordering::Acquire) || frame.len() < 14 {
+    if !GUEST_ACTIVE.load(Ordering::Acquire) {
         return Route::One(Side::Host);
     }
-    match u16::from_be_bytes([frame[12], frame[13]]) {
+    route_shared(frame, crate::time::monotonic_nanoseconds())
+}
+
+/// IPv4 datagrams whose first fragment went to the guest: only the first
+/// fragment carries the port, AerOS drops fragments and the guest
+/// reassembles them, so the later ones follow the first (for 30 s).
+const GUEST_FRAGMENTS: usize = 16;
+const GUEST_FRAGMENT_NS: u64 = 30_000_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fragmented {
+    source: [u8; 4],
+    id: u16,
+    protocol: u8,
+}
+
+static FRAGMENTED: crate::sync::TicketLock<[(Fragmented, u64); GUEST_FRAGMENTS]> =
+    crate::sync::TicketLock::new(
+        [(
+            Fragmented {
+                source: [0; 4],
+                id: 0,
+                protocol: 0,
+            },
+            0,
+        ); GUEST_FRAGMENTS],
+    );
+
+fn remember_fragmented(key: Fragmented, now: u64) {
+    let mut table = FRAGMENTED.lock();
+    let slot = table
+        .iter()
+        .position(|(known, _)| *known == key)
+        .or_else(|| {
+            table
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(index, _)| index)
+        });
+    if let Some(entry) = slot.and_then(|slot| table.get_mut(slot)) {
+        *entry = (key, now.max(1));
+    }
+}
+
+/// Where a frame goes while the guest shares the card. The guest's ports
+/// take the replies to its own connections; a new TCP connection to one of
+/// them from the network is dropped (rule 2: its programs run as root and
+/// none asked to be reachable from the Wi-Fi), and so is a TCP fragment that
+/// could hide or rewrite the flags that tell the two apart (RFC 1858).
+fn route_shared(frame: &[u8], now: u64) -> Route {
+    let Some(&[high, low]) = frame.get(12..14) else {
+        return Route::One(Side::Host);
+    };
+    match u16::from_be_bytes([high, low]) {
         0x0806 => Route::Both,
         0x0800 if frame.len() >= 34 => {
             let header = ((frame[14] & 0x0f) as usize) * 4;
-            let fragment = u16::from_be_bytes([frame[20], frame[21]]) & 0x1fff;
-            match frame[23] {
-                1 => Route::Both,
-                6 | 17 if fragment == 0 && frame.len() >= 14 + header + 4 => {
-                    let port = u16::from_be_bytes([frame[14 + header + 2], frame[14 + header + 3]]);
-                    if frame[23] == 17 && port == 68 {
-                        Route::Both
-                    } else if (GUEST_PORTS.0..=GUEST_PORTS.1).contains(&port) {
-                        Route::One(Side::Guest)
-                    } else {
-                        Route::One(Side::Host)
+            let total = u16::from_be_bytes([frame[16], frame[17]]) as usize;
+            let packet = &frame[..total.saturating_add(14).min(frame.len())];
+            let fragment = u16::from_be_bytes([frame[20], frame[21]]);
+            let offset = fragment & 0x1fff;
+            let protocol = frame[23];
+            let key = Fragmented {
+                source: [frame[26], frame[27], frame[28], frame[29]],
+                id: u16::from_be_bytes([frame[18], frame[19]]),
+                protocol,
+            };
+            if offset != 0 {
+                if protocol == 6 && offset == 1 {
+                    return Route::Drop;
+                }
+                let follows = FRAGMENTED.lock().iter().any(|(known, stamp)| {
+                    *known == key && *stamp != 0 && now.saturating_sub(*stamp) < GUEST_FRAGMENT_NS
+                });
+                return Route::One(if follows { Side::Guest } else { Side::Host });
+            }
+            if protocol == 1 {
+                return Route::Both;
+            }
+            let Some(ports) = packet.get(14 + header..14 + header + 4) else {
+                return Route::One(Side::Host);
+            };
+            let port = u16::from_be_bytes([ports[2], ports[3]]);
+            match protocol {
+                17 if port == 68 => Route::Both,
+                6 | 17 if header >= 20 && (GUEST_PORTS.0..=GUEST_PORTS.1).contains(&port) => {
+                    if protocol == 6 {
+                        match packet.get(14 + header + 13) {
+                            Some(flags) if flags & 0x12 != 0x02 => {}
+                            _ => return Route::Drop,
+                        }
                     }
+                    if fragment & 0x2000 != 0 {
+                        remember_fragmented(key, now);
+                    }
+                    Route::One(Side::Guest)
                 }
                 _ => Route::One(Side::Host),
             }
         }
         _ => Route::One(Side::Host),
     }
+}
+
+/// Routing while the guest shares the card: replies reach the guest, a new
+/// TCP connection to it from the network doesn't, TCP fragments that hide or
+/// rewrite the flags are dropped, and later fragments follow their first.
+#[cfg(feature = "boot-test")]
+pub fn guest_route_self_test() -> bool {
+    let now = crate::time::monotonic_nanoseconds();
+    let source = [192, 0, 2, 77];
+    let route_of = |protocol: u8, port: u16, flags: u8, id: u16, fragment: u16, payload: usize| {
+        let mut frame = [0u8; 128];
+        frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        frame[14] = 0x45;
+        let total = 20 + payload;
+        frame[16..18].copy_from_slice(&(total as u16).to_be_bytes());
+        frame[18..20].copy_from_slice(&id.to_be_bytes());
+        frame[20..22].copy_from_slice(&fragment.to_be_bytes());
+        frame[22] = 64;
+        frame[23] = protocol;
+        frame[26..30].copy_from_slice(&source);
+        frame[30..34].copy_from_slice(&[10, 0, 2, 15]);
+        frame[34..36].copy_from_slice(&443u16.to_be_bytes());
+        frame[36..38].copy_from_slice(&port.to_be_bytes());
+        frame[34 + 13] = flags;
+        let length = (14 + total).clamp(60, frame.len());
+        route_shared(&frame[..length], now)
+    };
+    let guest = Route::One(Side::Guest);
+    let host = Route::One(Side::Host);
+    let syn_dropped = route_of(6, 40_000, 0x02, 1, 0, 20) == Route::Drop;
+    let replies = route_of(6, 40_000, 0x12, 2, 0, 20) == guest
+        && route_of(6, 40_000, 0x10, 3, 0, 20) == guest
+        && route_of(17, 40_000, 0, 4, 0, 20) == guest;
+    let own_port = route_of(6, 50_000, 0x02, 5, 0, 20) == host;
+    let tiny_dropped = route_of(6, 40_000, 0x10, 6, 0x2000, 8) == Route::Drop
+        && route_of(6, 40_000, 0, 6, 1, 16) == Route::Drop;
+    let fragments_follow = route_of(17, 40_001, 0, 0x1234, 0x2000, 1400) == guest
+        && route_of(17, 0, 0, 0x1234, 185, 600) == guest
+        && route_of(17, 0, 0, 0x4321, 185, 600) == host
+        && route_of(17, 50_001, 0, 0x5678, 0x2000, 1400) == host
+        && route_of(17, 0, 0, 0x5678, 185, 600) == host;
+    for entry in FRAGMENTED.lock().iter_mut() {
+        if entry.0.source == source {
+            entry.1 = 0;
+        }
+    }
+    let verified = syn_dropped && replies && own_port && tiny_dropped && fragments_follow;
+    crate::serial::format(format_args!(
+        "AEROS_GUEST_ROUTE syn_dropped={} replies={} own_port={} tiny_dropped={} fragments_follow={} verified={}\n",
+        syn_dropped, replies, own_port, tiny_dropped, fragments_follow, verified
+    ));
+    verified
 }
 
 fn read_card(destination: &mut [u8]) -> Option<usize> {
@@ -295,6 +438,7 @@ fn receive_for(side: Side, destination: &mut [u8]) -> Option<usize> {
                     theirs.push(&destination[..length]);
                     break 'found length;
                 }
+                Route::Drop => {}
             }
         }
         return None;
@@ -304,7 +448,10 @@ fn receive_for(side: Side, destination: &mut [u8]) -> Option<usize> {
     Some(length)
 }
 
-/// Receive that waits (bounded) for a frame.
+/// How long `receive` waits for a frame.
+const RECEIVE_WAIT_NS: u64 = 2_000_000_000;
+
+/// Receive that waits (at most `RECEIVE_WAIT_NS`) for a frame.
 pub fn receive(destination: &mut [u8]) -> Option<usize> {
     if PRIMARY.load(Ordering::Acquire) == E1000 && !GUEST_ACTIVE.load(Ordering::Acquire) {
         let length = {
@@ -319,7 +466,11 @@ pub fn receive(destination: &mut [u8]) -> Option<usize> {
             Some(length)
         };
     }
-    for _ in 0..40_000_000u32 {
+    // By the clock (rule 11): a spin count lasts longer or shorter with the
+    // processor and the card. Callers with their own deadline use
+    // `try_receive` in their loop instead.
+    let deadline = crate::time::monotonic_nanoseconds().saturating_add(RECEIVE_WAIT_NS);
+    while crate::time::monotonic_nanoseconds() < deadline {
         if let Some(length) = try_receive(destination) {
             return Some(length);
         }
@@ -340,27 +491,101 @@ pub fn mac_address() -> Option<[u8; 6]> {
 }
 
 static LINK_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-static GUEST_DHCP_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+static GUEST_NET_EPOCH: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::MAX);
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+static GUEST_REPORT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// From the desktop loop: the guest asks for an address once at its boot,
-/// often before Wi-Fi has joined, so each time the link comes up its agent
-/// renews the lease or starts a client that keeps trying.
+#[cfg(feature = "linux-guest")]
+struct Command {
+    bytes: [u8; 128],
+    len: usize,
+}
+
+#[cfg(feature = "linux-guest")]
+impl core::fmt::Write for Command {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.len + text.len();
+        if end >= self.bytes.len() {
+            return Err(core::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "linux-guest")]
+fn guest_shell(arguments: core::fmt::Arguments<'_>) {
+    let mut command = Command {
+        bytes: [0; 128],
+        len: 0,
+    };
+    if core::fmt::Write::write_fmt(&mut command, arguments).is_ok() {
+        crate::svm::linux_command(3, [0; 4], &command.bytes[..command.len + 1]);
+    }
+}
+
+#[cfg(feature = "linux-guest")]
+struct Ip([u8; 4]);
+
+#[cfg(feature = "linux-guest")]
+impl core::fmt::Display for Ip {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}.{}.{}.{}", self.0[0], self.0[1], self.0[2], self.0[3])
+    }
+}
+
+/// From the desktop loop. The guest shares this host's card, MAC and IPv4
+/// address, so once AerOS holds a lease its agent is given the same address,
+/// router and DNS server; asking the router itself fails behind extenders
+/// and usually happens before Wi-Fi has joined.
 pub fn sync_guest() {
     #[cfg(feature = "linux-guest")]
     {
+        let now = crate::time::monotonic_nanoseconds() / 1_000_000;
+        let report = GUEST_REPORT_MS.load(Ordering::Relaxed);
+        if report != 0 && now >= report {
+            let (rx, tx, dropped) = crate::svm::linux_net_counters();
+            crate::mt7921::note(format_args!(
+                "guest net rx={rx} tx={tx} tx_dropped={dropped}"
+            ));
+            crate::mt7921::save_log();
+            GUEST_REPORT_MS.store(
+                if now < 600_000 { now + 60_000 } else { 0 },
+                Ordering::Relaxed,
+            );
+        }
         let epoch = LINK_EPOCH.load(Ordering::Acquire);
-        if GUEST_DHCP_EPOCH.load(Ordering::Relaxed) == epoch
+        if GUEST_NET_EPOCH.load(Ordering::Relaxed) == epoch
             || PRIMARY.load(Ordering::Acquire) == NONE
-            || crate::svm::linux_windows().is_none_or(|windows| windows.count == 0)
+            || !crate::svm::linux_agent_ready()
         {
             return;
         }
-        crate::svm::linux_command(
-            3,
-            [0; 4],
-            b"/bin/busybox killall -USR1 udhcpc 2>/dev/null || /bin/busybox udhcpc -b -i $(ls /sys/class/net | grep -v lo | head -1)\0",
-        );
-        GUEST_DHCP_EPOCH.store(epoch, Ordering::Relaxed);
+        let Some((ip, prefix, gateway, dns)) = crate::net::lease() else {
+            return;
+        };
+        GUEST_NET_EPOCH.store(epoch, Ordering::Relaxed);
+        guest_shell(format_args!(
+            "ls /sys/class/net|grep -v lo>/run/n;N=$(cat /run/n);busybox killall udhcpc;busybox ip l set $N up;busybox ip a flush dev $N"
+        ));
+        guest_shell(format_args!(
+            "sleep 1;N=$(cat /run/n);busybox ip a add {}/{prefix} dev $N;busybox ip r add default via {}",
+            Ip(ip),
+            Ip(gateway)
+        ));
+        let dns = if dns == [0; 4] { gateway } else { dns };
+        guest_shell(format_args!("echo nameserver {}>/run/resolv.conf", Ip(dns)));
+        crate::mt7921::note(format_args!(
+            "guest net {}/{prefix} via {} dns {}",
+            Ip(ip),
+            Ip(gateway),
+            Ip(dns)
+        ));
+        crate::mt7921::save_log();
+        GUEST_REPORT_MS.store(now + 20_000, Ordering::Relaxed);
     }
 }
 

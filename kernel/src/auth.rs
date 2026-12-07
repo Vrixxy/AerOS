@@ -10,8 +10,24 @@ pub const SALT_LEN: usize = 16;
 pub const KEY_LEN: usize = 32;
 /// Work factor. Tuned so a check takes tens of milliseconds, which is
 /// invisible to the owner and expensive for a guessing loop.
-pub const ITERATIONS: u32 = 40_000;
+/// PBKDF2-HMAC-SHA256 rounds for a new password (OWASP 2023 guidance);
+/// older saved accounts move up at their next sign-in.
+pub const ITERATIONS: u32 = 600_000;
 pub const MIN_PASSWORD: usize = 8;
+
+/// Someone proved the password (or the duress PIN) at sign-in this boot.
+/// Linux starts during the boot screen; the file share keeps the home folder
+/// closed to it until then.
+static SIGNED_IN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Records a sign-in whose password was just verified.
+pub fn open_session() {
+    SIGNED_IN.store(true, Ordering::Release);
+}
+
+pub fn session_open() -> bool {
+    SIGNED_IN.load(Ordering::Acquire)
+}
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -128,13 +144,13 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// HMAC-SHA256 with the two pad states precomputed, so PBKDF2's inner loop
 /// costs two compressions per iteration.
-struct Hmac {
+pub(crate) struct Hmac {
     inner: Sha256,
     outer: Sha256,
 }
 
 impl Hmac {
-    fn new(key: &[u8]) -> Self {
+    pub(crate) fn new(key: &[u8]) -> Self {
         let mut padded = [0u8; 64];
         if key.len() > 64 {
             padded[..32].copy_from_slice(&sha256(key));
@@ -157,7 +173,7 @@ impl Hmac {
         Self { inner, outer }
     }
 
-    fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
+    pub(crate) fn mac(&self, parts: &[&[u8]]) -> [u8; 32] {
         let mut inner = self.inner.clone();
         for part in parts {
             inner.update(part);
@@ -260,6 +276,10 @@ impl Credential {
             key,
             iterations,
         })
+    }
+
+    pub fn iterations(&self) -> u32 {
+        self.iterations
     }
 
     pub fn verify(&self, attempt: &[u8]) -> bool {

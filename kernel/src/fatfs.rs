@@ -66,6 +66,11 @@ pub struct Fs {
     dir_cursor: Option<(u32, u32, u32)>,
     cache_lba: [u64; CACHE_SLOTS],
     cache: [[u8; SECTOR]; CACHE_SLOTS],
+    /// While a write is growing a file, FAT changes collect in this one
+    /// sector (index within the FAT) and reach the disk when it moves on or
+    /// the write ends, instead of every FAT copy being rewritten per cluster.
+    fat_batch: bool,
+    fat_pending: Option<(u32, [u8; SECTOR])>,
 }
 
 /// What the filesystem knows about one file or directory (also the handle
@@ -90,6 +95,19 @@ pub struct Node {
 }
 
 impl Node {
+    /// `index` of a file whose name was removed while it was open: it has no
+    /// directory entry left to update.
+    pub const DETACHED: u32 = u32::MAX;
+
+    pub fn detach(&mut self) {
+        self.index = Self::DETACHED;
+        self.first_index = Self::DETACHED;
+    }
+
+    pub fn detached(&self) -> bool {
+        self.index == Self::DETACHED
+    }
+
     pub const EMPTY: Node = Node {
         dir: 0,
         index: 0,
@@ -386,8 +404,13 @@ impl Fs {
 
     // ------------------------------------------------------------------ FAT
 
-    fn cluster_lba(&self, cluster: u32) -> u32 {
-        self.data_start + (cluster - 2) * self.sectors_per_cluster
+    /// The first sector of `cluster`; a cluster outside the volume (a
+    /// directory entry on a crafted disk can name any) is corruption.
+    fn cluster_lba(&self, cluster: u32) -> Result<u32, FsError> {
+        if cluster < 2 || cluster >= self.clusters + 2 {
+            return Err(FsError::Corrupt);
+        }
+        Ok(self.data_start + (cluster - 2) * self.sectors_per_cluster)
     }
 
     fn cluster_bytes(&self) -> u32 {
@@ -405,7 +428,10 @@ impl Fs {
         };
         let offset = cluster * per_entry;
         let mut sector = [0u8; SECTOR];
-        self.read_sector(self.reserved + offset / SECTOR as u32, &mut sector)?;
+        match self.fat_pending {
+            Some((index, pending)) if index == offset / SECTOR as u32 => sector = pending,
+            _ => self.read_sector(self.reserved + offset / SECTOR as u32, &mut sector)?,
+        }
         let at = (offset % SECTOR as u32) as usize;
         Ok(match self.fat_type {
             FatType::Fat16 => le16(&sector, at),
@@ -422,6 +448,37 @@ impl Fs {
         };
         let offset = cluster * per_entry;
         let at = (offset % SECTOR as u32) as usize;
+        // Batched (one write growing a file): changes collect in one FAT
+        // sector. The disk must never link to a cluster whose own entry isn't
+        // written, so an end-of-chain mark outside the held sector goes
+        // straight to disk, and a link into another sector first writes the
+        // held one out. A power cut can then leak clusters but never break a
+        // chain.
+        let index = offset / SECTOR as u32;
+        let held = self.fat_pending.map(|(pending, _)| pending);
+        let link = value >= 2 && !self.is_end(value);
+        let batch = self.fat_batch && (held == Some(index) || link);
+        if batch {
+            if held.is_some_and(|pending| pending != index) {
+                self.flush_fat()?;
+            }
+            if self.fat_pending.is_none() {
+                let mut sector = [0u8; SECTOR];
+                self.read_sector(self.reserved + index, &mut sector)?;
+                self.fat_pending = Some((index, sector));
+            }
+            let Some((_, sector)) = self.fat_pending.as_mut() else {
+                return Err(FsError::Corrupt);
+            };
+            match self.fat_type {
+                FatType::Fat16 => put16(sector, at, value),
+                FatType::Fat32 => {
+                    let keep = le32(sector, at) & 0xf000_0000;
+                    put32(sector, at, keep | (value & 0x0fff_ffff));
+                }
+            }
+            return Ok(());
+        }
         for copy in 0..self.fat_count {
             let sector_number = self.reserved + copy * self.fat_sectors + offset / SECTOR as u32;
             let mut sector = [0u8; SECTOR];
@@ -434,6 +491,15 @@ impl Fs {
                 }
             }
             self.write_sector(sector_number, &sector)?;
+        }
+        Ok(())
+    }
+
+    fn flush_fat(&mut self) -> Result<(), FsError> {
+        if let Some((index, sector)) = self.fat_pending.take() {
+            for copy in 0..self.fat_count {
+                self.write_sector(self.reserved + copy * self.fat_sectors + index, &sector)?;
+            }
         }
         Ok(())
     }
@@ -516,7 +582,7 @@ impl Fs {
     fn zero_cluster(&mut self, cluster: u32) -> Result<(), FsError> {
         let zeros = [0u8; SECTOR];
         for index in 0..self.sectors_per_cluster {
-            self.write_sector(self.cluster_lba(cluster) + index, &zeros)?;
+            self.write_sector(self.cluster_lba(cluster)? + index, &zeros)?;
         }
         Ok(())
     }
@@ -551,7 +617,7 @@ impl Fs {
         }
         self.dir_cursor = Some((dir, hops, cluster));
         Ok(Some(
-            self.cluster_lba(cluster) + sector_index % self.sectors_per_cluster,
+            self.cluster_lba(cluster)? + sector_index % self.sectors_per_cluster,
         ))
     }
 
@@ -1088,6 +1154,12 @@ impl Fs {
 
     /// Writes a node's size/cluster/time back into its directory entry.
     pub fn update_entry(&mut self, node: &Node) -> Result<(), FsError> {
+        if node.detached() {
+            return Ok(());
+        }
+        // An entry never points at clusters the FAT on disk doesn't have yet:
+        // after a power cut the chain is whole or merely leaked, not broken.
+        self.flush_fat()?;
         let Some(mut entry) = self.read_entry(node.dir, node.index)? else {
             return Err(FsError::Corrupt);
         };
@@ -1128,7 +1200,7 @@ impl Fs {
             };
             let span = (cluster_bytes as usize - within).min(want - done);
             let sector_in_cluster = (within / SECTOR) as u32;
-            let base = self.cluster_lba(cluster) + sector_in_cluster;
+            let base = self.cluster_lba(cluster)? + sector_in_cluster;
             let first_offset = within % SECTOR;
             if first_offset == 0 && span >= SECTOR {
                 // Whole sectors go straight into the caller's buffer, queued
@@ -1177,6 +1249,25 @@ impl Fs {
         offset: u64,
         data: &[u8],
     ) -> Result<usize, FsError> {
+        if self.fat_batch {
+            return self.write_within(node, offset, data);
+        }
+        self.fat_batch = true;
+        let result = self.write_within(node, offset, data);
+        self.fat_batch = false;
+        let flushed = self.flush_fat();
+        let written = result?;
+        flushed?;
+        self.update_entry(node)?;
+        Ok(written)
+    }
+
+    fn write_within(
+        &mut self,
+        node: &mut Node,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<usize, FsError> {
         if node.is_directory() {
             return Err(FsError::IsDirectory);
         }
@@ -1202,7 +1293,7 @@ impl Fs {
             };
             let span = (cluster_bytes as usize - within).min(data.len() - done);
             let sector_in_cluster = (within / SECTOR) as u32;
-            let base = self.cluster_lba(cluster) + sector_in_cluster;
+            let base = self.cluster_lba(cluster)? + sector_in_cluster;
             let first_offset = within % SECTOR;
             if first_offset == 0 && span >= SECTOR {
                 let bytes = span / SECTOR * SECTOR;
@@ -1229,7 +1320,6 @@ impl Fs {
         node.date = date;
         node.time = time;
         node.attributes |= ATTR_ARCHIVE;
-        self.update_entry(node)?;
         Ok(done)
     }
 
@@ -1471,6 +1561,22 @@ impl Fs {
         Ok(())
     }
 
+    /// Removes a file's name but keeps its data, for whoever still has it
+    /// open; `release` frees the data once the last of them closes it.
+    pub fn unlink(&mut self, node: &Node) -> Result<(), FsError> {
+        if node.is_directory() || node.detached() {
+            return Err(FsError::IsDirectory);
+        }
+        self.delete_entries(node)
+    }
+
+    pub fn release(&mut self, first_cluster: u32) -> Result<(), FsError> {
+        if first_cluster >= 2 {
+            self.free_chain(first_cluster)?;
+        }
+        Ok(())
+    }
+
     /// Deletes a file or an empty directory.
     pub fn remove(&mut self, node: &Node) -> Result<(), FsError> {
         if node.is_directory() && !self.dir_is_empty(node.as_dir())? {
@@ -1640,12 +1746,20 @@ impl Fs {
             fat32_sectors
         };
         let total_sectors = if total16 != 0 { total16 } else { total32 };
+        // The geometry comes from the disk (a stick anyone can make): worked
+        // out wide and checked, so no field can overflow or point the FAT
+        // outside itself.
         let root_sectors = (root_entries * ENTRY as u32).div_ceil(SECTOR as u32);
-        let root_start = reserved + fat_count * fat_sectors;
-        let data_start = root_start + root_sectors;
-        if fat_sectors == 0 || total_sectors <= data_start {
+        let root_start = u64::from(reserved) + u64::from(fat_count) * u64::from(fat_sectors);
+        let data_start = root_start + u64::from(root_sectors);
+        if fat_sectors == 0 || u64::from(total_sectors) <= data_start {
             return Err(FsError::Unsupported);
         }
+        let (Ok(root_start), Ok(data_start)) =
+            (u32::try_from(root_start), u32::try_from(data_start))
+        else {
+            return Err(FsError::Unsupported);
+        };
         let clusters = (total_sectors - data_start) / sectors_per_cluster;
         let fat_type = if clusters < 4085 {
             return Err(FsError::Unsupported); // FAT12
@@ -1654,6 +1768,16 @@ impl Fs {
         } else {
             FatType::Fat32
         };
+        let entry_bytes = if fat_type == FatType::Fat32 { 4 } else { 2 };
+        if u64::from(fat_sectors) * SECTOR as u64 / entry_bytes < u64::from(clusters) + 2 {
+            return Err(FsError::Unsupported);
+        }
+        if fat_type == FatType::Fat32 {
+            let root = le32(&boot, 44);
+            if root < 2 || u64::from(root) >= u64::from(clusters) + 2 {
+                return Err(FsError::Unsupported);
+            }
+        }
         let mut fs = Box64::new(Fs {
             disk,
             start,
@@ -1679,9 +1803,12 @@ impl Fs {
             clusters,
             free_hint: 2,
             dir_cursor: None,
+            fat_batch: false,
+            fat_pending: None,
             cache_lba: [u64::MAX; CACHE_SLOTS],
             cache: [[0; SECTOR]; CACHE_SLOTS],
-        });
+        })
+        .ok_or(FsError::NoSpace)?;
         if fat_type == FatType::Fat32 && fs.get().root_cluster < 2 {
             return Err(FsError::Corrupt);
         }
@@ -1838,7 +1965,8 @@ static SLOT_USED: [core::sync::atomic::AtomicBool; 5] =
     [const { core::sync::atomic::AtomicBool::new(false) }; 5];
 
 impl Box64 {
-    fn new(fs: Fs) -> Self {
+    /// `None` when every slot is in use (a filesystem too many is refused).
+    fn new(fs: Fs) -> Option<Self> {
         for (index, used) in SLOT_USED.iter().enumerate() {
             if !used.swap(true, core::sync::atomic::Ordering::AcqRel) {
                 // SAFETY: the slot was free, so no other reference exists.
@@ -1846,10 +1974,10 @@ impl Box64 {
                 *slot = Some(fs);
                 let reference = slot.as_mut().unwrap();
                 // SAFETY: slots are static and never move.
-                return Self(unsafe { &mut *(reference as *mut Fs) });
+                return Some(Self(unsafe { &mut *(reference as *mut Fs) }));
             }
         }
-        panic!("no filesystem slot free");
+        None
     }
 
     pub fn get(&mut self) -> &mut Fs {

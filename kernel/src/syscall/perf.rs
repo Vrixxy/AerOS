@@ -64,7 +64,8 @@ pub(super) fn open(attr: u64, pid: u64, cpu: u64, group: u64, flags: u64) -> u64
     if !(cpu as i64 == -1 || cpu == 0) {
         return error(13);
     }
-    if kind != PERF_TYPE_SOFTWARE || !matches!(config, CPU_CLOCK | TASK_CLOCK | CONTEXT_SWITCHES | DUMMY)
+    if kind != PERF_TYPE_SOFTWARE
+        || !matches!(config, CPU_CLOCK | TASK_CLOCK | CONTEXT_SWITCHES | DUMMY)
     {
         return error(2);
     }
@@ -103,7 +104,12 @@ pub(super) fn read(slot: usize, destination: &mut [u8]) -> Option<Result<usize, 
     let format = pipe.perf_format as u64;
     let mut words = [0u64; 4];
     let mut count = 0;
-    for (wanted, word) in [(true, value), (format & FORMAT_ENABLED != 0, time), (format & FORMAT_RUNNING != 0, time), (format & FORMAT_ID != 0, slot as u64 + 1)] {
+    for (wanted, word) in [
+        (true, value),
+        (format & FORMAT_ENABLED != 0, time),
+        (format & FORMAT_RUNNING != 0, time),
+        (format & FORMAT_ID != 0, slot as u64 + 1),
+    ] {
         if wanted {
             words[count] = word;
             count += 1;
@@ -122,12 +128,21 @@ pub(super) fn read(slot: usize, destination: &mut [u8]) -> Option<Result<usize, 
 /// The counter ioctls; `None` when `slot` is not a counter.
 pub(super) fn ioctl(slot: usize, request: u64, address: u64) -> Option<u64> {
     if request == IOC_ID {
-        PIPES.lock().get(slot).filter(|pipe| pipe.used && pipe.perf != 0)?;
+        PIPES
+            .lock()
+            .get(slot)
+            .filter(|pipe| pipe.used && pipe.perf != 0)?;
         let id = slot as u64 + 1;
-        return Some(if user::copy_to_user(address, &id.to_le_bytes()) { 0 } else { error(14) });
+        return Some(if user::copy_to_user(address, &id.to_le_bytes()) {
+            0
+        } else {
+            error(14)
+        });
     }
     let mut pipes = PIPES.lock();
-    let pipe = pipes.get_mut(slot).filter(|pipe| pipe.used && pipe.perf != 0)?;
+    let pipe = pipes
+        .get_mut(slot)
+        .filter(|pipe| pipe.used && pipe.perf != 0)?;
     let event = pipe.perf as u64 - 1;
     let now = crate::time::monotonic_nanoseconds();
     Some(match request {

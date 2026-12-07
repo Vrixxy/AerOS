@@ -5,7 +5,7 @@
 //! mount point here; descriptors from this module have the top bit set so
 //! they can't be confused with the in-memory tree's.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::fatfs::{self, Disk, FsError, Node};
 use crate::sync::TicketLock;
@@ -13,7 +13,8 @@ use crate::vfs::{DirectoryEntry, Metadata, VfsError};
 use crate::volume::Volume;
 
 pub const HANDLE_FLAG: u32 = 0x8000_0000;
-const MAX_HANDLES: usize = 24;
+/// Open files across all volumes; the Linux share may hold up to 8 of them.
+const MAX_HANDLES: usize = 64;
 /// Mount 0 is /home; 1.. are removable media.
 const MOUNTS: usize = 4;
 const HOME_MOUNT: usize = 0;
@@ -27,6 +28,8 @@ const PATH_BYTES: usize = 128;
 /// Set when a removable disk appeared or vanished; `poll` then rescans.
 pub static MEDIA_DIRTY: AtomicBool = AtomicBool::new(false);
 static EPOCH: AtomicU32 = AtomicU32::new(1);
+/// Where the home volume starts on its disk.
+static HOME_START: AtomicU64 = AtomicU64::new(0);
 
 struct Mount {
     used: bool,
@@ -65,6 +68,11 @@ struct Handle {
     /// carry enough to reconstruct a path from just the handle.
     path: [u8; PATH_BYTES],
     path_len: u8,
+    /// Non-zero once the file's name was removed while open: the id shared by
+    /// every handle still on it; its data goes when the last one closes.
+    orphan: u32,
+    /// `vfs::handle_owner` when it was opened, 0 for none.
+    owner: u64,
 }
 
 const EMPTY_HANDLE: Handle = Handle {
@@ -80,7 +88,11 @@ const EMPTY_HANDLE: Handle = Handle {
     dirty: false,
     path: [0; PATH_BYTES],
     path_len: 0,
+    orphan: 0,
+    owner: 0,
 };
+
+static NEXT_ORPHAN: AtomicU32 = AtomicU32::new(1);
 
 struct State {
     mounts: [Mount; MOUNTS],
@@ -165,7 +177,11 @@ pub fn route(path: &str) -> Option<(usize, &str)> {
         .map(|(index, _)| (index, inside))
 }
 
-/// Candidate disks for the home volume: every disk that isn't the boot disk.
+/// Candidate disks for the home volume when the boot partition has no `HOME`
+/// file (a development machine): internal disks other than the boot disk.
+/// Never a USB stick or SD card: whoever plugs one in would otherwise
+/// replace the user's files, system programs and trust store at the next
+/// start.
 fn candidates() -> [Option<Disk>; 8] {
     let mut list = [None; 8];
     let mut count = 0;
@@ -180,11 +196,17 @@ fn candidates() -> [Option<Disk>; 8] {
             add(Disk::Ahci(index));
         }
     }
-    add(Disk::Usb);
-    add(Disk::Sd);
     add(Disk::Nvme);
     add(Disk::Virtio);
     list
+}
+
+/// S31: removable disks are never home candidates.
+#[cfg(feature = "boot-test")]
+pub fn removable_never_home() -> bool {
+    !candidates()
+        .iter()
+        .any(|disk| matches!(disk, Some(Disk::Usb) | Some(Disk::Sd)))
 }
 
 fn disk_read(disk: Disk, lba: u64, out: &mut [u8; 512]) -> bool {
@@ -226,8 +248,9 @@ fn volume_start(sector: &[u8; 512]) -> Option<u64> {
     })
 }
 
-/// Looks for the home disk and mounts it (formatting a disk that carries the
-/// blank-disk marker the launcher writes), then mounts any removable media.
+/// Looks for the home volume and mounts it (formatting one that carries the
+/// blank-disk marker), then mounts any removable media. An installed system
+/// only ever uses the `HOME` file on its own boot partition.
 pub fn initialize() -> HomeReport {
     let mut report = HomeReport {
         present: false,
@@ -237,15 +260,34 @@ pub fn initialize() -> HomeReport {
         free_clusters: 0,
         verified: false,
     };
-    let found = candidates()
-        .into_iter()
-        .flatten()
-        .any(|disk| adopt_home(disk, &mut report));
-    if !found {
+    let installed = crate::fat::root_file_size(b"HOME       ").is_some();
+    if installed {
         adopt_home_file(&mut report);
+    } else {
+        candidates()
+            .into_iter()
+            .flatten()
+            .any(|disk| adopt_home(disk, &mut report));
     }
     scan_media();
     report
+}
+
+/// Marks the home volume blank and drops it, so the next start formats it
+/// empty (the forgot-password reset). False when there is none.
+pub fn erase_home() -> bool {
+    let (used, disk) = {
+        let state = STATE.lock();
+        (state.mounts[HOME_MOUNT].used, state.mounts[HOME_MOUNT].disk)
+    };
+    if !used {
+        return false;
+    }
+    let start = HOME_START.load(Ordering::Acquire);
+    unmount(HOME_MOUNT);
+    let mut sector = [0u8; 512];
+    sector[..BLANK_MARKER.len()].copy_from_slice(BLANK_MARKER);
+    crate::block::write(disk, start, 1, &sector)
 }
 
 /// An installed system keeps its home in `HOME`, a contiguous file on its own
@@ -260,8 +302,7 @@ fn adopt_home_file(report: &mut HomeReport) -> bool {
         extent.is_some_and(|(start, bytes)| adopt_home_region(disk, start, bytes / 512, report));
     if size.is_some() {
         crate::serial::format(format_args!(
-            "AEROS_HOME_FILE bytes={} contiguous={} mounted={} formatted={}
-",
+            "AEROS_HOME_FILE bytes={} contiguous={} mounted={} formatted={}\n",
             size.unwrap_or(0),
             extent.is_some(),
             adopted,
@@ -317,6 +358,7 @@ fn adopt_home_region(disk: Disk, start: u64, sectors: u64, report: &mut HomeRepo
         report.free_clusters = info.free_clusters;
     }
     check_home(&mut fs);
+    HOME_START.store(start, Ordering::Release);
     install(HOME_MOUNT, disk, b"home", Volume::Fat(fs));
     finish_home();
     report.verified = true;
@@ -331,6 +373,7 @@ fn adopt_aerfs_home(disk: Disk, start: u64, sectors: u64, report: &mut HomeRepor
         return false;
     }
     report.present = true;
+    HOME_START.store(start, Ordering::Release);
     install(HOME_MOUNT, disk, b"home", volume);
     finish_home();
     report.verified = true;
@@ -488,12 +531,8 @@ pub fn scan_media() {
         } else {
             continue;
         };
-        // A stick labelled like the home volume is the home volume.
+        // A stick labelled like the home volume is still only removable media.
         let label = *volume.label();
-        if label[..9] == HOME_LABEL[..] && !STATE.lock().mounts[HOME_MOUNT].used {
-            install(HOME_MOUNT, disk, b"home", volume);
-            continue;
-        }
         let (name, length) = unique_media_name(&label, disk);
         let free = STATE
             .lock()
@@ -541,6 +580,16 @@ fn allocate(
     writable: bool,
     path: &str,
 ) -> Result<u32, VfsError> {
+    let owner = crate::vfs::handle_owner();
+    let free = state.handles.iter().filter(|handle| !handle.used).count();
+    let held = state
+        .handles
+        .iter()
+        .filter(|handle| handle.used && Some(handle.owner) == owner)
+        .count();
+    if !crate::vfs::may_hold_handle(owner, free, held) {
+        return Err(VfsError::HandleLimit);
+    }
     let slot = state
         .handles
         .iter()
@@ -564,6 +613,8 @@ fn allocate(
         dirty: false,
         path: path_buffer,
         path_len: path_len as u8,
+        orphan: 0,
+        owner: owner.unwrap_or(0),
     };
     Ok(HANDLE_FLAG | (generation as u32 & 0x7fff) << 16 | slot as u32)
 }
@@ -585,6 +636,72 @@ fn lookup(state: &mut State, descriptor: u32) -> Result<&mut Handle, VfsError> {
         }
         _ => Err(VfsError::BadDescriptor),
     }
+}
+
+/// What identifies a file among the open handles: its directory entry on
+/// FAT, its inode on AerFS (an orphan by its orphan id).
+fn file_key(state: &State, mount: usize, node: &Node, orphan: u32) -> (u32, u32, u32) {
+    let fat = state
+        .mounts
+        .get(mount)
+        .and_then(|mount| mount.fs.as_ref())
+        .is_some_and(Volume::is_fat);
+    if orphan != 0 {
+        (u32::MAX, u32::MAX, orphan)
+    } else if fat {
+        (node.dir, node.index, 0)
+    } else {
+        (u32::MAX, node.first_cluster, 0)
+    }
+}
+
+/// The open file handles on the file `node` of `mount`.
+fn handles_on(state: &State, mount: usize, node: &Node, orphan: u32) -> [bool; MAX_HANDLES] {
+    let key = file_key(state, mount, node, orphan);
+    let epoch = state.mounts.get(mount).map_or(0, |mount| mount.epoch);
+    core::array::from_fn(|slot| {
+        let handle = &state.handles[slot];
+        handle.used
+            && !handle.directory
+            && !handle.media_root
+            && handle.mount == mount
+            && handle.epoch == epoch
+            && handle.orphan == orphan
+            && file_key(state, mount, &handle.node, handle.orphan) == key
+    })
+}
+
+/// Every handle on one file sees the same size and clusters: after one of
+/// them changed the file, the others take its view (each keeps its cursor).
+fn share(state: &mut State, descriptor: u32) {
+    let slot = descriptor as usize & 0xffff;
+    let Some(source) = state.handles.get(slot) else {
+        return;
+    };
+    let (mount, node, orphan) = (source.mount, source.node, source.orphan);
+    let on = handles_on(state, mount, &node, orphan);
+    for (index, handle) in state.handles.iter_mut().enumerate() {
+        if on[index] && index != slot {
+            handle.node = node;
+        }
+    }
+}
+
+/// Takes the name away from `node`, which is open: its handles keep the data
+/// as an orphan until the last closes. Busy where the volume can't.
+fn detach_open(state: &mut State, mount: usize, node: &Node) -> Result<(), VfsError> {
+    let on = handles_on(state, mount, node, 0);
+    if !with_handle_fs(state, mount, |fs| fs.unlink(node))? {
+        return Err(VfsError::Busy);
+    }
+    let orphan = NEXT_ORPHAN.fetch_add(1, Ordering::AcqRel).max(1);
+    for (index, handle) in state.handles.iter_mut().enumerate() {
+        if on[index] {
+            handle.orphan = orphan;
+            handle.node.detach();
+        }
+    }
+    Ok(())
 }
 
 /// Runs a filesystem operation for the mount a handle belongs to.
@@ -642,7 +759,11 @@ pub fn open_file(
         }
         Ok(node)
     })?;
-    allocate(&mut state, mount, node, false, write || truncate, full_path)
+    let descriptor = allocate(&mut state, mount, node, false, write || truncate, full_path)?;
+    if truncate {
+        share(&mut state, descriptor);
+    }
+    Ok(descriptor)
 }
 
 pub fn open_directory(mount: usize, rest: &str) -> Result<u32, VfsError> {
@@ -752,9 +873,11 @@ pub fn write_at(descriptor: u32, offset: usize, source: &[u8]) -> Result<usize, 
     };
     let written = with_handle_fs(&mut state, mount, |fs| {
         fs.write_at(&mut node, offset as u64, source)
-    })?;
+    });
+    // Even a failed write may have grown the file part of the way.
     lookup(&mut state, descriptor)?.node = node;
-    Ok(written)
+    share(&mut state, descriptor);
+    written
 }
 
 pub fn write(descriptor: u32, source: &[u8], append: bool) -> Result<usize, VfsError> {
@@ -799,11 +922,12 @@ pub fn truncate(descriptor: u32, length: usize) -> Result<(), VfsError> {
         }
         (handle.node, handle.mount)
     };
-    with_handle_fs(&mut state, mount, |fs| {
+    let result = with_handle_fs(&mut state, mount, |fs| {
         fs.truncate(&mut node, length as u64)
-    })?;
+    });
     lookup(&mut state, descriptor)?.node = node;
-    Ok(())
+    share(&mut state, descriptor);
+    result
 }
 
 /// Marks the handle written since it was opened, so `close` scans it.
@@ -828,7 +952,13 @@ pub fn close(descriptor: u32) -> Result<(), VfsError> {
         let handle = &mut state.handles[slot];
         handle.used = false;
         handle.generation = (handle.generation.wrapping_add(1) & 0x7fff).max(1);
-        (handle.dirty && handle.path_len > 0).then_some((handle.path, handle.path_len))
+        let (mount, node, orphan) = (handle.mount, handle.node, handle.orphan);
+        let scan = (handle.dirty && handle.path_len > 0 && orphan == 0)
+            .then_some((handle.path, handle.path_len));
+        if orphan != 0 && !handles_on(&state, mount, &node, orphan).contains(&true) {
+            let _ = with_handle_fs(&mut state, mount, |fs| fs.release(&node));
+        }
+        scan
     };
     if let Some((buffer, length)) = scan_path
         && let Ok(path) = core::str::from_utf8(&buffer[..length as usize])
@@ -903,7 +1033,8 @@ pub fn remove(mount: usize, rest: &str, directory: bool) -> Result<(), VfsError>
     if mount == MEDIA_ROOT {
         return Err(VfsError::PermissionDenied);
     }
-    with_fs(mount, |fs| {
+    let mut state = STATE.lock();
+    let node = with_handle_fs(&mut state, mount, |fs| {
         let node = fs.resolve(rest.as_bytes())?;
         if node.is_directory() != directory {
             return Err(if directory {
@@ -915,8 +1046,13 @@ pub fn remove(mount: usize, rest: &str, directory: bool) -> Result<(), VfsError>
         if node.dir == 0 && node.index == 0 && node.first_index == 0 && node.first_cluster == 0 {
             return Err(FsError::InvalidName); // the root itself
         }
-        fs.remove(&node)
-    })
+        Ok(node)
+    })?;
+    // A file still open somewhere loses its name now and its data later.
+    if !directory && handles_on(&state, mount, &node, 0).contains(&true) {
+        return detach_open(&mut state, mount, &node);
+    }
+    with_handle_fs(&mut state, mount, |fs| fs.remove(&node))
 }
 
 /// Renames within one mount.
@@ -929,21 +1065,54 @@ pub fn rename(
     if mount == MEDIA_ROOT {
         return Err(VfsError::PermissionDenied);
     }
-    with_fs(mount, |fs| {
+    let mut state = STATE.lock();
+    let (node, existing) = with_handle_fs(&mut state, mount, |fs| {
         let node = fs.resolve(source.as_bytes())?;
+        Ok((node, fs.resolve(destination.as_bytes()).ok()))
+    })?;
+    // A file being replaced while open keeps its data for its readers.
+    if replace
+        && let Some(existing) = existing
+        && !existing.is_directory()
+        && file_key(&state, mount, &existing, 0) != file_key(&state, mount, &node, 0)
+        && handles_on(&state, mount, &existing, 0).contains(&true)
+    {
+        detach_open(&mut state, mount, &existing)?;
+    }
+    let moving = handles_on(&state, mount, &node, 0);
+    let moved = with_handle_fs(&mut state, mount, |fs| {
         let (parent, name) = fs.resolve_parent(destination.as_bytes())?;
-        fs.rename(&node, parent.as_dir(), name, replace).map(|_| ())
-    })
+        fs.rename(&node, parent.as_dir(), name, replace)
+    })?;
+    // Handles on the file follow it to its new directory entry.
+    for (index, handle) in state.handles.iter_mut().enumerate() {
+        if moving[index] {
+            handle.node.dir = moved.dir;
+            handle.node.index = moved.index;
+            handle.node.first_index = moved.first_index;
+        }
+    }
+    Ok(())
 }
 
 pub fn chmod(mount: usize, rest: &str, mode: u16) -> Result<(), VfsError> {
     if mount == MEDIA_ROOT {
         return Err(VfsError::PermissionDenied);
     }
-    with_fs(mount, |fs| {
+    let mut state = STATE.lock();
+    let node = with_handle_fs(&mut state, mount, |fs| {
         let mut node = fs.resolve(rest.as_bytes())?;
-        fs.set_read_only(&mut node, mode & 0o222 == 0)
-    })
+        fs.set_read_only(&mut node, mode & 0o222 == 0)?;
+        Ok(node)
+    })?;
+    // Open handles would otherwise write the old attributes back.
+    let on = handles_on(&state, mount, &node, 0);
+    for (index, handle) in state.handles.iter_mut().enumerate() {
+        if on[index] {
+            handle.node.attributes = node.attributes;
+        }
+    }
+    Ok(())
 }
 
 pub fn fchmod(descriptor: u32, mode: u16) -> Result<(), VfsError> {
@@ -956,6 +1125,7 @@ pub fn fchmod(descriptor: u32, mode: u16) -> Result<(), VfsError> {
         fs.set_read_only(&mut node, mode & 0o222 == 0)
     })?;
     lookup(&mut state, descriptor)?.node = node;
+    share(&mut state, descriptor);
     Ok(())
 }
 
@@ -1162,6 +1332,99 @@ pub fn space(mount: usize) -> Option<(u64, u64)> {
         info.clusters as u64 * cluster,
         info.free_clusters as u64 * cluster,
     ))
+}
+
+/// (total, free) bytes of the home volume.
+pub fn home_space() -> Option<(u64, u64)> {
+    space(HOME_MOUNT)
+}
+
+/// B1: several handles on one file, and removing, replacing or renaming a
+/// file while it is open, keep the volume consistent.
+#[cfg(feature = "boot-test")]
+pub fn open_files_self_test() -> (bool, bool, bool, bool) {
+    use crate::vfs;
+    let read_all = |path: &str, out: &mut [u8]| -> usize {
+        vfs::open_file(path, false, false, false, 0, false).map_or(0, |descriptor| {
+            let mut total = 0;
+            while let Ok(count) = vfs::read(descriptor, &mut out[total..]) {
+                if count == 0 {
+                    break;
+                }
+                total += count;
+            }
+            let _ = vfs::close(descriptor);
+            total
+        })
+    };
+    let free_before = home_space().map_or(0, |(_, free)| free);
+    let path = "/home/OpenTest.txt";
+    let moved = "/home/OpenMoved.txt";
+    let _ = vfs::remove(path, false);
+    let _ = vfs::remove(moved, false);
+    let mut buffer = [0u8; 64];
+
+    // Two handles: the second's append lands after the first's write.
+    let first = vfs::open_file(path, true, false, true, 0o644, true);
+    let second = vfs::open_file(path, false, false, false, 0, true);
+    let shared = match (first, second) {
+        (Ok(a), Ok(b)) => {
+            let ok = vfs::write(a, b"hello", false) == Ok(5)
+                && vfs::write(b, b"world", true) == Ok(5)
+                && vfs::descriptor_metadata(a).is_ok_and(|meta| meta.size == 10);
+            let _ = vfs::close(a);
+            let _ = vfs::close(b);
+            ok && read_all(path, &mut buffer) == 10 && &buffer[..10] == b"helloworld"
+        }
+        _ => false,
+    };
+
+    // Removed while open: the name goes, the open handle keeps its data, a
+    // new file of the same name is untouched by it.
+    let orphan = vfs::open_file(path, false, false, false, 0, true);
+    let detached = orphan.is_ok_and(|handle| {
+        let removed = vfs::remove(path, false).is_ok() && vfs::metadata(path).is_err();
+        let replaced = vfs::open_file(path, true, true, false, 0o644, true).is_ok_and(|fresh| {
+            vfs::write(fresh, b"new", false) == Ok(3) && vfs::close(fresh).is_ok()
+        });
+        let grows = vfs::write(handle, &[b'x'; 40], true) == Ok(40);
+        let mut kept = [0u8; 64];
+        let readable = vfs::read_at(handle, 0, &mut kept) == Ok(50) && &kept[..10] == b"helloworld";
+        let closed = vfs::close(handle).is_ok();
+        removed
+            && replaced
+            && grows
+            && readable
+            && closed
+            && read_all(path, &mut buffer) == 3
+            && &buffer[..3] == b"new"
+    });
+
+    // Renamed while open: the handle follows; replaced while open: the old
+    // data stays readable through its handle.
+    let renamed = vfs::open_file(path, false, false, false, 0, true).is_ok_and(|handle| {
+        let ok = vfs::rename(path, moved).is_ok()
+            && vfs::write(handle, b"-more", true) == Ok(5)
+            && vfs::close(handle).is_ok();
+        ok && read_all(moved, &mut buffer) == 8 && &buffer[..8] == b"new-more"
+    }) && vfs::open_file(path, true, true, false, 0o644, true).is_ok_and(|fresh| {
+        vfs::write(fresh, b"other", false) == Ok(5) && vfs::close(fresh).is_ok()
+    }) && vfs::open_file(moved, false, false, false, 0, false).is_ok_and(|reader| {
+        let replaced = vfs::rename(path, moved).is_ok();
+        let mut kept = [0u8; 16];
+        let old = vfs::read_at(reader, 0, &mut kept) == Ok(8) && &kept[..8] == b"new-more";
+        let _ = vfs::close(reader);
+        replaced && old
+    }) && read_all(moved, &mut buffer) == 5
+        && &buffer[..5] == b"other";
+
+    let _ = vfs::remove(path, false);
+    let _ = vfs::remove(moved, false);
+    let free_after = home_space().map_or(1, |(_, free)| free);
+    let consistent = free_after == free_before
+        && fsck(HOME_MOUNT, false)
+            .is_ok_and(|report| !report.damaged() && report.orphan_clusters == 0);
+    (shared, detached, renamed, consistent)
 }
 
 #[cfg(feature = "boot-test")]

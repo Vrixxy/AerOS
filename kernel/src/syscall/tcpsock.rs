@@ -51,6 +51,10 @@ fn adopt(index: usize, close_on_exec: bool, nonblocking: bool, inet6: bool) -> R
 
 pub(super) fn create(close_on_exec: bool, nonblocking: bool, inet6: bool) -> Result<u64, u64> {
     let index = tcpnet::with_tcp(|tcp, _, _| {
+        // The desktop's browser, Store and updates use the same few sockets.
+        if !super::may_take_shared(tcp.free_sockets(), 2) {
+            return None;
+        }
         let index = tcp.socket()?;
         tcp.set_dual(index, inet6);
         Some(index)

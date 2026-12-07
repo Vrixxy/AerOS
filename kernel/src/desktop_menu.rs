@@ -188,10 +188,18 @@ impl DesktopState {
         match key {
             DesktopKey::Escape | DesktopKey::Menu => self.menu_open = false,
             DesktopKey::Down | DesktopKey::Tab => {
-                self.menu_focus = if self.menu_focus >= count { 0 } else { (self.menu_focus + 1) % count }
+                self.menu_focus = if self.menu_focus >= count {
+                    0
+                } else {
+                    (self.menu_focus + 1) % count
+                }
             }
             DesktopKey::Up => {
-                self.menu_focus = if self.menu_focus >= count { count - 1 } else { (self.menu_focus + count - 1) % count }
+                self.menu_focus = if self.menu_focus >= count {
+                    count - 1
+                } else {
+                    (self.menu_focus + count - 1) % count
+                }
             }
             DesktopKey::Activate if self.menu_focus < count => {
                 let index = self.menu_focus;
@@ -273,19 +281,31 @@ pub(super) fn track_corner_hover(state: &DesktopState, point: Point) -> bool {
 pub(super) fn draw_corners(painter: &mut Painter<'_>, layout: Layout, state: &DesktopState) {
     let now = crate::time::monotonic_nanoseconds();
     let hover = CORNER_HOVER.load(core::sync::atomic::Ordering::Relaxed);
-    let lit = [state.menu_open || state.parcel_open, state.overlay == Overlay::Quick];
+    let lit = [
+        state.menu_open || state.parcel_open,
+        state.overlay == Overlay::Quick,
+    ];
     for (index, (art, icon)) in [(FEATHER_ART, 7), (GEAR_ART, 8)].into_iter().enumerate() {
         // Springs up a little under the pointer (or while its panel is open),
         // with a soft light behind it.
         let up = motion::tween(
             motion::tween_key(4, index as u32),
-            if hover == index as u8 + 1 || lit[index] { 1_000 } else { 0 },
+            if hover == index as u8 + 1 || lit[index] {
+                1_000
+            } else {
+                0
+            },
             motion::SNAPPY,
             now,
         );
         let base = layout.rect(art);
         let grow = base.width * up / 9_000;
-        let rect = Rect::new(base.x - grow / 2, base.y - grow / 2, base.width + grow, base.height + grow);
+        let rect = Rect::new(
+            base.x - grow / 2,
+            base.y - grow / 2,
+            base.width + grow,
+            base.height + grow,
+        );
         if up > 0 {
             let halo = rect.expand(layout.scale.logical(5));
             painter.fill_rounded_rect(
@@ -365,7 +385,11 @@ pub(super) fn draw_menu(
             );
         }
         // Blue follows the pointer (or the keyboard), as designed.
-        let lit = if focused { 1_000 } else { hover_amount(9, index) };
+        let lit = if focused {
+            1_000
+        } else {
+            hover_amount(9, index)
+        };
         if lit > 0 {
             painter.fill_rounded_rect(
                 layout.rect(pressed_rect(row, 9, index)),

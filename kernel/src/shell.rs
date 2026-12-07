@@ -6884,96 +6884,6 @@ pub(crate) fn scancode_character(code: u8, shift: bool, caps: bool) -> Option<u8
     crate::keymap::ascii(code, shift, caps)
 }
 
-/// The original US-only mapping (kept for reference/tests of the shell).
-#[allow(dead_code)]
-fn scancode_character_us(code: u8, shift: bool, caps: bool) -> Option<u8> {
-    let base = match code {
-        0x02 => b'1',
-        0x03 => b'2',
-        0x04 => b'3',
-        0x05 => b'4',
-        0x06 => b'5',
-        0x07 => b'6',
-        0x08 => b'7',
-        0x09 => b'8',
-        0x0a => b'9',
-        0x0b => b'0',
-        0x0c => b'-',
-        0x0d => b'=',
-        0x10 => b'q',
-        0x11 => b'w',
-        0x12 => b'e',
-        0x13 => b'r',
-        0x14 => b't',
-        0x15 => b'y',
-        0x16 => b'u',
-        0x17 => b'i',
-        0x18 => b'o',
-        0x19 => b'p',
-        0x1a => b'[',
-        0x1b => b']',
-        0x1e => b'a',
-        0x1f => b's',
-        0x20 => b'd',
-        0x21 => b'f',
-        0x22 => b'g',
-        0x23 => b'h',
-        0x24 => b'j',
-        0x25 => b'k',
-        0x26 => b'l',
-        0x27 => b';',
-        0x28 => b'\'',
-        0x29 => b'`',
-        0x2b => b'\\',
-        0x2c => b'z',
-        0x2d => b'x',
-        0x2e => b'c',
-        0x2f => b'v',
-        0x30 => b'b',
-        0x31 => b'n',
-        0x32 => b'm',
-        0x33 => b',',
-        0x34 => b'.',
-        0x35 => b'/',
-        0x39 => b' ',
-        _ => return None,
-    };
-    if base.is_ascii_alphabetic() {
-        return Some(if shift ^ caps {
-            base.to_ascii_uppercase()
-        } else {
-            base
-        });
-    }
-    if !shift {
-        return Some(base);
-    }
-    Some(match base {
-        b'1' => b'!',
-        b'2' => b'@',
-        b'3' => b'#',
-        b'4' => b'$',
-        b'5' => b'%',
-        b'6' => b'^',
-        b'7' => b'&',
-        b'8' => b'*',
-        b'9' => b'(',
-        b'0' => b')',
-        b'-' => b'_',
-        b'=' => b'+',
-        b'[' => b'{',
-        b']' => b'}',
-        b';' => b':',
-        b'\'' => b'"',
-        b'`' => b'~',
-        b'\\' => b'|',
-        b',' => b'<',
-        b'.' => b'>',
-        b'/' => b'?',
-        other => other,
-    })
-}
-
 fn find_command(name: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|command| command.name == name)
 }
@@ -6990,6 +6900,23 @@ pub fn completion_self_test(info: SystemInfo<'_>) -> bool {
     let (nothing, nothing_count) = shell.complete("zzzz", &mut names);
     let (several, several_count) = shell.complete("s", &mut names);
     let (second, second_count) = shell.complete("echo hi /e", &mut names);
+    let parts = [
+        unique.as_str() == "which " && unique_count == 1,
+        path.as_str() == "cat /etc/host" && path_count == 2 && listed,
+        directory.as_str() == "ls /etc/" && directory_count == 1,
+        nothing.as_str().is_empty() && nothing_count == 0,
+        several.as_str() == "s" && several_count > 5,
+        second.as_str() == "echo hi /etc/" && second_count == 1,
+    ];
+    if parts.contains(&false) {
+        crate::serial::format(format_args!(
+            "AEROS_SHELL_COMPLETE_PARTS {:?} path={:?}/{} several={}\n",
+            parts,
+            path.as_str(),
+            path_count,
+            several_count
+        ));
+    }
     unique.as_str() == "which "
         && unique_count == 1
         && path.as_str() == "cat /etc/host"

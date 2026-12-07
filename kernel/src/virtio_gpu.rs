@@ -582,8 +582,7 @@ pub fn bind(frame: &FrameBuffer, frames: &mut FrameAllocator) -> bool {
             Some(state) => {
                 let test = virgl::self_test(gpu, &state);
                 serial::format(format_args!(
-                    "AEROS_VIRGL selftest={} sample={:02x}{:02x}{:02x}{:02x}
-",
+                    "AEROS_VIRGL selftest={} sample={:02x}{:02x}{:02x}{:02x}\n",
                     test.ok, test.sample[0], test.sample[1], test.sample[2], test.sample[3]
                 ));
                 test.ok.then_some(state)

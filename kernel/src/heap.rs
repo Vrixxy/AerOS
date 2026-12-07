@@ -18,6 +18,12 @@ struct AllocationHeader {
     check: usize,
 }
 
+/// The heap's invariant, which every `unsafe` block below relies on: `head`
+/// starts a list of `FreeNode`s, each written by `insert_region` inside
+/// `base..end`, sorted by address, not overlapping and not overlapping any
+/// live allocation; every live block starts with an `AllocationHeader`
+/// carrying `HEADER_CHECK`. Only code holding the `KernelHeap` lock touches
+/// any of it.
 struct HeapState {
     head: *mut FreeNode,
     base: usize,
@@ -27,6 +33,8 @@ struct HeapState {
     active: usize,
 }
 
+// SAFETY: the raw pointers only point into the heap region, which belongs to
+// whoever holds the lock, not to a thread.
 unsafe impl Send for HeapState {}
 
 impl HeapState {
@@ -41,6 +49,8 @@ impl HeapState {
         }
     }
 
+    /// # Safety
+    /// `base..+size` is mapped, writable and used by nothing else.
     unsafe fn initialize(&mut self, base: usize, size: usize) -> bool {
         let start = align_up(base, core::mem::align_of::<FreeNode>());
         let Some(raw_end) = base.checked_add(size) else {
@@ -56,12 +66,15 @@ impl HeapState {
         self.total = end - start;
         self.free = end - start;
         self.active = 0;
+        // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
         unsafe {
             self.insert_region(start, end - start);
         }
         true
     }
 
+    /// # Safety
+    /// The invariant on `HeapState` holds (the caller holds the heap lock).
     unsafe fn allocate(&mut self, layout: Layout) -> Option<NonNull<u8>> {
         let requested = layout.size().max(1);
         let alignment = layout
@@ -73,6 +86,7 @@ impl HeapState {
         let mut current = self.head;
         while !current.is_null() {
             let region_start = current as usize;
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             let region_size = unsafe { (*current).size };
             let region_end = region_start.checked_add(region_size)?;
             let user = align_up(region_start.checked_add(header_size)?, alignment);
@@ -80,6 +94,7 @@ impl HeapState {
             let requested_end = user.checked_add(requested)?;
             if requested_end > region_end {
                 previous = current;
+                // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
                 current = unsafe { (*current).next };
                 continue;
             }
@@ -95,26 +110,31 @@ impl HeapState {
             } else {
                 region_end
             };
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             let next = unsafe { (*current).next };
             if previous.is_null() {
                 self.head = next;
             } else {
+                // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
                 unsafe {
                     (*previous).next = next;
                 }
             }
             if block_start > region_start {
+                // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
                 unsafe {
                     self.insert_region(region_start, block_start - region_start);
                 }
             }
             if block_end < region_end {
+                // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
                 unsafe {
                     self.insert_region(block_end, region_end - block_end);
                 }
             }
             let block_size = block_end - block_start;
             let header = header_address as *mut AllocationHeader;
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             unsafe {
                 core::ptr::write(
                     header,
@@ -132,6 +152,8 @@ impl HeapState {
         None
     }
 
+    /// # Safety
+    /// The invariant on `HeapState` holds (the caller holds the heap lock).
     unsafe fn deallocate(&mut self, pointer: NonNull<u8>) -> bool {
         let user = pointer.as_ptr() as usize;
         let header_size = core::mem::size_of::<AllocationHeader>();
@@ -139,6 +161,9 @@ impl HeapState {
             return false;
         }
         let header_address = user - header_size;
+        // SAFETY: `user` is inside the heap (checked above), so the header
+        // slot before it is heap memory; nothing in it is trusted until the
+        // check word and bounds below match.
         let header = unsafe { &mut *(header_address as *mut AllocationHeader) };
         let expected = user ^ header.block_start ^ header.block_size ^ HEADER_CHECK;
         if header.check != expected
@@ -154,6 +179,7 @@ impl HeapState {
         let block_start = header.block_start;
         let block_size = header.block_size;
         header.check = 0;
+        // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
         if unsafe { self.overlaps_free(block_start, block_size) } {
             return false;
         }
@@ -167,9 +193,12 @@ impl HeapState {
         // immediately writes its own `FreeNode { size, next }` over the
         // first 16 bytes of this range, which is fine - that's free-list
         // bookkeeping, not user data.
+        // SAFETY: the block the checked header describes, inside `base..end`
+        // and not on the free list (checked just above).
         unsafe {
             core::ptr::write_bytes(block_start as *mut u8, 0, block_size);
         }
+        // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
         unsafe {
             self.insert_region(block_start, block_size);
         }
@@ -178,8 +207,12 @@ impl HeapState {
         true
     }
 
+    /// # Safety
+    /// The invariant on `HeapState` holds (the caller holds the heap lock).
     unsafe fn insert_region(&mut self, start: usize, size: usize) {
         let node = start as *mut FreeNode;
+        // SAFETY: `start..+size` is heap memory no live allocation or free
+        // node uses (the caller's contract), big enough for a `FreeNode`.
         unsafe {
             core::ptr::write(
                 node,
@@ -190,12 +223,14 @@ impl HeapState {
             );
         }
         if self.head.is_null() || start < self.head as usize {
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             unsafe {
                 (*node).next = self.head;
             }
             self.head = node;
         } else {
             let mut current = self.head;
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             unsafe {
                 while !(*current).next.is_null() && ((*current).next as usize) < start {
                     current = (*current).next;
@@ -204,18 +239,23 @@ impl HeapState {
                 (*current).next = node;
             }
         }
+        // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
         unsafe {
             self.coalesce();
         }
     }
 
+    /// # Safety
+    /// The invariant on `HeapState` holds (the caller holds the heap lock).
     unsafe fn coalesce(&mut self) {
         let mut current = self.head;
         while !current.is_null() {
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             let next = unsafe { (*current).next };
             if next.is_null() {
                 break;
             }
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             let current_end = (current as usize).saturating_add(unsafe { (*current).size });
             if current_end == next as usize {
                 unsafe {
@@ -228,6 +268,8 @@ impl HeapState {
         }
     }
 
+    /// # Safety
+    /// The invariant on `HeapState` holds (the caller holds the heap lock).
     unsafe fn overlaps_free(&self, start: usize, size: usize) -> bool {
         let Some(end) = start.checked_add(size) else {
             return true;
@@ -235,10 +277,12 @@ impl HeapState {
         let mut current = self.head;
         while !current.is_null() {
             let free_start = current as usize;
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             let free_end = free_start.saturating_add(unsafe { (*current).size });
             if start < free_end && end > free_start {
                 return true;
             }
+            // SAFETY: free-list nodes and blocks inside `base..end`, per the invariant on `HeapState`.
             current = unsafe { (*current).next };
         }
         false
@@ -263,15 +307,22 @@ impl KernelHeap {
         }
     }
 
+    /// # Safety
+    /// `base..base + size` must be mapped, writable and used by nothing else
+    /// for as long as the heap exists.
     pub unsafe fn initialize(&self, base: usize, size: usize) -> bool {
+        // SAFETY: the caller's promise above.
         unsafe { self.state.lock().initialize(base, size) }
     }
 
     pub fn allocate(&self, layout: Layout) -> Option<NonNull<u8>> {
+        // SAFETY: under the lock, with the invariant on `HeapState`.
         unsafe { self.state.lock().allocate(layout) }
     }
 
     pub fn deallocate(&self, pointer: NonNull<u8>) -> bool {
+        // SAFETY: under the lock; `deallocate` checks the header and the
+        // free list before trusting `pointer`.
         unsafe { self.state.lock().deallocate(pointer) }
     }
 
@@ -301,6 +352,7 @@ impl KernelHeap {
         {
             return false;
         }
+        // SAFETY: three live allocations of these sizes.
         unsafe {
             core::ptr::write_bytes(first.as_ptr(), 0xa3, 37);
             core::ptr::write_bytes(second.as_ptr(), 0x5c, 4096);
@@ -314,6 +366,7 @@ impl KernelHeap {
         // `FreeNode` linkage - so if zero-on-free is working, the byte at
         // each returned pointer's own address must read back as 0 even
         // though we just filled it with a non-zero pattern above.
+        // SAFETY: freed but still inside the heap region, which stays mapped.
         let wiped = unsafe {
             first.as_ptr().read() == 0 && second.as_ptr().read() == 0 && third.as_ptr().read() == 0
         };

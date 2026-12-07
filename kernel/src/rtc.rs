@@ -137,11 +137,6 @@ pub fn local_seconds() -> u64 {
     (unix_seconds() as i64 + local_offset_minutes() as i64 * 60).max(0) as u64
 }
 
-#[allow(dead_code)]
-pub fn utc_date_time() -> UtcDateTime {
-    date_time_at(unix_seconds())
-}
-
 /// Date and time in the chosen time zone.
 pub fn local_date_time() -> UtcDateTime {
     date_time_at(local_seconds())

@@ -21,13 +21,43 @@ impl Generator {
         available: 0,
     };
 
+    /// Fast key erasure: every refill also replaces the key with keystream
+    /// nobody saw, so the state read later can't reproduce earlier output.
     fn refill(&mut self) {
         self.block = chacha20_block(&self.key, &self.nonce, self.counter);
-        self.counter = self.counter.wrapping_add(1);
-        if self.counter == 0 {
-            self.nonce[0] = self.nonce[0].wrapping_add(1);
+        let next = chacha20_block(&self.key, &self.nonce, self.counter.wrapping_add(1));
+        for (index, word) in self.key.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                next[index * 4],
+                next[index * 4 + 1],
+                next[index * 4 + 2],
+                next[index * 4 + 3],
+            ]);
         }
+        self.counter = 0;
         self.available = self.block.len();
+    }
+
+    fn key_bytes(&self) -> [u8; 32] {
+        let mut bytes = [0u8; 32];
+        for (index, word) in self.key.iter().enumerate() {
+            bytes[index * 4..index * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn set_key(&mut self, bytes: &[u8; 32]) {
+        for (index, word) in self.key.iter_mut().enumerate() {
+            *word = u32::from_le_bytes([
+                bytes[index * 4],
+                bytes[index * 4 + 1],
+                bytes[index * 4 + 2],
+                bytes[index * 4 + 3],
+            ]);
+        }
+        self.counter = 0;
+        self.available = 0;
+        self.block.fill(0);
     }
 
     fn fill(&mut self, destination: &mut [u8]) {
@@ -61,48 +91,64 @@ static GENERATOR: TicketLock<Generator> = TicketLock::new(Generator::EMPTY);
 static READY: AtomicBool = AtomicBool::new(false);
 static HARDWARE_WORDS: AtomicU64 = AtomicU64::new(0);
 
-pub fn initialize(cpu: &CpuInfo) -> RandomReport {
-    let mut material = [0u64; 12];
-    let material_address = &material as *const _ as usize as u64;
+/// Twelve words from the hardware generator (when it gives believable ones),
+/// each mixed with timer jitter, which differs on every boot regardless.
+fn gather(cpu_seed: bool, cpu_rand: bool, material: &mut [u64; 12]) -> u64 {
+    let mut good = 0;
     for (index, value) in material.iter_mut().enumerate() {
-        let hardware = if cpu.rdseed {
-            hardware_word(true)
-        } else {
-            None
-        }
-        .or_else(|| {
-            if cpu.rdrand {
-                hardware_word(false)
-            } else {
-                None
+        let hardware = if cpu_seed { hardware_word(true) } else { None }
+            .or_else(|| if cpu_rand { hardware_word(false) } else { None });
+        let jitter =
+            read_tsc() ^ crate::time::monotonic_nanoseconds().rotate_left(index as u32 * 5);
+        *value = match hardware {
+            Some(word) => {
+                good += 1;
+                word ^ jitter.rotate_left(17)
             }
-        });
-        if let Some(word) = hardware {
-            HARDWARE_WORDS.fetch_add(1, Ordering::Relaxed);
-            *value = word;
-        } else {
-            *value = read_tsc()
-                ^ crate::time::monotonic_nanoseconds().rotate_left(index as u32 * 5)
-                ^ material_address.rotate_right(index as u32 * 3);
-        }
+            None => jitter,
+        };
     }
+    good
+}
+
+fn digest(parts: &[&[u8]]) -> [u8; 32] {
+    let mut hasher = crate::auth::Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hasher.finish()
+}
+
+static CPU_SEED: AtomicBool = AtomicBool::new(false);
+static CPU_RAND: AtomicBool = AtomicBool::new(false);
+static RESEEDS: AtomicU64 = AtomicU64::new(0);
+
+pub fn initialize(cpu: &CpuInfo) -> RandomReport {
+    CPU_SEED.store(cpu.rdseed, Ordering::Release);
+    CPU_RAND.store(cpu.rdrand, Ordering::Release);
+    let mut material = [0u64; 12];
+    let good = gather(cpu.rdseed, cpu.rdrand, &mut material);
+    HARDWARE_WORDS.fetch_add(good, Ordering::Relaxed);
+    let mut bytes = [0u8; 96];
+    for (index, word) in material.iter().enumerate() {
+        bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let key = digest(&[b"AerOS random key", &bytes]);
+    let nonce = digest(&[b"AerOS random nonce", &bytes]);
     let mut generator = Generator::EMPTY;
-    for index in 0..8 {
-        let mixed = splitmix64(
-            material[index]
-                ^ material[(index + 4) % material.len()]
-                ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
-        );
-        generator.key[index] = (mixed ^ mixed >> 32) as u32;
-    }
+    generator.set_key(&key);
     for index in 0..3 {
-        let mixed = splitmix64(material[index + 8] ^ read_tsc());
-        generator.nonce[index] = (mixed ^ mixed >> 32) as u32;
+        generator.nonce[index] = u32::from_le_bytes([
+            nonce[index * 4],
+            nonce[index * 4 + 1],
+            nonce[index * 4 + 2],
+            nonce[index * 4 + 3],
+        ]);
     }
-    generator.counter = splitmix64(material[0] ^ material[11]) as u32;
     *GENERATOR.lock() = generator;
     READY.store(true, Ordering::Release);
     material.fill(0);
+    bytes.fill(0);
     let sample_a = next_u64();
     let sample_b = next_u64();
     let hardware_words = HARDWARE_WORDS.load(Ordering::Acquire);
@@ -120,6 +166,34 @@ pub fn initialize(cpu: &CpuInfo) -> RandomReport {
     }
 }
 
+/// Folds fresh hardware words and timer jitter into the key, so a state that
+/// leaked stops predicting output (called every minute and after sleep).
+pub fn reseed() {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut material = [0u64; 12];
+    let good = gather(
+        CPU_SEED.load(Ordering::Acquire),
+        CPU_RAND.load(Ordering::Acquire),
+        &mut material,
+    );
+    HARDWARE_WORDS.fetch_add(good, Ordering::Relaxed);
+    let mut bytes = [0u8; 96];
+    for (index, word) in material.iter().enumerate() {
+        bytes[index * 8..index * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut generator = GENERATOR.lock();
+    let key = digest(&[b"AerOS reseed", &generator.key_bytes(), &bytes]);
+    generator.set_key(&key);
+    RESEEDS.fetch_add(1, Ordering::Relaxed);
+    bytes.fill(0);
+}
+
+pub fn reseeds() -> u64 {
+    RESEEDS.load(Ordering::Relaxed)
+}
+
 /// Stirs more entropy (a hardware RNG's output, say) into the generator's
 /// key; the keystream restarts from the new key.
 pub fn add_entropy(bytes: &[u8]) {
@@ -127,13 +201,8 @@ pub fn add_entropy(bytes: &[u8]) {
         return;
     }
     let mut generator = GENERATOR.lock();
-    for (index, chunk) in bytes.chunks(4).enumerate() {
-        let mut word = [0u8; 4];
-        word[..chunk.len()].copy_from_slice(chunk);
-        generator.key[index % 8] ^= u32::from_le_bytes(word);
-    }
-    generator.counter = generator.counter.wrapping_add(1);
-    generator.available = 0;
+    let key = digest(&[b"AerOS entropy", &generator.key_bytes(), bytes]);
+    generator.set_key(&key);
 }
 
 pub fn fill(destination: &mut [u8]) -> bool {
@@ -224,7 +293,32 @@ pub fn chacha20_xor(key: &[u8; 32], nonce: &[u8; 12], counter: u32, data: &mut [
 /// exactly, then decrypts (the same XOR again) and checks that round-trips
 /// back to the plaintext - proves `chacha20_xor` really is standard
 /// ChaCha20, not just "some XOR cipher that happens to round-trip".
+/// S27: output erases the key it came from, a reseed replaces it, and
+/// believable-looking failures from the hardware generator are refused.
+fn erasure_self_test() -> bool {
+    let key = |generator: &Generator| generator.key_bytes();
+    let before = key(&GENERATOR.lock());
+    // More than a block, so a refill (and the key change) must happen.
+    let mut sample = [0u8; 128];
+    let filled = fill(&mut sample);
+    let after_fill = key(&GENERATOR.lock());
+    let reseeds_before = reseeds();
+    reseed();
+    let after_reseed = key(&GENERATOR.lock());
+    let mut again = [0u8; 8];
+    let _ = fill(&mut again);
+    filled
+        && before != after_fill
+        && after_fill != after_reseed
+        && reseeds() == reseeds_before + 1
+        && sample[..8] != again
+}
+
 pub(crate) fn chacha20_self_test() -> bool {
+    erasure_self_test() && chacha20_known_answer()
+}
+
+fn chacha20_known_answer() -> bool {
     let key: [u8; 32] = core::array::from_fn(|index| index as u8);
     let nonce: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0x4a, 0, 0, 0, 0];
     let plaintext = b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.";
@@ -265,6 +359,7 @@ fn hardware_word(seed: bool) -> Option<u64> {
     for _ in 0..32 {
         let value: u64;
         let valid: u8;
+        // SAFETY: callers only ask for an instruction CPUID reported.
         unsafe {
             if seed {
                 asm!("rdseed {}", "setc {}", out(reg) value, out(reg_byte) valid, options(nomem, nostack));
@@ -272,25 +367,25 @@ fn hardware_word(seed: bool) -> Option<u64> {
                 asm!("rdrand {}", "setc {}", out(reg) value, out(reg_byte) valid, options(nomem, nostack));
             }
         }
-        if valid != 0 {
-            return Some(value);
+        // Some AMD parts hand back all ones (with success) after a resume.
+        if valid != 0 && value != 0 && value != u64::MAX {
+            let previous = LAST_HARDWARE.swap(value, Ordering::AcqRel);
+            if previous != value {
+                return Some(value);
+            }
         }
     }
     None
 }
 
+static LAST_HARDWARE: AtomicU64 = AtomicU64::new(0);
+
 fn read_tsc() -> u64 {
     let low: u32;
     let high: u32;
+    // SAFETY: RDTSC only reads the time-stamp counter.
     unsafe {
         asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack));
     }
     low as u64 | (high as u64) << 32
-}
-
-fn splitmix64(mut value: u64) -> u64 {
-    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    value = (value ^ value >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value = (value ^ value >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ value >> 31
 }

@@ -37,6 +37,9 @@ struct Queue {
     count: usize,
     notify_pid: u64,
     notify_signal: u64,
+    mode: u16,
+    /// Made by an elevated program: others open it only if `mode` allows.
+    privileged: bool,
 }
 
 const EMPTY_MESSAGE: Message = Message {
@@ -55,6 +58,8 @@ const EMPTY: Queue = Queue {
     count: 0,
     notify_pid: 0,
     notify_signal: 0,
+    mode: 0,
+    privileged: false,
 };
 
 static TABLE: TicketLock<[Queue; QUEUES]> = TicketLock::new([EMPTY; QUEUES]);
@@ -107,7 +112,7 @@ fn read_name(address: u64, out: &mut [u8; NAME]) -> Result<usize, u64> {
 
 /// `mq_open(name, oflag, mode, attr)`; the C library has already taken the
 /// leading slash off the name.
-pub(super) fn open(name_address: u64, flags: u64, _mode: u64, attributes: u64) -> u64 {
+pub(super) fn open(name_address: u64, flags: u64, mode: u64, attributes: u64) -> u64 {
     let mut name = [0u8; NAME];
     let name_len = match read_name(name_address, &mut name) {
         Ok(len) => len,
@@ -138,9 +143,28 @@ pub(super) fn open(name_address: u64, flags: u64, _mode: u64, attributes: u64) -
             .position(|queue| queue.used && queue.name[..queue.name_len] == name[..name_len]);
         match existing {
             Some(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return error(17),
-            Some(index) => index,
+            Some(index) => {
+                // uid 0 everywhere: "others" is a program that has not elevated.
+                let queue = &table[index];
+                let wanted = match access {
+                    0 => 0o004,
+                    1 => 0o002,
+                    _ => 0o006,
+                };
+                if queue.privileged
+                    && queue.mode & wanted != wanted
+                    && !super::may_override_file_protection()
+                {
+                    return error(13);
+                }
+                index
+            }
             None if flags & O_CREAT == 0 => return error(2),
             None => {
+                let free = table.iter().filter(|queue| !queue.used).count();
+                if !super::may_take_shared(free, 2) {
+                    return error(28);
+                }
                 let Some(index) = reclaim(&mut table) else {
                     return error(28);
                 };
@@ -154,6 +178,8 @@ pub(super) fn open(name_address: u64, flags: u64, _mode: u64, attributes: u64) -
                 queue.count = 0;
                 queue.notify_pid = 0;
                 queue.notify_signal = 0;
+                queue.mode = (mode & 0o777) as u16;
+                queue.privileged = super::may_override_file_protection();
                 index
             }
         }
@@ -188,10 +214,9 @@ pub(super) fn unlink(name_address: u64) -> u64 {
         Err(failure) => return failure,
     };
     let mut table = TABLE.lock();
-    match table
-        .iter_mut()
-        .find(|queue| queue.used && queue.name_len != 0 && queue.name[..queue.name_len] == name[..name_len])
-    {
+    match table.iter_mut().find(|queue| {
+        queue.used && queue.name_len != 0 && queue.name[..queue.name_len] == name[..name_len]
+    }) {
         Some(queue) => {
             queue.name_len = 0;
             0
@@ -313,7 +338,8 @@ pub(super) fn receive(fd: u64, buffer: u64, capacity: u64, priority: u64, timeou
                 return error(90);
             }
             // Highest priority; the earliest of those.
-            let best = (0..queue.count).max_by_key(|at| (queue.messages[*at].priority, usize::MAX - at));
+            let best =
+                (0..queue.count).max_by_key(|at| (queue.messages[*at].priority, usize::MAX - at));
             best.map(|at| {
                 let message = queue.messages[at];
                 queue.messages.copy_within(at + 1..queue.count, at);

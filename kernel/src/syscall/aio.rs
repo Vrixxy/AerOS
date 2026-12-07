@@ -9,6 +9,7 @@ const EINVAL: u64 = 22;
 const EAGAIN: u64 = 11;
 const EFAULT: u64 = 14;
 const CONTEXTS: usize = 8;
+const PER_PROCESS: usize = 2;
 const EVENTS: usize = 128;
 const IOCB_BYTES: usize = 64;
 const EVENT_BYTES: usize = 32;
@@ -69,6 +70,22 @@ pub(super) fn setup(requested: u64, id_address: u64) -> u64 {
         return error(EINVAL);
     }
     let mut table = CONTEXTS_TABLE.lock();
+    // Contexts of processes that ended are free again; one process may hold
+    // `PER_PROCESS`, so it can't take them all.
+    for context in table.iter_mut() {
+        if context.id != 0 && context.group != 0 && !crate::scheduler::task_exists(context.group) {
+            *context = EMPTY;
+        }
+    }
+    let group = crate::scheduler::current_group();
+    if table
+        .iter()
+        .filter(|context| context.id != 0 && context.group == group)
+        .count()
+        >= PER_PROCESS
+    {
+        return error(EAGAIN);
+    }
     let Some(slot) = table.iter_mut().find(|context| context.id == 0) else {
         return error(EAGAIN);
     };
@@ -196,7 +213,11 @@ pub(super) fn get_events(id: u64, minimum: u64, wanted: u64, events: u64) -> u64
         bytes[8..16].copy_from_slice(&event.object.to_le_bytes());
         bytes[16..24].copy_from_slice(&event.result.to_le_bytes());
         if !user::copy_to_user(events.wrapping_add(delivered * EVENT_BYTES as u64), &bytes) {
-            return if delivered == 0 { error(EFAULT) } else { delivered };
+            return if delivered == 0 {
+                error(EFAULT)
+            } else {
+                delivered
+            };
         }
         context.head = (context.head + 1) % EVENTS;
         context.count -= 1;

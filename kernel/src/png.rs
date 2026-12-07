@@ -10,36 +10,6 @@ use crate::memory::PageBuffer;
 
 const SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
-const fn crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
-    let mut n = 0;
-    while n < 256 {
-        let mut c = n as u32;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xedb8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[n] = c;
-        n += 1;
-    }
-    table
-}
-
-static CRC_TABLE: [u32; 256] = crc_table();
-
-pub fn crc32(seed: u32, data: &[u8]) -> u32 {
-    let mut crc = !seed;
-    for byte in data {
-        crc = CRC_TABLE[((crc ^ *byte as u32) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
-
 struct Header {
     width: usize,
     height: usize,
@@ -197,6 +167,18 @@ pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
                 );
                 if !valid || body[10] != 0 || body[11] != 0 || body[12] > 1 {
                     return Err(ImageError::Unsupported);
+                }
+                // Deflate packs at most 1032:1, so a file far too small for
+                // the rows it claims is refused before memory is set aside.
+                let channels = match color {
+                    2 => 3,
+                    4 => 2,
+                    6 => 4,
+                    _ => 1,
+                };
+                let row = (width * channels * depth as usize).div_ceil(8) + 1;
+                if row * height / 1032 > data.len() {
+                    return Err(ImageError::Corrupt);
                 }
                 header = Some(Header {
                     width,
@@ -501,7 +483,7 @@ pub fn encode(
         out[*at..*at + 4].copy_from_slice(&(body.len() as u32).to_be_bytes());
         out[*at + 4..*at + 8].copy_from_slice(kind);
         out[*at + 8..*at + 8 + body.len()].copy_from_slice(body);
-        let crc = crc32(crc32(0, kind), body);
+        let crc = crate::crc32::extend(crate::crc32::checksum(kind), body);
         out[*at + 8 + body.len()..*at + 12 + body.len()].copy_from_slice(&crc.to_be_bytes());
         *at += 12 + body.len();
     };

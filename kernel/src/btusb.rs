@@ -53,7 +53,10 @@ impl core::fmt::Write for Line {
 }
 
 fn note(arguments: core::fmt::Arguments<'_>) {
-    let mut line = Line { bytes: [0; 192], len: 0 };
+    let mut line = Line {
+        bytes: [0; 192],
+        len: 0,
+    };
     let ms = now_ms();
     let _ = write!(line, "[{}.{:03}] ", ms / 1000, ms % 1000);
     let _ = line.write_fmt(arguments);
@@ -229,21 +232,61 @@ fn heard(address: [u8; 6], addr_type: u8, rssi: i8, low_energy: bool, data: &[u8
                     _ => kind,
                 }
             }
-            0x02 | 0x03 if kind == 0 && field.chunks_exact(2).any(|uuid| le16(uuid, 0) == 0x1812) => kind = 3,
+            0x02 | 0x03
+                if kind == 0 && field.chunks_exact(2).any(|uuid| le16(uuid, 0) == 0x1812) =>
+            {
+                kind = 3
+            }
             _ => {}
         }
         at += 1 + len;
     }
     let mut radio = RADIO.lock();
     let count = radio.count;
-    let index = match radio.devices[..count].iter().position(|device| device.address == address) {
+    let index = match radio.devices[..count]
+        .iter()
+        .position(|device| device.address == address)
+    {
         Some(index) => index,
         None if count < MAX_DEVICES => {
-            radio.devices[count] = Device { address, low_energy, addr_type, ..Device::EMPTY };
+            radio.devices[count] = Device {
+                address,
+                low_energy,
+                addr_type,
+                ..Device::EMPTY
+            };
             radio.count += 1;
             count
         }
-        None => return,
+        // Full (a busy place): a keyboard or mouse, a named device or a
+        // nearer one takes the place of the least useful entry, so the
+        // user's own device still shows up.
+        None => {
+            let worth = |kind: u8, named: bool, rssi: i8| {
+                i32::from(kind != 0) * 1000 + i32::from(named) * 300 + i32::from(rssi)
+            };
+            let incoming = worth(kind, !name.is_empty(), rssi);
+            let Some((weakest, score)) = radio.devices[..count]
+                .iter()
+                .enumerate()
+                .map(|(index, device)| {
+                    (index, worth(device.kind, device.name_len > 0, device.rssi))
+                })
+                .min_by_key(|(_, score)| *score)
+            else {
+                return;
+            };
+            if incoming <= score {
+                return;
+            }
+            radio.devices[weakest] = Device {
+                address,
+                low_energy,
+                addr_type,
+                ..Device::EMPTY
+            };
+            weakest
+        }
     };
     let device = &mut radio.devices[index];
     device.rssi = device.rssi.max(rssi);
@@ -251,7 +294,11 @@ fn heard(address: [u8; 6], addr_type: u8, rssi: i8, low_energy: bool, data: &[u8
         device.kind = kind;
     }
     if !name.is_empty() {
-        let take = name.len().min(32);
+        // Cut on a character boundary, or `Device::name` shows nothing.
+        let mut take = name.len().min(32);
+        while take > 0 && core::str::from_utf8(&name[..take]).is_err() {
+            take -= 1;
+        }
         device.name[..take].copy_from_slice(&name[..take]);
         device.name_len = take;
     }
@@ -292,10 +339,13 @@ fn handle_event(event: &[u8]) {
             address.copy_from_slice(&event[3..9]);
             heard(address, 0, event[16] as i8, false, &[]);
         }
-        0x3e if event.len() > 3 && event[2] == 0x01 => link_event(event),
+        0x3e if event.len() > 3 && matches!(event[2], 0x01 | 0x08 | 0x09) => link_event(event),
         0x05 | 0x08 => link_event(event),
         0x01 => {
-            note!("inquiry complete (status {})", event.get(2).copied().unwrap_or(0xff));
+            note!(
+                "inquiry complete (status {})",
+                event.get(2).copied().unwrap_or(0xff)
+            );
             ask_next_name();
         }
         // Remote name request complete.
@@ -307,7 +357,10 @@ fn handle_event(event: &[u8]) {
                 let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
                 let mut radio = RADIO.lock();
                 let count = radio.count;
-                if let Some(device) = radio.devices[..count].iter_mut().find(|device| device.address == address) {
+                if let Some(device) = radio.devices[..count]
+                    .iter_mut()
+                    .find(|device| device.address == address)
+                {
                     let mut take = end.min(32);
                     while take > 0 && core::str::from_utf8(&raw[..take]).is_err() {
                         take -= 1;
@@ -400,7 +453,10 @@ fn wmt(op: u8, flag: u8, data: &[u8]) -> Option<[u8; 64]> {
     let end = now_ms() + 3000;
     loop {
         let mut reply = [0u8; 64];
-        if crate::xhci::bluetooth_control(WMT_EVENT, &mut reply, true) && reply[0] == 0xe4 && reply[3] == op {
+        if crate::xhci::bluetooth_control(WMT_EVENT, &mut reply, true)
+            && reply[0] == 0xe4
+            && reply[3] == op
+        {
             return Some(reply);
         }
         if now_ms() > end {
@@ -512,7 +568,12 @@ fn upload_firmware(firmware: &[u8]) -> bool {
                     return false;
                 }
                 None => {
-                    note!("section {}: chunk {} of {} unanswered", index, number, chunks);
+                    note!(
+                        "section {}: chunk {} of {} unanswered",
+                        index,
+                        number,
+                        chunks
+                    );
                     return false;
                 }
             }
@@ -520,7 +581,11 @@ fn upload_firmware(firmware: &[u8]) -> bool {
         note!("section {} sent ({} bytes)", index, size);
     }
     pause_us(110_000);
-    note!("firmware upload done: {} bytes in {} ms", sent, now_ms() - started);
+    note!(
+        "firmware upload done: {} bytes in {} ms",
+        sent,
+        now_ms() - started
+    );
     true
 }
 
@@ -570,7 +635,8 @@ pub fn initialize(frames: &mut FrameAllocator) -> bool {
         return false;
     };
     let address = memory.address();
-    let loaded = crate::fat::load_root_file(FIRMWARE, 0, address, FIRMWARE_PAGES * 4096) == Some(size as u64);
+    let loaded = crate::fat::load_root_file(FIRMWARE, 0, address, FIRMWARE_PAGES * 4096)
+        == Some(size as u64);
     // SAFETY: the DMA block just allocated, `size` bytes of it filled.
     let firmware = unsafe { core::slice::from_raw_parts(address as usize as *const u8, size) };
     let uploaded = loaded && upload_firmware(firmware);
@@ -585,7 +651,9 @@ pub fn initialize(frames: &mut FrameAllocator) -> bool {
     note!(
         "endpoint reset option={} enable={}",
         reset_option,
-        enabled.map_or(-1, |reply| i32::from(u16::from_be_bytes([reply[7], reply[8]])))
+        enabled.map_or(-1, |reply| i32::from(u16::from_be_bytes([
+            reply[7], reply[8]
+        ])))
     );
     let mut out = [0u8; 16];
     let reset = hci(0x0c03, &[], &mut out);
@@ -609,7 +677,13 @@ pub fn initialize(frames: &mut FrameAllocator) -> bool {
         );
     }
     if hci(0x1001, &[], &mut out) == Some(0) {
-        note!("HCI version {} revision {:#x}, LMP {} subversion {:#x}", out[0], le16(&out, 1), out[3], le16(&out, 6));
+        note!(
+            "HCI version {} revision {:#x}, LMP {} subversion {:#x}",
+            out[0],
+            le16(&out, 1),
+            out[3],
+            le16(&out, 6)
+        );
     }
     PRESENT.store(true, Ordering::Release);
     load_bonds();
@@ -635,7 +709,12 @@ pub fn scan() -> bool {
     let enabled = hci(0x200c, &[1, 1], &mut out);
     let _ = hci(0x0c45, &[2], &mut out);
     let inquiry = hci(0x0401, &[0x33, 0x8b, 0x9e, 8, 0], &mut out);
-    note!("scan started: le={:?}/{:?} classic={:?}", parameters, enabled, inquiry);
+    note!(
+        "scan started: le={:?}/{:?} classic={:?}",
+        parameters,
+        enabled,
+        inquiry
+    );
     true
 }
 
@@ -673,7 +752,11 @@ pub fn poll() {
         let a = device.address;
         note!(
             "  {} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {} dBm {}",
-            if device.name_len == 0 { "(no name)" } else { device.name() },
+            if device.name_len == 0 {
+                "(no name)"
+            } else {
+                device.name()
+            },
             a[5],
             a[4],
             a[3],
@@ -692,7 +775,8 @@ pub fn devices(out: &mut [Device]) -> usize {
     let radio = RADIO.lock();
     let count = radio.count.min(out.len());
     out[..count].copy_from_slice(&radio.devices[..count]);
-    out[..count].sort_unstable_by_key(|device| (device.name_len == 0, core::cmp::Reverse(device.rssi)));
+    out[..count]
+        .sort_unstable_by_key(|device| (device.name_len == 0, core::cmp::Reverse(device.rssi)));
     count
 }
 
@@ -862,7 +946,11 @@ fn save_bonds() {
 }
 
 fn bond_for(address: [u8; 6]) -> Option<Bond> {
-    BOND_TABLE.lock().iter().copied().find(|bond| bond.used && bond.address == address)
+    BOND_TABLE
+        .lock()
+        .iter()
+        .copied()
+        .find(|bond| bond.used && bond.address == address)
 }
 
 fn remember_bond(bond: Bond) {
@@ -940,6 +1028,19 @@ struct Link {
     ltk: [u8; 16],
     got_ltk: bool,
     with_saved_key: bool,
+    /// LE Secure Connections: both sides asked for it. The controller makes
+    /// the P-256 key pair and the DHKey; `lesc` does the rest.
+    sc: bool,
+    local_key: [u8; 64],
+    have_local: bool,
+    peer_key: [u8; 64],
+    have_peer: bool,
+    dhkey: [u8; 32],
+    have_dhkey: bool,
+    nb: [u8; 16],
+    have_nb: bool,
+    mac_key: [u8; 16],
+    check_sent: bool,
     gatt: Gatt,
     hid_start: u16,
     hid_end: u16,
@@ -974,6 +1075,17 @@ impl Link {
         ltk: [0; 16],
         got_ltk: false,
         with_saved_key: false,
+        sc: false,
+        local_key: [0; 64],
+        have_local: false,
+        peer_key: [0; 64],
+        have_peer: false,
+        dhkey: [0; 32],
+        have_dhkey: false,
+        nb: [0; 16],
+        have_nb: false,
+        mac_key: [0; 16],
+        check_sent: false,
         gatt: Gatt::None,
         hid_start: 0,
         hid_end: 0,
@@ -991,7 +1103,11 @@ impl Link {
     fn up(&self) -> bool {
         matches!(
             self.stage,
-            Stage::Connected | Stage::Pairing | Stage::Encrypting | Stage::Discovering | Stage::Ready
+            Stage::Connected
+                | Stage::Pairing
+                | Stage::Encrypting
+                | Stage::Discovering
+                | Stage::Ready
         )
     }
 }
@@ -1022,8 +1138,8 @@ fn hang_up(reason: u8) {
 
 fn l2cap_send(cid: u16, payload: &[u8]) -> bool {
     let handle = LINK.lock().handle;
-    let len = payload.len().min(64);
-    let mut packet = [0u8; 8 + 64];
+    let len = payload.len().min(72);
+    let mut packet = [0u8; 8 + 72];
     packet[..2].copy_from_slice(&(handle & 0x0fff).to_le_bytes());
     packet[2..4].copy_from_slice(&((4 + len) as u16).to_le_bytes());
     packet[4..6].copy_from_slice(&(len as u16).to_le_bytes());
@@ -1123,7 +1239,11 @@ fn create_connection(address: [u8; 6], addr_type: u8, name: &[u8], background: b
         address[2],
         address[1],
         address[0],
-        if background { " (paired, waiting for it)" } else { "" },
+        if background {
+            " (paired, waiting for it)"
+        } else {
+            ""
+        },
         status
     );
     if status != Some(0) {
@@ -1165,7 +1285,12 @@ pub fn connect(device: &Device) {
         let _ = hci(0x0402, &[], &mut out);
         RADIO.lock().scan_until = 0;
     }
-    let _ = create_connection(device.address, device.addr_type, &device.name[..device.name_len], false);
+    let _ = create_connection(
+        device.address,
+        device.addr_type,
+        &device.name[..device.name_len],
+        false,
+    );
 }
 
 /// What the link is doing for this device, for Settings.
@@ -1241,6 +1366,45 @@ fn link_event(event: &[u8]) {
                 }
             }
         }
+        // Our P-256 public key for this pairing, made by the controller.
+        0x3e if event.len() >= 68 && event[2] == 0x08 => {
+            let mut link = LINK.lock();
+            if link.stage != Stage::Pairing || !link.sc || link.have_local {
+                return;
+            }
+            if event[3] != 0 {
+                drop(link);
+                refuse(0x08, "Pairing failed (the radio made no key)");
+                return;
+            }
+            link.local_key.copy_from_slice(&event[4..68]);
+            link.have_local = true;
+            let mut message = [0u8; 65];
+            message[0] = 0x0c;
+            message[1..].copy_from_slice(&link.local_key);
+            drop(link);
+            let _ = l2cap_send(CID_SMP, &message);
+        }
+        // The shared DHKey from the device's public key.
+        0x3e if event.len() >= 36 && event[2] == 0x09 => {
+            let mut link = LINK.lock();
+            if link.stage != Stage::Pairing || !link.sc || !link.have_peer || link.have_dhkey {
+                return;
+            }
+            if event[3] != 0 {
+                drop(link);
+                // The controller refuses a key that isn't on the curve.
+                refuse(0x08, "Pairing failed (the device's key was refused)");
+                return;
+            }
+            link.dhkey.copy_from_slice(&event[4..36]);
+            link.have_dhkey = true;
+            let ready = link.have_nb;
+            drop(link);
+            if ready {
+                send_dhkey_check();
+            }
+        }
         0x05 if event.len() >= 6 => {
             let handle = le16(event, 3) & 0x0fff;
             let reason = event[5];
@@ -1255,7 +1419,9 @@ fn link_event(event: &[u8]) {
                     link.stage = Stage::Idle;
                     link.note = "";
                 }
-                _ if reason == 0x3d || reason == 0x06 => fail("The saved pairing didn't match. Try again."),
+                _ if reason == 0x3d || reason == 0x06 => {
+                    fail("The saved pairing didn't match. Try again.")
+                }
                 _ => fail("The device hung up while pairing"),
             }
             save_log();
@@ -1269,8 +1435,14 @@ fn link_event(event: &[u8]) {
             if event[2] == 0 && event[5] != 0 {
                 link.stage = Stage::Discovering;
                 link.gatt = Gatt::None;
+                let fresh_sc = link.sc && link.got_ltk && !link.with_saved_key;
+                let copy = *link;
                 drop(link);
                 note!("link encrypted");
+                if fresh_sc {
+                    keep_bond(&copy, 0, [0; 8]);
+                    note!("paired (Secure Connections) and remembered");
+                }
             } else {
                 let saved = link.with_saved_key;
                 let address = link.address;
@@ -1299,7 +1471,12 @@ fn advance_link() {
         Stage::Idle => {
             let bond = BOND_TABLE.lock().iter().copied().find(|bond| bond.used);
             if let Some(bond) = bond {
-                let _ = create_connection(bond.address, bond.addr_type, &bond.name[..bond.name_len as usize], true);
+                let _ = create_connection(
+                    bond.address,
+                    bond.addr_type,
+                    &bond.name[..bond.name_len as usize],
+                    true,
+                );
             }
         }
         Stage::Connecting if !link.background && now.saturating_sub(link.since) > CONNECT_MS => {
@@ -1319,9 +1496,10 @@ fn advance_link() {
                     fail("Could not secure the link");
                 }
             } else {
-                // Pairing Request: no input/output, bonding, 16-byte keys;
-                // the device hands over its encryption key.
-                let request = [0x01, 0x03, 0x00, 0x01, 16, 0x00, 0x01];
+                // Pairing Request: no input/output, bonding and Secure
+                // Connections, 16-byte keys; a device without Secure
+                // Connections hands over its encryption key instead.
+                let request = [0x01, 0x03, 0x00, 0x09, 16, 0x00, 0x01];
                 {
                     let mut link = LINK.lock();
                     link.stage = Stage::Pairing;
@@ -1338,7 +1516,10 @@ fn advance_link() {
         }
         Stage::Discovering if link.gatt == Gatt::None => {
             LINK.lock().gatt = Gatt::Service;
-            let _ = l2cap_send(CID_ATT, &[0x06, 0x01, 0x00, 0xff, 0xff, 0x00, 0x28, 0x12, 0x18]);
+            let _ = l2cap_send(
+                CID_ATT,
+                &[0x06, 0x01, 0x00, 0xff, 0xff, 0x00, 0x28, 0x12, 0x18],
+            );
         }
         Stage::Failed if now.saturating_sub(link.since) > FAILED_SHOWN_MS => {
             LINK.lock().stage = Stage::Idle;
@@ -1399,6 +1580,73 @@ fn take_acl() {
     }
 }
 
+/// Saves the link's key for reconnecting.
+fn keep_bond(link: &Link, ediv: u16, rand: [u8; 8]) {
+    let mut bond = Bond::EMPTY;
+    bond.used = true;
+    bond.address = link.address;
+    bond.addr_type = link.addr_type;
+    bond.ltk = link.ltk;
+    bond.ediv = ediv;
+    bond.rand = rand;
+    bond.name[..link.name_len].copy_from_slice(&link.name[..link.name_len]);
+    bond.name_len = link.name_len as u8;
+    remember_bond(bond);
+}
+
+/// Tells the device why pairing stopped, hangs up and shows `note`.
+fn refuse(reason: u8, note: &'static str) {
+    let _ = l2cap_send(CID_SMP, &[0x05, reason]);
+    hang_up(0x05);
+    fail(note);
+}
+
+/// An address as f5/f6 take it: type, then the address most significant
+/// byte first (HCI carries it the other way round).
+fn address_field(kind: u8, address: &[u8; 6]) -> [u8; 7] {
+    let mut field = [0u8; 7];
+    field[0] = kind;
+    field[1..].copy_from_slice(&crate::lesc::reversed(address));
+    field
+}
+
+/// Once the DHKey and the device's nonce are both in: derive the keys and
+/// send our DHKey check.
+fn send_dhkey_check() {
+    let link = *LINK.lock();
+    let own = RADIO.lock().address;
+    if link.check_sent {
+        return;
+    }
+    let (na, nb) = (
+        crate::lesc::reversed(&link.mrand),
+        crate::lesc::reversed(&link.nb),
+    );
+    let (a1, a2) = (
+        address_field(0, &own),
+        address_field(link.addr_type, &link.address),
+    );
+    let (mac, ltk) = crate::lesc::f5(&crate::lesc::reversed(&link.dhkey), &na, &nb, &a1, &a2);
+    let io = [link.preq[3], link.preq[2], link.preq[1]];
+    let check = crate::lesc::f6(&mac, &na, &nb, &[0; 16], &io, &a1, &a2);
+    {
+        let mut link = LINK.lock();
+        link.mac_key = mac;
+        link.ltk = crate::lesc::reversed(&ltk);
+        link.dhkey = [0; 32];
+        link.check_sent = true;
+    }
+    let mut message = [0u8; 17];
+    message[0] = 0x0d;
+    message[1..].copy_from_slice(&crate::lesc::reversed(&check));
+    let _ = l2cap_send(CID_SMP, &message);
+}
+
+/// Keys may be handed over once the link a fresh pairing set up is encrypted.
+fn key_distribution(link: &Link) -> bool {
+    matches!(link.stage, Stage::Discovering | Stage::Ready) && !link.with_saved_key
+}
+
 /// The Security Manager, as the initiator of LE legacy pairing.
 fn smp(pdu: &[u8]) {
     let Some(&code) = pdu.first() else {
@@ -1409,11 +1657,42 @@ fn smp(pdu: &[u8]) {
     match code {
         // Pairing Response: send our confirm value.
         0x02 if link.stage == Stage::Pairing && pdu.len() >= 7 => {
+            // The short-term key is never shortened: a device that wants a
+            // weaker key doesn't get paired.
+            if pdu[4] < 16 {
+                let _ = l2cap_send(CID_SMP, &[0x05, 0x06]);
+                hang_up(0x05);
+                fail("It only supports weak encryption keys");
+                return;
+            }
             let mut pres = [0u8; 7];
             pres.copy_from_slice(&pdu[..7]);
             let mut mrand = [0u8; 16];
             let _ = crate::random::fill(&mut mrand);
-            let Some(confirm) = c1(&[0; 16], &mrand, &link.preq, &pres, 0, &own, link.addr_type, &link.address) else {
+            if pres[3] & 0x08 != 0 && link.preq[3] & 0x08 != 0 {
+                {
+                    let mut link = LINK.lock();
+                    link.pres = pres;
+                    link.mrand = mrand;
+                    link.sc = true;
+                }
+                // The controller answers with an LE event (`link_event`).
+                let mut out = [0u8; 4];
+                if hci(0x2025, &[], &mut out) != Some(0) {
+                    refuse(0x08, "Pairing failed (the radio made no key)");
+                }
+                return;
+            }
+            let Some(confirm) = c1(
+                &[0; 16],
+                &mrand,
+                &link.preq,
+                &pres,
+                0,
+                &own,
+                link.addr_type,
+                &link.address,
+            ) else {
                 hang_up(0x05);
                 fail("Pairing failed (encryption unavailable)");
                 return;
@@ -1428,6 +1707,32 @@ fn smp(pdu: &[u8]) {
             message[1..].copy_from_slice(&confirm);
             let _ = l2cap_send(CID_SMP, &message);
         }
+        // The device's public key: the controller works out the DHKey.
+        0x0c if link.stage == Stage::Pairing
+            && link.sc
+            && link.have_local
+            && !link.have_peer
+            && pdu.len() >= 65 =>
+        {
+            let mut peer = [0u8; 64];
+            peer.copy_from_slice(&pdu[1..65]);
+            // Our own key sent back would make the pairing worthless.
+            if peer == link.local_key {
+                refuse(0x08, "Pairing failed (bad key from the device)");
+                return;
+            }
+            {
+                let mut link = LINK.lock();
+                link.peer_key = peer;
+                link.have_peer = true;
+            }
+            let mut out = [0u8; 4];
+            if hci(0x2026, &peer, &mut out) != Some(0) {
+                refuse(0x08, "Pairing failed (the device's key was refused)");
+            }
+        }
+        // Pairing Confirm with Secure Connections only after both keys.
+        0x03 if link.sc && !link.have_peer => {}
         // Pairing Confirm from the device: send our random value.
         0x03 if link.stage == Stage::Pairing && pdu.len() >= 17 => {
             LINK.lock().sconfirm.copy_from_slice(&pdu[1..17]);
@@ -1436,12 +1741,75 @@ fn smp(pdu: &[u8]) {
             message[1..].copy_from_slice(&link.mrand);
             let _ = l2cap_send(CID_SMP, &message);
         }
+        // Secure Connections: the device's nonce must match its confirm.
+        0x04 if link.stage == Stage::Pairing && link.sc && link.have_peer && pdu.len() >= 17 => {
+            let mut nb = [0u8; 16];
+            nb.copy_from_slice(&pdu[1..17]);
+            let peer_x: [u8; 32] = link.peer_key[..32].try_into().unwrap_or([0; 32]);
+            let local_x: [u8; 32] = link.local_key[..32].try_into().unwrap_or([0; 32]);
+            let check = crate::lesc::f4(
+                &crate::lesc::reversed(&peer_x),
+                &crate::lesc::reversed(&local_x),
+                &crate::lesc::reversed(&nb),
+                0,
+            );
+            if !crate::auth::constant_time_eq(&check, &crate::lesc::reversed(&link.sconfirm)) {
+                refuse(0x04, "Pairing check failed");
+                return;
+            }
+            let ready = {
+                let mut link = LINK.lock();
+                link.nb = nb;
+                link.have_nb = true;
+                link.have_dhkey
+            };
+            if ready {
+                send_dhkey_check();
+            }
+        }
+        // The device's DHKey check: both sides hold the same keys.
+        0x0d if link.stage == Stage::Pairing && link.sc && link.check_sent && pdu.len() >= 17 => {
+            let (na, nb) = (
+                crate::lesc::reversed(&link.mrand),
+                crate::lesc::reversed(&link.nb),
+            );
+            let (a1, a2) = (
+                address_field(0, &own),
+                address_field(link.addr_type, &link.address),
+            );
+            let io = [link.pres[3], link.pres[2], link.pres[1]];
+            let expected = crate::lesc::f6(&link.mac_key, &nb, &na, &[0; 16], &io, &a2, &a1);
+            if !crate::auth::constant_time_eq(&pdu[1..17], &crate::lesc::reversed(&expected)) {
+                refuse(0x0b, "Pairing check failed");
+                return;
+            }
+            let ltk = {
+                let mut link = LINK.lock();
+                link.got_ltk = true;
+                link.mac_key = [0; 16];
+                link.since = now_ms();
+                link.ltk
+            };
+            if !start_encryption(&ltk, 0, &[0; 8]) {
+                hang_up(0x05);
+                fail("Could not secure the link");
+            }
+        }
         // Pairing Random from the device: check it, then encrypt with the
         // short-term key.
         0x04 if link.stage == Stage::Pairing && pdu.len() >= 17 => {
             let mut srand = [0u8; 16];
             srand.copy_from_slice(&pdu[1..17]);
-            let check = c1(&[0; 16], &srand, &link.preq, &link.pres, 0, &own, link.addr_type, &link.address);
+            let check = c1(
+                &[0; 16],
+                &srand,
+                &link.preq,
+                &link.pres,
+                0,
+                &own,
+                link.addr_type,
+                &link.address,
+            );
             if check != Some(link.sconfirm) {
                 let _ = l2cap_send(CID_SMP, &[0x05, 0x04]);
                 hang_up(0x05);
@@ -1460,7 +1828,10 @@ fn smp(pdu: &[u8]) {
             }
         }
         0x05 => {
-            note!("pairing refused, reason {:#04x}", pdu.get(1).copied().unwrap_or(0));
+            note!(
+                "pairing refused, reason {:#04x}",
+                pdu.get(1).copied().unwrap_or(0)
+            );
             hang_up(0x13);
             fail(match pdu.get(1) {
                 Some(0x03) => "It wants a passkey; that isn't supported yet",
@@ -1468,24 +1839,18 @@ fn smp(pdu: &[u8]) {
                 _ => "It refused to pair",
             });
         }
-        // Encryption Information: the device's long-term key.
-        0x06 if pdu.len() >= 17 => {
+        // Encryption Information: the device's long-term key. Only on a link
+        // this pairing just encrypted, never before or on a saved-key one.
+        0x06 if pdu.len() >= 17 && !link.sc && key_distribution(&link) => {
             let mut link = LINK.lock();
             link.ltk.copy_from_slice(&pdu[1..17]);
             link.got_ltk = true;
         }
         // Master Identification: with the key above, the pairing is kept.
-        0x07 if pdu.len() >= 11 && link.got_ltk => {
-            let mut bond = Bond::EMPTY;
-            bond.used = true;
-            bond.address = link.address;
-            bond.addr_type = link.addr_type;
-            bond.ltk = link.ltk;
-            bond.ediv = le16(pdu, 1);
-            bond.rand.copy_from_slice(&pdu[3..11]);
-            bond.name[..link.name_len].copy_from_slice(&link.name[..link.name_len]);
-            bond.name_len = link.name_len as u8;
-            remember_bond(bond);
+        0x07 if pdu.len() >= 11 && !link.sc && link.got_ltk && key_distribution(&link) => {
+            let mut rand = [0u8; 8];
+            rand.copy_from_slice(&pdu[3..11]);
+            keep_bond(&link, le16(pdu, 1), rand);
             note!("paired and remembered");
         }
         // Security Request from the device.
@@ -1528,7 +1893,11 @@ fn att(pdu: &[u8]) {
         }
         0x04 | 0x06 | 0x08 | 0x0a | 0x0c | 0x0e | 0x10 | 0x12 | 0x16 | 0x18 | 0x20 => {
             let handle = if pdu.len() >= 3 { le16(pdu, 1) } else { 0 };
-            let code = if matches!(op, 0x04 | 0x06 | 0x08 | 0x10) { 0x0a } else { 0x06 };
+            let code = if matches!(op, 0x04 | 0x06 | 0x08 | 0x10) {
+                0x0a
+            } else {
+                0x06
+            };
             let [low, high] = handle.to_le_bytes();
             let _ = l2cap_send(CID_ATT, &[0x01, op, low, high, code]);
         }
@@ -1538,10 +1907,19 @@ fn att(pdu: &[u8]) {
 
 /// A notification: a boot mouse or keyboard report.
 fn report(handle: u16, value: &[u8]) {
-    let (mouse, keyboard, previous) = {
+    let (mouse, keyboard, previous, encrypted) = {
         let link = LINK.lock();
-        (link.mouse, link.keyboard, link.previous)
+        (
+            link.mouse,
+            link.keyboard,
+            link.previous,
+            matches!(link.stage, Stage::Discovering | Stage::Ready),
+        )
     };
+    // Input counts only over the encrypted link.
+    if !encrypted {
+        return;
+    }
     if handle != 0 && handle == mouse && value.len() >= 3 {
         crate::mouse::inject_device_motion(
             value[0] & 7,
@@ -1615,7 +1993,11 @@ fn discovery(pdu: &[u8]) {
                 let mut link = LINK.lock();
                 for entry in pdu[2..].chunks_exact(each) {
                     let handle = le16(entry, 0);
-                    let owner = link.values[..link.value_count].iter().copied().filter(|&value| value < handle).max();
+                    let owner = link.values[..link.value_count]
+                        .iter()
+                        .copied()
+                        .filter(|&value| value < handle)
+                        .max();
                     if owner == Some(link.keyboard) && link.keyboard != 0 {
                         link.keyboard_cccd = handle;
                     }
@@ -1640,7 +2022,12 @@ fn discovery(pdu: &[u8]) {
 
 fn cccds() {
     let link = *LINK.lock();
-    note!("protocol {:#06x} keyboard {:#06x} mouse {:#06x}", link.protocol, link.keyboard, link.mouse);
+    note!(
+        "protocol {:#06x} keyboard {:#06x} mouse {:#06x}",
+        link.protocol,
+        link.keyboard,
+        link.mouse
+    );
     if link.keyboard == 0 && link.mouse == 0 {
         hang_up(0x13);
         fail("It has no standard keyboard or mouse mode (not supported yet)");
@@ -1654,10 +2041,11 @@ fn switch_to_boot() {
     let link = {
         let mut link = LINK.lock();
         if link.keyboard != 0 && link.keyboard_cccd == 0 {
-            link.keyboard_cccd = link.keyboard + 1;
+            // The device names the handles: 0xFFFF wraps to 0 (none).
+            link.keyboard_cccd = link.keyboard.wrapping_add(1);
         }
         if link.mouse != 0 && link.mouse_cccd == 0 {
-            link.mouse_cccd = link.mouse + 1;
+            link.mouse_cccd = link.mouse.wrapping_add(1);
         }
         *link
     };

@@ -12,6 +12,7 @@ pub const CAP_SYS_BOOT: u32 = 22;
 pub const CAP_SYS_NICE: u32 = 23;
 pub const CAP_SYS_RESOURCE: u32 = 24;
 pub const CAP_SYS_TIME: u32 = 25;
+pub const CAP_SYSLOG: u32 = 34;
 const LAST_CAP: u32 = 40;
 pub const ALL: u64 = (1 << (LAST_CAP + 1)) - 1;
 
@@ -31,8 +32,8 @@ impl Capabilities {
     /// gets: it may not reboot, mount, set the clock, signal or trace what
     /// it did not start, or touch the system's protected files.
     pub const UNPRIVILEGED: Self = Self {
-        effective: 1 << CAP_NET_BIND_SERVICE,
-        permitted: 1 << CAP_NET_BIND_SERVICE,
+        effective: 0,
+        permitted: 0,
     };
 
     pub fn has(self, capability: u32) -> bool {
@@ -84,6 +85,7 @@ impl Capabilities {
     }
 }
 
+#[cfg(feature = "boot-test")]
 pub fn self_test() -> bool {
     let full = Capabilities::FULL;
     let no_nice = full.restrict(ALL & !(1 << CAP_SYS_NICE), ALL & !(1 << CAP_SYS_NICE));

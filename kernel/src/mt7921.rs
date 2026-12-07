@@ -403,7 +403,7 @@ impl core::fmt::Write for Line {
     }
 }
 
-fn note(arguments: core::fmt::Arguments<'_>) {
+pub fn note(arguments: core::fmt::Arguments<'_>) {
     let mut line = Line {
         bytes: [0; 192],
         len: 0,
@@ -828,8 +828,9 @@ impl Wifi {
         match eid {
             0x0d if self.scanning => {
                 self.scanning = false;
-                let kinds: [u32; 8] =
-                    core::array::from_fn(|index| RX_KINDS[index].load(core::sync::atomic::Ordering::Relaxed));
+                let kinds: [u32; 8] = core::array::from_fn(|index| {
+                    RX_KINDS[index].load(core::sync::atomic::Ordering::Relaxed)
+                });
                 note!(
                     "scan done: {} networks rx_kinds={:?} dropped={} beacons={}",
                     self.network_count,
@@ -1002,6 +1003,13 @@ impl Wifi {
         decrypted: bool,
     ) {
         if ethertype == 0x888e {
+            // Key frames count only from our access point and to us; once
+            // keys are in, only encrypted ones.
+            let from_ap = source.get(..6) == Some(&self.bss.bssid[..])
+                && destination.get(..6) == Some(&self.mac[..]);
+            if !from_ap || (self.keys && !decrypted) {
+                return;
+            }
             let len = payload.len().min(self.eapol.len());
             self.eapol[..len].copy_from_slice(&payload[..len]);
             self.eapol_len = len;
@@ -1029,77 +1037,8 @@ impl Wifi {
     }
 
     fn scan_result(&mut self, body: &[u8], rx_channel: u8, rssi: i16) {
-        if body.len() < 36 {
+        let Some(network) = parse_beacon(body, rx_channel, rssi) else {
             return;
-        }
-        let mut network = Network::EMPTY;
-        network.bssid.copy_from_slice(&body[16..22]);
-        network.interval = le16(body, 32);
-        network.capability = le16(body, 34);
-        network.rssi = rssi;
-        network.channel = rx_channel;
-        let mut rsn: Option<&[u8]> = None;
-        let mut at = 36;
-        while at + 2 <= body.len() {
-            let id = body[at];
-            let len = body[at + 1] as usize;
-            let Some(value) = body.get(at + 2..at + 2 + len) else {
-                break;
-            };
-            match id {
-                0 if len <= 32 => {
-                    network.ssid[..len].copy_from_slice(value);
-                    network.ssid_len = len;
-                }
-                1 => {
-                    let take = len.min(8);
-                    network.rates[..take].copy_from_slice(&value[..take]);
-                    network.rates_len = take;
-                }
-                3 if len >= 1 => network.channel = value[0],
-                5 if len >= 2 => network.dtim = value[1].max(1),
-                48 => rsn = Some(value),
-                45 if len >= 19 => {
-                    network.ht_cap = le16(value, 0);
-                    network.ht_ampdu = value[2];
-                    network.ht_mcs = [value[3], value[4]];
-                }
-                61 if len >= 2 => {
-                    network.ht_secondary = value[1] & 3;
-                    network.ht_wide = value[1] & 4 != 0;
-                }
-                191 if len >= 12 => {
-                    network.vht_cap = le32(value, 0);
-                    network.vht_rx_mcs = le16(value, 4);
-                    network.vht_tx_mcs = le16(value, 8);
-                }
-                192 if len >= 2 => {
-                    network.vht_width = value[0];
-                    network.vht_center = value[1];
-                }
-                221 if len >= 5 && value[..5] == [0x00, 0x50, 0xf2, 0x02, 0x01] => {
-                    network.wmm = true;
-                }
-                50 => {
-                    let take = len.min(16);
-                    network.ext_rates[..take].copy_from_slice(&value[..take]);
-                    network.ext_rates_len = take;
-                }
-                _ => {}
-            }
-            at += 2 + len;
-        }
-        if network.ssid_len == 0
-            || network.ssid[..network.ssid_len]
-                .iter()
-                .all(|byte| *byte == 0)
-        {
-            return;
-        }
-        network.security = match rsn {
-            Some(rsn) => parse_rsn(rsn, &mut network.group_cipher),
-            None if network.capability & 0x10 != 0 => Security::Unsupported,
-            None => Security::Open,
         };
         if let Some(existing) = self.networks[..self.network_count]
             .iter_mut()
@@ -2080,7 +2019,12 @@ impl Wifi {
         put16(&mut bcnft, 8, network.interval.max(1));
         bcnft[10] = network.dtim.max(1);
         let watched = self.mcu_ok("beacon watch", UNI_BSS_INFO, &bcnft);
-        note!("beacon watch interval={} dtim={} ok={}", network.interval, network.dtim, watched);
+        note!(
+            "beacon watch interval={} dtim={} ok={}",
+            network.interval,
+            network.dtim,
+            watched
+        );
         if let Some(pmk) = pmk {
             let mut snonce = [0u8; 32];
             if !crate::random::fill(&mut snonce) {
@@ -2090,6 +2034,7 @@ impl Wifi {
             }
             self.supplicant = wpa::Supplicant::new(pmk, network.bssid, self.mac, snonce, &rsn);
             let mut done = false;
+            let mut bad_mic = false;
             let mut out = [0u8; wpa::MAX_FRAME];
             let end = now_ms() + 4000;
             while !done && now_ms() < end {
@@ -2135,17 +2080,20 @@ impl Wifi {
                         done = true;
                     }
                     Err(error) => {
+                        // Anyone in range can send a frame that fails the
+                        // check; the access point's own one may still come.
                         note!("handshake error {:?}", error);
-                        if matches!(error, wpa::Error::BadMic) {
-                            self.roc(false);
-                            return Err("Wrong password");
-                        }
+                        bad_mic |= matches!(error, wpa::Error::BadMic);
                     }
                 }
             }
             if !done {
                 self.roc(false);
-                return Err("Wrong password, or the network didn't finish signing in");
+                return Err(if bad_mic {
+                    "Wrong password"
+                } else {
+                    "Wrong password, or the network didn't finish signing in"
+                });
             }
         }
         self.roc(false);
@@ -2218,6 +2166,90 @@ impl Wifi {
         self.queue_count = 0;
         CONNECTED.store(false, Ordering::Release);
     }
+}
+
+/// A beacon or probe response from anyone in range: the network it
+/// describes, or `None` when it names no network.
+fn parse_beacon(body: &[u8], rx_channel: u8, rssi: i16) -> Option<Network> {
+    if body.len() < 36 {
+        return None;
+    }
+    let mut network = Network::EMPTY;
+    network.bssid.copy_from_slice(&body[16..22]);
+    network.interval = le16(body, 32);
+    network.capability = le16(body, 34);
+    network.rssi = rssi;
+    network.channel = rx_channel;
+    let mut rsn: Option<&[u8]> = None;
+    let mut at = 36;
+    while at + 2 <= body.len() {
+        let id = body[at];
+        let len = body[at + 1] as usize;
+        let Some(value) = body.get(at + 2..at + 2 + len) else {
+            break;
+        };
+        match id {
+            0 if len <= 32 => {
+                network.ssid[..len].copy_from_slice(value);
+                network.ssid_len = len;
+            }
+            1 => {
+                let take = len.min(8);
+                network.rates[..take].copy_from_slice(&value[..take]);
+                network.rates_len = take;
+            }
+            3 if len >= 1 => network.channel = value[0],
+            5 if len >= 2 => network.dtim = value[1].max(1),
+            48 => rsn = Some(value),
+            45 if len >= 19 => {
+                network.ht_cap = le16(value, 0);
+                network.ht_ampdu = value[2];
+                network.ht_mcs = [value[3], value[4]];
+            }
+            61 if len >= 2 => {
+                network.ht_secondary = value[1] & 3;
+                network.ht_wide = value[1] & 4 != 0;
+            }
+            191 if len >= 12 => {
+                network.vht_cap = le32(value, 0);
+                network.vht_rx_mcs = le16(value, 4);
+                network.vht_tx_mcs = le16(value, 8);
+            }
+            192 if len >= 2 => {
+                network.vht_width = value[0];
+                network.vht_center = value[1];
+            }
+            221 if len >= 5 && value[..5] == [0x00, 0x50, 0xf2, 0x02, 0x01] => {
+                network.wmm = true;
+            }
+            50 => {
+                let take = len.min(16);
+                network.ext_rates[..take].copy_from_slice(&value[..take]);
+                network.ext_rates_len = take;
+            }
+            _ => {}
+        }
+        at += 2 + len;
+    }
+    if network.ssid_len == 0
+        || network.ssid[..network.ssid_len]
+            .iter()
+            .all(|byte| *byte == 0)
+    {
+        return None;
+    }
+    network.security = match rsn {
+        Some(rsn) => parse_rsn(rsn, &mut network.group_cipher),
+        None if network.capability & 0x10 != 0 => Security::Unsupported,
+        None => Security::Open,
+    };
+    Some(network)
+}
+
+/// Fuzz hook for the boot test (`fuzz.rs`).
+#[cfg(feature = "boot-test")]
+pub fn fuzz_beacon(body: &[u8]) -> bool {
+    parse_beacon(body, 6, -50).is_some()
 }
 
 fn parse_rsn(rsn: &[u8], group_cipher: &mut u8) -> Security {

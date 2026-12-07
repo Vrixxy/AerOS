@@ -12,6 +12,10 @@ const CREDENTIALS_FIELD: Rect = Rect::new(281, 196, 237, 66);
 /// "Forgot password?" under the sign-in pill, and its confirmation card.
 pub(super) const RESET_LINK: Rect = Rect::new(276, 399, 200, 19);
 const RESET_CARD: Rect = Rect::new(206, 112, 340, 230);
+
+pub(super) const fn reset_card() -> Rect {
+    RESET_CARD
+}
 pub(super) const RESET_CANCEL: Rect = Rect::new(226, 276, 140, 44);
 pub(super) const RESET_OK: Rect = Rect::new(386, 276, 140, 44);
 const INK: Color = Color::rgb(245, 245, 247);
@@ -323,7 +327,13 @@ pub(super) fn draw_credentials(
         Screen::Password => "Password",
         _ => "Verify password",
     };
-    painter.text(font, layout.point(Point::new(CREDENTIALS_FIELD.x + 14, 160)), label, layout.scale.logical(15), INK);
+    painter.text(
+        font,
+        layout.point(Point::new(CREDENTIALS_FIELD.x + 14, 160)),
+        label,
+        layout.scale.logical(15),
+        INK,
+    );
     let field = CREDENTIALS_FIELD;
     field_pill(painter, layout, field);
     let (bytes, masked) = match state.screen {
@@ -427,6 +437,32 @@ pub(super) fn draw_reset(
     font: RasterFont,
     state: &DesktopState,
 ) {
+    draw_card(
+        painter,
+        layout,
+        font,
+        "Erase and start over?",
+        &[
+            "Without the password nothing can be kept:",
+            "files, Wi-Fi passwords and locked folders",
+            "are erased, then AerOS restarts into setup.",
+        ],
+        "Erase",
+        state.reset_focus,
+    );
+}
+
+/// A centred question with Cancel and a red confirming button (`RESET_OK`),
+/// over a dimmed screen; `focus` 1 is the confirming button.
+pub(super) fn draw_card(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    title: &str,
+    lines: &[&str],
+    confirm: &str,
+    focus: u8,
+) {
     painter.fill_rounded_rect(
         layout.rect(Rect::new(-60, -60, DESIGN_WIDTH + 120, 458 + 120)),
         CornerRadii::all(0),
@@ -448,24 +484,18 @@ pub(super) fn draw_reset(
         layout,
         font,
         Rect::new(RESET_CARD.x, RESET_CARD.y + 22, RESET_CARD.width, 28),
-        "Reset this account?",
+        title,
         19,
         INK,
     );
-    for (index, line) in [
-        "Your files are kept. You will choose",
-        "a new user name and password.",
-    ]
-    .iter()
-    .enumerate()
-    {
+    for (index, line) in lines.iter().take(4).enumerate() {
         centered_text(
             painter,
             layout,
             font,
             Rect::new(
                 RESET_CARD.x,
-                RESET_CARD.y + 66 + index as i32 * 24,
+                RESET_CARD.y + 62 + index as i32 * 22,
                 RESET_CARD.width,
                 22,
             ),
@@ -474,7 +504,7 @@ pub(super) fn draw_reset(
             INK_SOFT,
         );
     }
-    for (index, (bounds, label)) in [(RESET_CANCEL, "Cancel"), (RESET_OK, "Reset")]
+    for (index, (bounds, label)) in [(RESET_CANCEL, "Cancel"), (RESET_OK, confirm)]
         .iter()
         .enumerate()
     {
@@ -484,7 +514,7 @@ pub(super) fn draw_reset(
             Rgba::new(14, 14, 14, 255)
         };
         light_pill(painter, layout, *bounds, tint);
-        if state.reset_focus as usize == index {
+        if focus as usize == index {
             painter.stroke_rounded_rect(
                 layout.rect(bounds.expand(3)),
                 layout.radii(CornerRadii::all(bounds.height / 2 + 3)),

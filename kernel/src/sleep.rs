@@ -23,7 +23,9 @@ use crate::arch::{self, CpuInfo};
 use crate::sync::TicketLock;
 use crate::{acpi_events, acpi_ns, ioapic, microcode, rtc, scheduler, serial, smp, time};
 
-const STACK_BYTES: usize = 32 * 1024;
+/// The resume path runs firmware methods (`acpi_events::initialize`), which
+/// may use up to `aml::STACK_BUDGET` on top of its own frames.
+const STACK_BYTES: usize = 128 * 1024;
 const SLP_EN: u16 = 1 << 13;
 const WAK_STS: u16 = 1 << 15;
 const SLP_TYP_MASK: u16 = 0x1c00;
@@ -218,13 +220,19 @@ unsafe extern "sysv64" fn restore_context(context: *const Context) -> ! {
 
 fn read_msr(register: u32) -> u64 {
     let (low, high): (u32, u32);
+    // SAFETY: callers name architectural MSRs (MTRR and PAT, after
+    // `has_mtrr`); reading one has no side effects.
     unsafe {
         asm!("rdmsr", in("ecx") register, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
     }
     (u64::from(high) << 32) | u64::from(low)
 }
 
+/// # Safety
+/// `register` must exist on this processor and `value` keep the memory
+/// types consistent (the sequence in `restore_mtrrs`).
 unsafe fn write_msr(register: u32, value: u64) {
+    // SAFETY: the caller's contract.
     unsafe {
         asm!("wrmsr", in("ecx") register, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack, preserves_flags));
     }
@@ -232,6 +240,7 @@ unsafe fn write_msr(register: u32, value: u64) {
 
 fn control_registers() -> (u64, u64, u64) {
     let (cr0, cr3, cr4): (u64, u64, u64);
+    // SAFETY: reading control registers has no side effects.
     unsafe {
         asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack, preserves_flags));
         asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
@@ -282,6 +291,9 @@ fn restore_mtrrs(saved: &Mtrrs) {
         return;
     }
     let capabilities = read_msr(MSR_MTRR_CAP);
+    // SAFETY: the SDM's update sequence, on the boot processor with the
+    // others parked and interrupts off, writing back the values this
+    // processor had before sleep.
     unsafe {
         let (cr0, _, _) = control_registers();
         asm!("mov cr0, {}", in(reg) (cr0 | (1 << 30)) & !(1 << 29), options(nostack, preserves_flags));
@@ -324,9 +336,12 @@ fn stage(value: u8) {
 extern "sysv64" fn resume_entry() -> ! {
     serial::line("AEROS_S3_RESUME_ENTRY");
     stage(10);
+    // SAFETY: written by `suspend` before sleeping; only this processor
+    // runs during resume.
     let saved = unsafe { *SAVED.0.get() };
     let acpi = saved.acpi;
     let cpu = CpuInfo::detect();
+    // SAFETY: the control registers this processor had before sleep.
     unsafe {
         asm!("mov cr4, {}", in(reg) saved.cr4, options(nostack, preserves_flags));
         asm!("mov cr0, {}", in(reg) saved.cr0, options(nostack, preserves_flags));
@@ -340,11 +355,14 @@ extern "sysv64" fn resume_entry() -> ! {
     let syscall = arch::syscall_entry::init_for_cpu(0, &cpu);
     arch::user::enable_protections_here();
     restore_mtrrs(&saved.mtrrs);
+    // SAFETY: the page-table root that was live before sleep; its memory
+    // was kept through S3.
     unsafe { asm!("mov cr3, {}", in(reg) saved.cr3, options(nostack, preserves_flags)) };
     stage(12);
     serial::init();
     let apic = arch::apic::resume_boot_cpu();
     let routed = ioapic::restore(&acpi, &saved.ioapic);
+    // SAFETY: masks the legacy PIC (ports 0x21 and 0xa1), as at boot.
     unsafe {
         arch::outb(0x21, 0xff);
         arch::outb(0xa1, 0xff);
@@ -363,12 +381,19 @@ extern "sysv64" fn resume_entry() -> ! {
         events.acpi_mode && events.routed
     ));
     RESUMED.store(true, Ordering::Release);
+    // SAFETY: `save_context` in `sleep_here` filled CONTEXT, and that
+    // frame is still on the stack, which was kept through S3.
     unsafe { restore_context(CONTEXT.0.get()) }
 }
 
 /// Writes the sleep type into the PM1 control registers, the second write
 /// carrying the enable bit, after clearing a stale wake status.
+///
+/// # Safety
+/// Only from `sleep_here`: interrupts off, the other processors parked and
+/// the wake vector set, since the machine powers down here.
 unsafe fn enter(acpi: &AcpiInfo, types: (u8, u8)) {
+    // SAFETY: the caller's contract; the ports are the FADT's PM1 blocks.
     unsafe {
         asm!("wbinvd", options(nostack, preserves_flags));
         for block in [acpi.pm1a_event_block, acpi.pm1b_event_block] {
@@ -399,6 +424,8 @@ unsafe fn enter(acpi: &AcpiInfo, types: (u8, u8)) {
 fn sleep_here(acpi: &AcpiInfo, types: (u8, u8)) -> bool {
     // SAFETY: only this thread touches the context, with interrupts off.
     if unsafe { save_context(CONTEXT.0.get()) } == 0 {
+        // SAFETY: `suspend` parked the other processors and turned
+        // interrupts off; `tables_for_wake` set the wake vector.
         unsafe { enter(acpi, types) };
         let start = time::monotonic_nanoseconds();
         while time::monotonic_nanoseconds().wrapping_sub(start) < ENTRY_TIMEOUT_NS {
@@ -472,6 +499,10 @@ impl DriverResume {
 /// the devices have lost their state; the boot test calls it on a running
 /// system, which resets and restarts them the same way.
 pub fn resume_drivers() -> DriverResume {
+    // A sleeping machine can be copied; what it draws next must not follow.
+    crate::random::reseed();
+    // Whoever opens it next meets the lock screen.
+    crate::desktop::request_lock();
     let sata = crate::ahci::resume();
     let nvme = crate::nvme::resume();
     let virtio_disk = crate::virtio_blk::resume();
@@ -530,6 +561,7 @@ pub fn suspend() -> Result<Resumed, Error> {
         return Err(Error::CpuStuck);
     }
     let flags: u64;
+    // SAFETY: reads RFLAGS through a push and pop on this stack.
     unsafe { asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };
     arch::disable_interrupts();
     let (cr0, cr3, cr4) = control_registers();
