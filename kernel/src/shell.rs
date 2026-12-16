@@ -5188,7 +5188,7 @@ impl Shell<'_> {
             let name = crate::datafs::device_name(disk);
             let mut mount_path: Text<32> = Text::new();
             let mut index = 0;
-            while index < 4 {
+            while index < crate::datafs::MOUNT_SLOTS {
                 if let Some(mount) = crate::datafs::mount_info(index)
                     && mount.device == name
                 {
@@ -5280,7 +5280,7 @@ impl Shell<'_> {
         let _ = writeln!(output, "proc on /proc type proc (ro)");
         let _ = writeln!(output, "sysfs on /sys type sysfs (ro)");
         let mut index = 0;
-        while index < 4 {
+        while index < crate::datafs::MOUNT_SLOTS {
             if let Some(mount) = crate::datafs::mount_info(index) {
                 let _ = writeln!(
                     output,
@@ -5374,7 +5374,7 @@ impl Shell<'_> {
             tmp_capacity.saturating_sub(stats.mutable_bytes) / 1024
         );
         let mut index = 0;
-        while index < 4 {
+        while index < crate::datafs::MOUNT_SLOTS {
             if let Some(mount) = crate::datafs::mount_info(index) {
                 let _ = writeln!(
                     output,

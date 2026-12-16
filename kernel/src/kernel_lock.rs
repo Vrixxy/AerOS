@@ -177,6 +177,11 @@ pub fn snapshot() -> (u32, u32, u32) {
     )
 }
 
+/// Whether nobody holds the lock or waits for it.
+pub fn idle() -> bool {
+    LOCK.next.load(Ordering::Acquire) == LOCK.serving.load(Ordering::Acquire)
+}
+
 /// Whether another processor is queued for the lock.
 pub fn has_waiters() -> bool {
     LOCK.next

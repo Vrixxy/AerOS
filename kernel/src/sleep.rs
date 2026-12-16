@@ -511,6 +511,7 @@ pub fn resume_drivers() -> DriverResume {
     let ethernet = crate::e1000::resume() & crate::rtl8139::resume() & crate::rtl8168::resume();
     let virtio_net = crate::virtio_net::resume();
     let audio = crate::hda::reinitialize() & crate::ac97::reinitialize();
+    crate::acp_mic::after_sleep();
     let gpu = crate::virtio_gpu::resume();
     let touch = crate::virtio_input::resume();
     // No PS/2 controller is not a failure either.

@@ -311,6 +311,7 @@ const MAP_STACK: u64 = 0x20000;
 const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 const MAX_PATH: usize = 256;
 mod aio;
+mod drm;
 mod extra;
 mod fdpass;
 mod fifo;
@@ -331,6 +332,11 @@ mod tcpsock;
 
 const IO_CHUNK: usize = 4096;
 const MAX_IO: usize = 64 * 1024;
+/// Where one big file read passes through on its way to the program.
+static BULK_READ: TicketLock<[u8; MAX_BULK]> = TicketLock::new([0; MAX_BULK]);
+/// The most one call reads from a file on a fast disk: enough to keep it busy,
+/// and to make the wait for the kernel lock on the way in worth it.
+const MAX_BULK: usize = 4 * 1024 * 1024;
 const PROCESS_FD_COUNT: usize = 64;
 const SOCKET_COUNT: usize = 16;
 const MAX_DATAGRAM: usize = 1472;
@@ -1755,7 +1761,8 @@ const fn default_limits() -> [[u64; 2]; RLIMIT_COUNT] {
     // fit a fixed-address program's 72 MiB of mappings.
     limits[RLIMIT_STACK] = [1 << 20, 8 << 20];
     limits[RLIMIT_NOFILE] = [PROCESS_FD_COUNT as u64; 2];
-    limits[RLIMIT_AS] = [crate::arch::paging::PROCESS_WINDOW_BYTES; 2];
+    limits[RLIMIT_AS] = [crate::arch::paging::PROCESS_WINDOW_BYTES
+        + crate::arch::paging::bigarea::BIG_AREA_BYTES; 2];
     limits
 }
 
@@ -5667,6 +5674,11 @@ pub fn pty_share_self_test() -> (usize, bool) {
     tty::pty_share_self_test()
 }
 
+#[cfg(feature = "boot-test")]
+pub fn drm_share_self_test() -> (usize, bool) {
+    drm::share_self_test()
+}
+
 /// Slots unelevated programs leave free in the shared socket and epoll
 /// tables (B8, rule 22), so one program can't use them all up.
 const SOCKET_RESERVE: usize = 4;
@@ -7236,7 +7248,7 @@ fn path_is_under(path: &str, mount: &str) -> bool {
 /// `(filesystem magic, total bytes, free bytes)` for the filesystem holding
 /// `path`, from the same sources `df` reports.
 fn filesystem_usage(path: &str) -> (u64, u64, u64) {
-    for index in 0..4 {
+    for index in 0..crate::datafs::MOUNT_SLOTS {
         if let Some(mount) = crate::datafs::mount_info(index)
             && path_is_under(path, mount.path())
         {
@@ -12645,13 +12657,13 @@ fn linux_openat(directory: u64, path_address: u64, flags: u64, mode: u64) -> u64
         }
         #[cfg(feature = "linux-drivers")]
         {
-            let handle = crate::linux::drm_open(minor);
+            let handle = drm::open(minor, crate::scheduler::current_group());
             if handle < 0 {
                 return error((-handle) as u64);
             }
             let descriptor = install_device(DEVICE_DRM, handle as u32 | minor << 16, cloexec);
             if descriptor > u32::MAX as u64 {
-                crate::linux::drm_close(handle);
+                drm::close(handle);
             }
             return descriptor;
         }
@@ -13015,13 +13027,40 @@ fn read_from(process_fd: ProcessFd, address: u64, requested: u64) -> u64 {
     if !user::range_in_window(address, requested) {
         return error(14);
     }
-    let requested = requested.min(MAX_IO);
-    if requested > MAX_IO || !user::range_accessible(address, requested, true) {
+    let file = !(process_fd.pipe || process_fd.tcp || process_fd.unix_socket);
+    // The kernel is busy for as long as the disk takes.
+    let most = if file && requested > MAX_IO && vfs::on_fast_disk(process_fd.handle) {
+        MAX_BULK
+    } else {
+        MAX_IO
+    };
+    let requested = requested.min(most);
+    if !user::range_accessible(address, requested, true) {
         return error(14);
     }
     if process_fd.unix_socket && unix_keeps_messages(process_fd.handle) {
         return unix_message_read(&process_fd, address, requested);
     }
+    // A big read of a file moves in one piece: fewer, larger disk commands.
+    if file
+        && requested > IO_CHUNK
+        && let Some(mut buffer) = BULK_READ.try_lock()
+    {
+        let Some(part) = buffer.get_mut(..requested) else {
+            return error(22);
+        };
+        let read = match vfs::read(process_fd.handle, part) {
+            Ok(read) => read,
+            Err(failure) => return vfs_error(failure),
+        };
+        if !user::copy_to_user(address, part.get(..read).unwrap_or(&[])) {
+            return error(14);
+        }
+        READS.fetch_add(1, Ordering::Relaxed);
+        IO_BYTES.fetch_add(read as u64, Ordering::Relaxed);
+        return read as u64;
+    }
+    let requested = requested.min(MAX_IO);
     let mut total = 0usize;
     let mut chunk = [0u8; IO_CHUNK];
     while total < requested {
@@ -13786,7 +13825,7 @@ fn release_process_fd(process_fd: ProcessFd) -> u64 {
     }
     #[cfg(feature = "linux-drivers")]
     if process_fd.standard == DEVICE_DRM {
-        crate::linux::drm_close((process_fd.handle & 0xffff) as i32);
+        drm::close((process_fd.handle & 0xffff) as i32);
         return 0;
     }
     if process_fd.standard != 0 {

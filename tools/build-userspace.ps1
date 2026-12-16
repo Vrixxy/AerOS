@@ -10,7 +10,8 @@ $projects = @(
     @("bench", "aeros-bench"),
     @("parallel", "aeros-parallel"),
     @("sysx", "aeros-sysx"),
-    @("apps", "aeros-apps")
+    @("apps", "aeros-apps"),
+    @("aero-brain", "aero-brain")
 )
 $destinationRoot = Join-Path $root "assets\userspace"
 

@@ -509,6 +509,12 @@ extern "C" fn aeros_interrupt_dispatch(frame: *mut InterruptFrame) -> u64 {
     if !from_user || !crate::kernel_lock::active() {
         return interrupt_inner(frame);
     }
+    // SAFETY: as above.
+    if unsafe { (*frame).vector } == 48 && crate::scheduler::skip_tick() {
+        LOCAL_TIMER_TICKS.fetch_add(1, Ordering::Release);
+        crate::arch::apic::end_interrupt();
+        return 0;
+    }
     // A processor trapped out of user mode while user tasks run on several:
     // take the kernel lock and make its task the live one.
     let entry = crate::scheduler::enter_from_user();
@@ -584,6 +590,7 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
                 crate::scheduler::on_timer_tick();
             }
             crate::time::tick();
+            crate::kmod_api::tick();
             frame.deliver_user_signal()
         }
         33..=47 => {
@@ -610,6 +617,7 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
             }
             if crate::kernel_lock::this_cpu() == 0 {
                 crate::time::tick();
+                crate::audio::tick();
             }
             frame.deliver_user_signal()
         }

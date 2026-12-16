@@ -148,7 +148,9 @@ fn normalized(path: &str) -> bool {
 }
 
 fn on_volume(path: &str) -> bool {
-    below(path, "/home").is_some() || below(path, "/media").is_some()
+    below(path, "/home").is_some()
+        || below(path, "/media").is_some()
+        || below(path, datafs::STORAGE).is_some()
 }
 
 /// Makes `source` (a directory on a FAT volume) appear at `target` (a
@@ -278,7 +280,7 @@ pub fn procfs_text(out: &mut impl Write) {
     }
     let _ = writeln!(out, "tmpfs /tmp tmpfs rw 0 0");
     let _ = write!(out, "proc /proc proc ro 0 0\nsysfs /sys sysfs ro 0 0\n");
-    for index in 0..4 {
+    for index in 0..datafs::MOUNT_SLOTS {
         if let Some(mount) = datafs::mount_info(index) {
             let _ = writeln!(out, "none {} {} rw 0 0", mount.path(), mount.kind);
         }

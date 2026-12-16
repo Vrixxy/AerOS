@@ -1062,6 +1062,7 @@ fn initialize_controller(
             match func.kind {
                 Kind::Keyboard => report.keyboards += 1,
                 Kind::Mouse => report.mice += 1,
+                Kind::Pointer if func.pointer.x.relative => report.mice += 1,
                 Kind::Pointer => report.tablets += 1,
                 _ => {}
             }
@@ -1835,7 +1836,12 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
                     _ => Kind::None,
                 };
                 let mut pointer = Pointer::EMPTY;
-                if kind == Kind::None && interface.report_length != 0 {
+                // A mouse is read through its own report description when it
+                // has one: many wireless mice keep sending their own 12- or
+                // 16-bit report after being asked for the boot format, and
+                // reading that as a boot report sent the pointer back on fast
+                // moves.
+                if matches!(kind, Kind::None | Kind::Mouse) && interface.report_length != 0 {
                     let wanted = interface.report_length.min(DESCRIPTOR_MAX);
                     // SAFETY: inside this device's scratch page or the controller's DMA area (see `read_byte`).
                     unsafe { zero(big, wanted as usize) };
@@ -1850,21 +1856,34 @@ fn enumerate_at(state: &mut XhciState, index: usize, attach: Attach) -> bool {
                         wanted as u8,
                         (wanted >> 8) as u8,
                     ];
-                    if state.control(index, setup, big, wanted, true) {
-                        if let Some(found) = parse_pointer(big, wanted) {
-                            kind = Kind::Pointer;
-                            pointer = found;
-                        }
+                    if state.control(index, setup, big, wanted, true)
+                        && let Some(found) = parse_pointer(big, wanted)
+                        && (kind == Kind::None || found.x.relative)
+                    {
+                        crate::serial::format(format_args!(
+                            "AEROS_USB_POINTER relative={} report_id={} x_bits={} y_bits={} buttons={} wheel={}\n",
+                            found.x.relative,
+                            found.report_id,
+                            found.x.size,
+                            found.y.size,
+                            found.buttons,
+                            found.wheel.present
+                        ));
+                        kind = Kind::Pointer;
+                        pointer = found;
                     }
                 }
                 if kind == Kind::None {
                     continue;
                 }
-                if matches!(kind, Kind::Keyboard | Kind::Mouse) {
-                    // Boot protocol, no idle repeat.
+                if matches!(kind, Kind::Keyboard | Kind::Mouse | Kind::Pointer) {
+                    // Boot protocol for the boot layouts, the device's own
+                    // (report) protocol for one read from its description;
+                    // no idle repeat.
+                    let protocol = u8::from(kind == Kind::Pointer);
                     let _ = state.control(
                         index,
-                        [0x21, 0x0b, 0, 0, interface.number, 0, 0, 0],
+                        [0x21, 0x0b, protocol, 0, interface.number, 0, 0, 0],
                         0,
                         0,
                         false,

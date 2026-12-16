@@ -7,9 +7,9 @@ const NOTE_NS: u64 = 2_400_000_000;
 /// top left opens the system menu, the gear at the top right the quick
 /// settings.
 pub(super) const FEATHER: Rect = Rect::new(2, 2, 48, 40);
-const FEATHER_ART: Rect = Rect::new(6, 6, 30, 30);
+const FEATHER_ART: Rect = Rect::new(18, 8, 28, 28);
 pub(super) const GEAR: Rect = Rect::new(DESIGN_WIDTH - 44, 2, 42, 40);
-const GEAR_ART: Rect = Rect::new(712, 6, 28, 28);
+const GEAR_ART: Rect = Rect::new(713, 10, 22, 22);
 
 pub(super) const MENU_PANEL: Rect = Rect::new(21, 35, 113, 147);
 const MENU_ROWS: [(&str, bool); 9] = [
@@ -80,14 +80,14 @@ fn corners_fit(app: DesktopApp) -> bool {
 pub(super) fn corners_shown(state: &DesktopState, _sliding: Option<Overlay>) -> bool {
     state.screen == Screen::Desktop
         && corners_fit(state.app)
-        && !(state.seamless.enabled && state.seamless.fullscreen() != 0)
+        && !(state.seamless.enabled && state.seamless.covering() != 0)
 }
 
 impl DesktopState {
     pub(super) fn corners_active(&self) -> bool {
         self.screen == Screen::Desktop
             && corners_fit(self.app)
-            && !(self.seamless.enabled && self.seamless.fullscreen() != 0)
+            && !(self.seamless.enabled && self.seamless.covering() != 0)
             && !self.power_open
             && self.power_action == shellui::PowerAction::None
     }

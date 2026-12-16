@@ -115,6 +115,16 @@ pub fn unix_nanoseconds() -> u128 {
 pub fn set_unix_seconds(seconds: u64) {
     UNIX_BASE.store(seconds, Ordering::Release);
     MONOTONIC_BASE.store(crate::time::monotonic_nanoseconds(), Ordering::Release);
+    CLOCK_SETS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Bumped whenever the running clock is set (a time server's answer, or the
+/// user), so whoever copied the time can copy it again.
+static CLOCK_SETS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn clock_sets() -> u32 {
+    CLOCK_SETS.load(Ordering::Acquire)
 }
 
 pub fn timezone_index() -> usize {

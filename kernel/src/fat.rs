@@ -1411,6 +1411,7 @@ pub fn with_ram_volume<R>(body: impl FnOnce() -> R) -> Option<R> {
         sectors: crate::blockdev::RAM_DISK_SECTORS,
         kind: 0x0e,
         bootable: false,
+        ..Partition::EMPTY
     };
     let volume = read_volume(partition)?;
     let saved = MOUNTED.lock().replace(volume);

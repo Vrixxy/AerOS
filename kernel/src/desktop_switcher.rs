@@ -24,6 +24,36 @@ fn app_bit(app: DesktopApp) -> u16 {
     1 << (app as u8)
 }
 
+/// What Alt+Tab can switch to: an AerOS app, or a Linux app's window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchItem {
+    App(DesktopApp),
+    Linux(u32),
+}
+
+const MAX_ITEMS: usize = MAX_APPS + 8;
+
+/// A Linux window's title (up to its NUL), or a plain name.
+fn linux_title(id: u32) -> crate::shell::Text<64> {
+    let mut title = crate::shell::Text::new();
+    if let Some(windows) = crate::svm::linux_windows()
+        && let Some(window) = windows.windows[..windows.count].iter().find(|w| w.id == id)
+    {
+        let end = window
+            .title
+            .iter()
+            .position(|b| *b == 0)
+            .unwrap_or(window.title.len());
+        if let Ok(text) = core::str::from_utf8(&window.title[..end]) {
+            let _ = title.push_str_checked(text.trim());
+        }
+    }
+    if title.as_str().is_empty() {
+        let _ = title.push_str_checked("Linux app");
+    }
+    title
+}
+
 fn app_title(app: DesktopApp) -> &'static str {
     match app {
         DesktopApp::Terminal => "Terminal",
@@ -34,6 +64,7 @@ fn app_title(app: DesktopApp) -> &'static str {
         DesktopApp::Store => "Store",
         DesktopApp::Trash => "Trash",
         DesktopApp::Linux => "Linux",
+        DesktopApp::Photos => "Photos",
         DesktopApp::None => "",
     }
 }
@@ -70,20 +101,67 @@ impl DesktopState {
         (list, count)
     }
 
+    /// The open AerOS apps, then the Linux apps' windows.
+    fn switch_list(&self) -> ([SwitchItem; MAX_ITEMS], usize) {
+        let mut list = [SwitchItem::App(DesktopApp::None); MAX_ITEMS];
+        let (apps, mut count) = self.open_app_list();
+        for (slot, app) in list.iter_mut().zip(&apps[..count]) {
+            *slot = SwitchItem::App(*app);
+        }
+        if self.seamless.enabled
+            && let Some(windows) = crate::svm::linux_windows()
+        {
+            for window in &windows.windows[..windows.count] {
+                if count < MAX_ITEMS && self.seamless.slot(window.id).is_some() {
+                    list[count] = SwitchItem::Linux(window.id);
+                    count += 1;
+                }
+            }
+        }
+        (list, count)
+    }
+
+    fn current_item(&self) -> SwitchItem {
+        if self.seamless.enabled && self.seamless.focus != 0 {
+            SwitchItem::Linux(self.seamless.focus)
+        } else {
+            SwitchItem::App(self.app)
+        }
+    }
+
+    /// Alt+F4: closes the Linux window that has the keyboard (as its own
+    /// close button would), or else the AerOS window in front.
+    pub(super) fn close_front(&mut self) -> bool {
+        if self.seamless.enabled && self.seamless.focus != 0 {
+            crate::svm::linux_command(1, [self.seamless.focus, 0, 0, 0], b"");
+            return true;
+        }
+        if self.app != DesktopApp::None {
+            self.app_close();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn app_close(&mut self) {
+        if self.app == DesktopApp::Photos {
+            self.photos_close();
+        }
         self.open_apps &= !app_bit(self.app);
         self.set_app(DesktopApp::None);
+        self.promote_behind();
     }
 
     /// Alt+Tab: opens the switcher on the next app, or moves along it.
     pub(super) fn switcher_step(&mut self, back: bool) -> bool {
-        let (list, count) = self.open_app_list();
+        let (list, count) = self.switch_list();
         if count == 0 {
             return false;
         }
         let now = crate::time::monotonic_nanoseconds();
         if !self.switcher_open {
-            let current = list[..count].iter().position(|app| *app == self.app);
+            let front = self.current_item();
+            let current = list[..count].iter().position(|item| *item == front);
             self.switcher_index = match (current, back) {
                 (Some(index), false) => (index + 1) % count,
                 (Some(index), true) => (index + count - 1) % count,
@@ -108,12 +186,29 @@ impl DesktopState {
             return false;
         }
         self.switcher_open = false;
-        let (list, count) = self.open_app_list();
-        if count > 0 {
-            let target = list[self.switcher_index.min(count - 1)];
-            if target != self.app {
+        let (list, count) = self.switch_list();
+        if count == 0 {
+            return true;
+        }
+        match list[self.switcher_index.min(count - 1)] {
+            SwitchItem::App(target) => {
+                if target != self.app {
+                    self.set_overlay(Overlay::None);
+                    self.set_app(target);
+                }
+            }
+            SwitchItem::Linux(id) => {
                 self.set_overlay(Overlay::None);
-                self.set_app(target);
+                // The AerOS window in front steps behind the Linux one.
+                let front = self.app;
+                if front != DesktopApp::None {
+                    self.push_behind(front);
+                    self.set_app(DesktopApp::None);
+                }
+                self.seamless.restore_window(id);
+                self.seamless.raise(id);
+                self.seamless.focus = id;
+                crate::svm::linux_command(2, [id, 0, 0, 0], b"");
             }
         }
         true
@@ -129,7 +224,7 @@ impl DesktopState {
         if !self.switcher_open {
             return None;
         }
-        let (_, count) = self.open_app_list();
+        let (_, count) = self.switch_list();
         let panel = switcher_panel(count);
         for index in 0..count {
             if switcher_card(panel, index, count).contains(point) {
@@ -178,7 +273,7 @@ pub(super) fn draw_switcher(
     if !state.switcher_open {
         return;
     }
-    let (list, count) = state.open_app_list();
+    let (list, count) = state.switch_list();
     if count == 0 {
         return;
     }
@@ -201,8 +296,21 @@ pub(super) fn draw_switcher(
         return;
     }
     let now = crate::time::monotonic_nanoseconds();
-    for (index, app) in list[..count].iter().enumerate() {
+    for (index, item) in list[..count].iter().enumerate() {
         let selected = index == state.switcher_index.min(count - 1);
+        let linux_name = match item {
+            SwitchItem::Linux(id) => Some(linux_title(*id)),
+            SwitchItem::App(_) => None,
+        };
+        let (title, icon_kind) = match item {
+            SwitchItem::App(app) => (app_title(*app), app_icon(*app)),
+            SwitchItem::Linux(_) => (
+                linux_name
+                    .as_ref()
+                    .map_or("Linux app", |name| name.as_str()),
+                app_icon(DesktopApp::Linux),
+            ),
+        };
         // The chosen card swells a little; the others settle back.
         let swell = motion::tween(
             motion::tween_key(14, index as u32),
@@ -216,7 +324,7 @@ pub(super) fn draw_switcher(
             layout,
             font,
             Point::new(card.x + 8, card.y - 26),
-            app_title(*app),
+            title,
             19,
             Color::rgb(255, 255, 255),
         );
@@ -232,14 +340,14 @@ pub(super) fn draw_switcher(
             side,
             side,
         );
-        match app_icon(*app) {
+        match icon_kind {
             Some(kind) => draw_icon(painter, layout, kind, icon),
             None => centered_text(
                 painter,
                 layout,
                 font,
                 icon,
-                &app_title(*app)[..1],
+                title.get(..1).unwrap_or("?"),
                 30,
                 Color::rgb(0, 0, 0),
             ),

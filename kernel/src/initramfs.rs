@@ -14,6 +14,8 @@ pub static BENCH: &[u8] = include_bytes!("../../assets/userspace/aeros-bench");
 pub static PARALLEL: &[u8] = include_bytes!("../../assets/userspace/aeros-parallel");
 pub static SYSX: &[u8] = include_bytes!("../../assets/userspace/aeros-sysx");
 pub static APPS: &[u8] = include_bytes!("../../assets/userspace/aeros-apps");
+/// Aero's engine (userspace/aero-brain).
+pub static AERO_BRAIN: &[u8] = include_bytes!("../../assets/userspace/aero-brain");
 /// BusyBox 1.37 from Debian: a static, non-PIE program that is not ours.
 pub static BUSYBOX: &[u8] = include_bytes!("../../assets/userspace/busybox");
 /// Debian's ldconfig: a static-PIE glibc program that is not ours.
@@ -29,7 +31,7 @@ pub static DYNTEST: &[u8] = include_bytes!("../../assets/userspace/dyntest");
 pub static DRMTEST: &[u8] = include_bytes!("../../assets/userspace/drmtest");
 pub static RELEASE: &[u8] = b"AerOS 0.1.0 x86_64\n";
 
-pub fn entries() -> [InitramfsEntry; 20] {
+pub fn entries() -> [InitramfsEntry; 21] {
     [
         InitramfsEntry {
             path: "/bin/drmtest",
@@ -99,6 +101,11 @@ pub fn entries() -> [InitramfsEntry; 20] {
         InitramfsEntry {
             path: "/bin/aeros-apps",
             data: APPS,
+            mode: 0o555,
+        },
+        InitramfsEntry {
+            path: "/bin/aero-brain",
+            data: AERO_BRAIN,
             mode: 0o555,
         },
         InitramfsEntry {

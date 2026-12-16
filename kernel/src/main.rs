@@ -4,6 +4,7 @@
 #![allow(clippy::chunks_exact_to_as_chunks)]
 
 mod ac97;
+mod acp_mic;
 mod acpi;
 mod acpi_devices;
 mod acpi_events;
@@ -11,6 +12,9 @@ mod acpi_ns;
 mod aerfs;
 #[cfg(feature = "boot-test")]
 mod aerfs_test;
+mod aero_commands;
+mod aero_look;
+mod aero_memory;
 pub mod aerui;
 mod ahci;
 mod aml;
@@ -26,6 +30,7 @@ mod block;
 mod blockdev;
 #[cfg(feature = "screen-log")]
 mod bootscreen;
+mod brain;
 mod bthci;
 mod btusb;
 pub mod button;
@@ -36,6 +41,7 @@ mod cpufreq;
 mod crash;
 mod crc32;
 mod datafs;
+mod datapart;
 mod deflate;
 mod desktop;
 mod e1000;
@@ -74,6 +80,11 @@ mod jpeg;
 mod kernel_lock;
 mod keyboard;
 mod keymap;
+mod kmod;
+mod kmod_api;
+mod kmod_files;
+mod kmod_layout;
+mod kmod_pci;
 mod lesc;
 #[cfg(feature = "linux-drivers")]
 mod linux;
@@ -273,7 +284,7 @@ fn boot_watchdog(bsp_apic_id: u64) {
             if desktop_seconds == 60 {
                 save_log(b"DESKTOP LOG");
             }
-            if matches!(desktop_seconds, 20 | 60 | 120 | 240) {
+            if matches!(desktop_seconds, 20 | 60 | 120 | 240 | 480 | 900) {
                 svm::linux_save_console();
             }
         }
@@ -501,6 +512,14 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     arch::halt_forever()
 }
 
+/// The SBAT record shim requires before it starts AerOS from its own boot
+/// entry. Raise the `aeros` generation to revoke every older signed kernel.
+#[used]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".sbat")]
+pub static AEROS_SBAT: [u8; SBAT.len()] = *SBAT;
+const SBAT: &[u8; 130] = b"sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md\naeros,1,AerOS,aeros,1,https://github.com/Vrixxy/AerOS\n";
+
 /// The bootstrap processor's kernel stack. `efi_main` runs the whole boot
 /// sequence in one very large function, and the firmware's own stack (sized
 /// for firmware, and mapped read-only just below it on some machines)
@@ -604,6 +623,29 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         pointers_fixed,
         pointers_fixed
             && (!relocation.moved || (base != relocation.origin && base.is_multiple_of(0x20_0000)))
+    ));
+    let shim_ready = (base != 0)
+        .then(|| {
+            // SAFETY: the first page of the running image (its headers).
+            let headers = unsafe { core::slice::from_raw_parts(base as *const u8, 4096) };
+            let pe = aslr::parse(headers)?;
+            let sbat = pe.section(b".sbat")?;
+            if sbat.rva.saturating_add(sbat.virtual_size) > pe.size_of_image {
+                return Some(false);
+            }
+            // SAFETY: the .sbat section of the running image, inside it (checked above).
+            let bytes = unsafe {
+                core::slice::from_raw_parts(
+                    (base + sbat.rva) as *const u8,
+                    sbat.virtual_size.min(64),
+                )
+            };
+            Some(pe.shim_ready(bytes))
+        })
+        .flatten()
+        .unwrap_or(false);
+    serial::format(format_args!(
+        "AEROS_SHIM_READY sbat_and_reloc={shim_ready} verified={shim_ready}\n"
     ));
 
     let fonts = font::FontCatalog::load();
@@ -928,6 +970,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     stage("nvme");
     let audio = ac97::initialize(&pci, &mut frames);
     let hda_audio = hda::initialize(&pci, &mut frames);
+    acp_mic::initialize(&pci, &mut frames);
     stage("hda");
     let usb = xhci::initialize(&pci, &mut frames);
     stage("xhci");
@@ -975,6 +1018,17 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     bootscreen::stop();
     #[cfg(feature = "linux-drivers")]
     let _ = linux::initialize(&acpi, &pci, &mut frames, boot.framebuffer);
+    kmod_pci::set_devices(pci.devices());
+    #[cfg(feature = "boot-test")]
+    {
+        let (verified, init, base) = kmod::self_test(&mut frames);
+        serial::format(format_args!(
+            "AEROS_KMOD_LOAD init={init} base={base:#x} verified={verified}\n"
+        ));
+    }
+    // The boot test adds its drivers after the /data count (`AEROS_TMPFS`).
+    #[cfg(not(feature = "boot-test"))]
+    kmod_files::boot(&mut frames);
     stage("drivers");
     nic::select_primary(network.verified, &rtl8139_nic, &rtl8168_nic);
     stage("iommu-start");
@@ -1170,6 +1224,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     );
     stage("vfs");
     let home = datafs::initialize();
+    datapart::initialize();
     stage("home");
     let assembled_volumes = raid::assemble();
     if assembled_volumes != 0 {
@@ -1276,6 +1331,11 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
                 "AEROS_PTY_SHARE taken={} verified={}\n",
                 ptys, pty_shared
             ));
+            let (drm_handles, drm_shared) = syscall::drm_share_self_test();
+            serial::format(format_args!(
+                "AEROS_DRM_SHARE taken={} verified={}\n",
+                drm_handles, drm_shared
+            ));
             let quota = vfs::handle_quota_self_test();
             serial::format(format_args!(
                 "AEROS_HANDLE_QUOTA first={} second={} programs={} kernel={} verified={}\n",
@@ -1374,6 +1434,37 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             clock,
             x2apic && hypervisor && hidden && clock
         ));
+        serial::format(format_args!(
+            "AEROS_GUEST_WINDOW_BOUNDS verified={}\n",
+            svm::guest_window_bounds_self_test()
+        ));
+        serial::format(format_args!(
+            "AEROS_GPU_GLASS_RULE verified={}\n",
+            aerui::gpu_glass_rule_self_test()
+        ));
+        serial::format(format_args!(
+            "AEROS_VM_RAM_RULE verified={}\n",
+            svm::ram_budget_self_test()
+        ));
+        #[cfg(feature = "boot-test")]
+        {
+            let (tablet_events, tablet_ok) = svm::virtio::self_test();
+            serial::format(format_args!(
+                "AEROS_VM_TABLET events={} verified={}\n",
+                tablet_events, tablet_ok
+            ));
+            let (sound_samples, sound_ok) = svm::snd::self_test();
+            serial::format(format_args!(
+                "AEROS_VM_SOUND samples={} verified={}\n",
+                sound_samples, sound_ok
+            ));
+        }
+        let clock = svm::cmos_clock_self_test();
+        serial::format(format_args!(
+            "AEROS_VM_CMOS_CLOCK real_date={} verified={}
+",
+            clock, clock
+        ));
         let (plan, parse) = svm::start_fallback_self_test();
         serial::format(format_args!(
             "AEROS_VM_START_FALLBACK plan={} parse={} verified={}\n",
@@ -1436,10 +1527,10 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
                 count += 1;
             }
         }
-        // As many vCPUs as there are free cores (one kept back for AerOS's
-        // own work - programs, the live wallpaper - once there are three),
-        // at least the two the guest has always had.
-        let wanted = if count > 2 { count - 1 } else { count };
+        // Half of the free cores for Linux, the rest for AerOS's own programs
+        // (Aero's engine uses as many as it gets), at least the two the guest
+        // has always had.
+        let wanted = count / 2;
         // Two starts in a row where Linux never came up drop it to two
         // vCPUs for a few boots, so a fault there can't keep Linux out.
         svm::linux_set_vcpu_count(svm::linux_start_vcpus(wanted.max(2)));
@@ -1617,7 +1708,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     let runtime_vfs = vfs::stats();
     let tmpfs_valid = runtime_vfs.verified
         && runtime_vfs.nodes == runtime_vfs.directories + runtime_vfs.files
-        && runtime_vfs.directories == 98 + 3 * usize::from(!initramfs_fonts::FONT_FILES.is_empty())
+        && runtime_vfs.directories == 99 + 3 * usize::from(!initramfs_fonts::FONT_FILES.is_empty())
         && runtime_vfs.files
             == initramfs::entries().len()
                 + initramfs_gnu::GNU.len()
@@ -2114,6 +2205,15 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         runtime_vfs.open_handles,
         tmpfs_valid
     ));
+    #[cfg(feature = "boot-test")]
+    {
+        let prepared = kmod_files::self_test_prepare();
+        kmod_files::boot(&mut frames);
+        serial::format(format_args!(
+            "AEROS_KMOD_FILES prepared={prepared} verified={}\n",
+            prepared && kmod_files::self_test_check()
+        ));
+    }
     serial::format(format_args!(
         "AEROS_SYSCALL abi={:#x} calls={} bootstrap={} linux={} exits={} unknown={} opens={} reads={} writes={} closes={} io_bytes={} clocks={} random_calls={} random_bytes={} compat_calls={} memory_calls={} mmaps={} file_mmaps={} mprotects={} munmaps={} metadata={} seeks={} paths={} resources={} rseq={} futex={} fd_calls={} dup_calls={} last_fd={} signals={} runtime={} directories={} sockets={} datagrams={} network_bytes={} vectored={} positional={} access={} statx={} wall_clock={} sleeps={} chdir={} relative_paths={} polls={} creates={} renames={} removes={} syncs={} truncates={} chmods={} verified={}\n",
         syscall::ABI_VERSION,
@@ -3058,6 +3158,29 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             serial::line("AEROS_AERFS_HOME_INVARIANT_FAILURE");
             arch::halt_forever();
         }
+        if !datapart::self_test() {
+            serial::line("AEROS_DATAPART_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
+        if !fatfs::jump_test(fatfs::Disk::Ram, 0, blockdev::RAM_DISK_SECTORS) {
+            serial::line("AEROS_FAT_JUMPS_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
+        if !acp_mic::self_test() {
+            serial::line("AEROS_MIC_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
+        if !aero_memory::self_test() {
+            arch::halt_forever();
+        }
+        if !aero_commands::self_test() {
+            serial::line("AEROS_AERO_COMMANDS_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
+        if !brain::self_test() {
+            serial::line("AEROS_AERO_PIPE_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
         perf::run();
         let fuzz = fuzz::run();
         serial::format(format_args!(
@@ -3326,6 +3449,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         let offline = ip::self_test() && ipv6::offline_self_test();
         let _ = ipv6::router_pinned_self_test();
         let _ = nic::guest_route_self_test();
+        let _ = nic::guest_egress_self_test();
         let sockets = syscall::inet6_socket_self_test();
         serial::format(format_args!(
             "AEROS_IPV6_OFFLINE addresses_and_frames={} sockets={} verified={}\n",
@@ -3739,6 +3863,23 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     // Real third-party programs (BusyBox, Debian's bash, Perl, Python, git...)
     // run as processes; the lines say which ran and how each ended. They take
     // minutes, so an ordinary boot leaves them to the boot test.
+    // Aero's engine, without a model: it starts, says how it is used and
+    // ends with 1.
+    #[cfg(feature = "boot-test")]
+    {
+        let result = match vfs::file("/bin/aero-brain") {
+            Ok(file) => scheduler::real_elf_self_test(&paging, file.data, 1),
+            Err(_) => scheduler::real_elf_self_test(&paging, &[], 1),
+        };
+        serial::format(format_args!(
+            "AEROS_AERO_STARTS exit={} reaped={} verified={}\n",
+            result.exit_code, result.reaped, result.verified
+        ));
+        if !result.verified {
+            serial::line("AEROS_AERO_STARTS_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
+    }
     #[cfg(feature = "boot-test")]
     {
         let apps_result = match vfs::file("/bin/aeros-apps") {
@@ -4485,6 +4626,10 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     #[cfg(feature = "boot-test")]
     {
         stage("pre-av");
+        if !auth::sha_self_test() {
+            serial::line("AEROS_SHA_FAILURE");
+            arch::halt_forever();
+        }
         let av_self = antivirus::self_test();
         // The manual flow below needs the realtime hooks out of the way.
         antivirus::set_realtime(false);
@@ -4562,6 +4707,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         } else {
             true
         };
+        let av_passed = antivirus::passed_self_test();
         // `av delete` is supposed to make a quarantined file's bytes actually
         // gone, not just unlink the directory entry while the content sits
         // recoverable in its old disk sectors - checks that directly by
@@ -4632,6 +4778,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             && av_quarantine_encrypted
             && av_realtime
             && av_home_realtime
+            && av_passed
             && av_shred)
         {
             serial::line("AEROS_AV_FAILURE");
@@ -4784,6 +4931,28 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     }
     #[cfg(feature = "boot-test")]
     {
+        if !arch::paging::shared_fault_self_test(&paging) {
+            serial::line("AEROS_SHARED_FAULT_FAILURE");
+            arch::halt_forever();
+        }
+        let area = arch::paging::bigarea::self_test(&paging);
+        let free = || memory::TRACKED_FREE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
+        let before = free();
+        let result = scheduler::real_elf_self_test(&paging, &scheduler::BIG_AREA_PROBE, 55);
+        let returned = free() == before;
+        serial::format(format_args!(
+            "AEROS_BIG_AREA_PROGRAM exit={} reaped={} returned={returned} verified={}\n",
+            result.exit_code,
+            result.reaped,
+            result.verified && returned
+        ));
+        if !(area && result.verified && returned) {
+            serial::line("AEROS_BIG_AREA_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
+    }
+    #[cfg(feature = "boot-test")]
+    {
         let smp_user = scheduler::smp_user_self_test(&paging);
         serial::format(format_args!(
             "AEROS_SMP_USER enabled={} timed_out={} exit_a={} exit_b={} cpu_a={} cpu_b={} overlap_permille={} syscall_exit_c={} syscall_exit_d={} syscalls={} kernel_entries={} contended={} acquisitions={} spins={} relaxes={} try_failed={} dispatched={:?} clean={} verified={}\n",
@@ -4854,6 +5023,14 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     acpi_events::power_button_test();
     #[cfg(feature = "boot-test")]
     {
+        let (stack_used, stack_fits) = smp::stack_use();
+        serial::format(format_args!(
+            "AEROS_AP_STACK used={stack_used} verified={stack_fits}\n"
+        ));
+        if !stack_fits {
+            serial::line("AEROS_AP_STACK_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
         let completion = shell::completion_self_test(shell_info);
         serial::format(format_args!("AEROS_SHELL_COMPLETE verified={completion}\n"));
         if !completion {

@@ -10,7 +10,8 @@ function Set-Bytes {
 }
 
 function Build-Font {
-    param([string]$InputName, [string]$OutputName, [int]$Em = 64, [int]$First = 32, [int]$Last = 126)
+    param([string]$InputName, [string]$OutputName, [int]$Em = 64, [int]$First = 32, [int]$Last = 126,
+        [single]$Left = 2, [single]$ColonRaise = 0)
 
     $inputPath = Join-Path $fontRoot $InputName
     $outputPath = Join-Path $fontRoot $OutputName
@@ -46,7 +47,9 @@ function Build-Font {
         $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
         $graphics.Clear([System.Drawing.Color]::Transparent)
         $graphics.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
-        $graphics.DrawString($glyph, $font, [System.Drawing.Brushes]::White, [System.Drawing.PointF]::new(2.0 * $Em / 64, 1.0 * $Em / 64), $format)
+        $top = 1.0 * $Em / 64
+        if ($glyph -eq ":") { $top -= $ColonRaise * $Em }
+        $graphics.DrawString($glyph, $font, [System.Drawing.Brushes]::White, [System.Drawing.PointF]::new($Left * $Em / 64, $top), $format)
         $graphics.Flush()
         for ($y = 0; $y -lt $height; $y++) {
             for ($x = 0; $x -lt $width; $x++) {
@@ -70,5 +73,7 @@ Build-Font "CHDomRound-Regular.ttf" "CHDomRound-Regular.aerfont"
 Build-Font "RobotoMono-Variable.ttf" "RobotoMono-Regular.aerfont"
 # The lock-screen clock: CH Dom Round Medium digits and colon, large enough
 # to be drawn at full size without upscaling.
-Build-Font "CHDomRound-Medium.ttf" "CHDomRound-Medium-Clock.aerfont" -Em 224 -First 48 -Last 58
+# No left padding, so the clock centres exactly; the colon is lifted to the
+# middle of the digits (digit height 0.706 em, colon 0.51 em).
+Build-Font "CHDomRound-Medium.ttf" "CHDomRound-Medium-Clock.aerfont" -Em 224 -First 48 -Last 58 -Left 0 -ColonRaise 0.098
 

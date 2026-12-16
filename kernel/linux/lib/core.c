@@ -117,7 +117,7 @@ extern bool aeros_amdgpu_enabled;
 extern int amdgpu_dc;
 extern uint amdgpu_dc_debug_mask;
 int aeros_set_backlight(unsigned int percent);
-int aeros_display_wait_vblank(void);
+long long aeros_display_vblank(int hold);
 unsigned int aeros_gpu_glass_buffers(unsigned int **source, unsigned int **result);
 struct aeros_glass_args;
 int aeros_gpu_glass(const struct aeros_glass_args *job);
@@ -139,7 +139,7 @@ int aeros_linux_entry(const struct aeros_ops *ops, struct aeros_linux_report *re
 		return -EINVAL;
 	report->poll = aeros_linux_poll;
 	report->backlight = aeros_set_backlight;
-	report->wait_vblank = aeros_display_wait_vblank;
+	report->vblank = aeros_display_vblank;
 	report->gpu_glass_buffers = aeros_gpu_glass_buffers;
 	report->gpu_glass = (int (*)(const void *))aeros_gpu_glass;
 	report->gpu_frame = aeros_gpu_frame;

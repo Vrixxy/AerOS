@@ -167,6 +167,317 @@ pub fn guest_try_receive(destination: &mut [u8]) -> Option<usize> {
 
 pub const GUEST_PORTS: (u16, u16) = (32_768, 49_151);
 
+/// The guest's UDP conversations: a datagram from the network reaches one of
+/// its ports only as an answer to what it sent there (rule 2), as a
+/// stateful firewall lets it. A conversation lasts 3 minutes after the
+/// guest last sent in it.
+const GUEST_UDP_FLOWS: usize = 64;
+const GUEST_UDP_NS: u64 = 180_000_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UdpFlow {
+    local: u16,
+    remote: [u8; 4],
+    remote_port: u16,
+}
+
+static UDP_FLOWS: crate::sync::TicketLock<[(UdpFlow, u64); GUEST_UDP_FLOWS]> =
+    crate::sync::TicketLock::new(
+        [(
+            UdpFlow {
+                local: 0,
+                remote: [0; 4],
+                remote_port: 0,
+            },
+            0,
+        ); GUEST_UDP_FLOWS],
+    );
+
+/// Notes a UDP datagram the guest sends from one of its ports.
+fn note_guest_udp(frame: &[u8], now: u64) {
+    if frame.get(12..14) != Some(&[0x08, 0x00][..]) || frame.get(23) != Some(&17) {
+        return;
+    }
+    let Some(&version) = frame.get(14) else {
+        return;
+    };
+    let header = ((version & 0x0f) as usize) * 4;
+    let (Some(fragment), Some(remote), Some(ports)) = (
+        frame.get(20..22),
+        frame.get(30..34),
+        frame.get(14 + header..14 + header + 4),
+    ) else {
+        return;
+    };
+    if header < 20 || u16::from_be_bytes([fragment[0], fragment[1]]) & 0x1fff != 0 {
+        return;
+    }
+    let flow = UdpFlow {
+        local: u16::from_be_bytes([ports[0], ports[1]]),
+        remote: [remote[0], remote[1], remote[2], remote[3]],
+        remote_port: u16::from_be_bytes([ports[2], ports[3]]),
+    };
+    if !(GUEST_PORTS.0..=GUEST_PORTS.1).contains(&flow.local) {
+        return;
+    }
+    let mut table = UDP_FLOWS.lock();
+    let slot = table
+        .iter()
+        .position(|(known, _)| *known == flow)
+        .or_else(|| {
+            table
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, stamp))| *stamp)
+                .map(|(index, _)| index)
+        });
+    if let Some(entry) = slot.and_then(|slot| table.get_mut(slot)) {
+        *entry = (flow, now.max(1));
+    }
+}
+
+/// Whether a datagram from the network answers a conversation the guest
+/// started.
+fn udp_answers(flow: UdpFlow, now: u64) -> bool {
+    UDP_FLOWS.lock().iter().any(|(known, stamp)| {
+        *known == flow && *stamp != 0 && now.saturating_sub(*stamp) < GUEST_UDP_NS
+    })
+}
+
+/// Frames the guest tried to send that the egress filter refused.
+static GUEST_EGRESS_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// What the guest may send (rule 7): it shares AerOS's card, MAC and IPv4
+/// address, so only frames that are plainly its own - from that MAC and
+/// address, TCP or UDP from its own ports (or DHCP), ICMP echo requests and
+/// error reports, ARP about itself. It can't answer for AerOS's ports (to
+/// reset AerOS's connections), speak for another address on the Wi-Fi, or
+/// send IPv6 (it has no address of its own; neighbour messages could
+/// redirect the network's traffic).
+fn guest_egress_allowed(frame: &[u8], mac: [u8; 6], ip: Option<[u8; 4]>) -> bool {
+    if frame.get(6..12) != Some(&mac[..]) {
+        return false;
+    }
+    match frame.get(12..14) {
+        Some([0x08, 0x06]) => {
+            // ARP for Ethernet/IPv4 whose sender is this machine (or a probe
+            // from 0.0.0.0).
+            let (Some(sender_mac), Some(sender_ip)) = (frame.get(22..28), frame.get(28..32)) else {
+                return false;
+            };
+            frame.get(14..20) == Some(&[0, 1, 8, 0, 6, 4][..])
+                && sender_mac == mac
+                && (sender_ip == [0; 4] || ip.is_some_and(|ip| sender_ip == ip))
+        }
+        Some([0x08, 0x00]) => {
+            let Some(&version) = frame.get(14) else {
+                return false;
+            };
+            let header = ((version & 0x0f) as usize) * 4;
+            let (Some(&protocol), Some(source)) = (frame.get(23), frame.get(26..30)) else {
+                return false;
+            };
+            if version >> 4 != 4 || header < 20 {
+                return false;
+            }
+            let fragment = frame
+                .get(20..22)
+                .map_or(0, |bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+            let first = fragment & 0x1fff == 0;
+            let source_port = frame
+                .get(14 + header..14 + header + 2)
+                .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
+            let own_address = ip.is_some_and(|ip| source == ip);
+            match protocol {
+                6 | 17 if !first => own_address,
+                17 if source_port == Some(68) => source == [0; 4] || own_address,
+                6 | 17 => {
+                    own_address
+                        && source_port
+                            .is_some_and(|port| (GUEST_PORTS.0..=GUEST_PORTS.1).contains(&port))
+                }
+                // Echo requests and the error reports a host sends (not echo
+                // replies: AerOS answers pings to this address).
+                1 => own_address && matches!(frame.get(14 + header), Some(3 | 8 | 11)),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The guest's send: checked by the egress filter, its UDP conversations
+/// noted.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn guest_transmit(packet: &[u8]) -> bool {
+    let Some(mac) = mac_address() else {
+        return false;
+    };
+    let ip = crate::net::lease().map(|lease| lease.0);
+    if !guest_egress_allowed(packet, mac, ip) {
+        GUEST_EGRESS_DROPPED.fetch_add(1, Ordering::Relaxed);
+        return true;
+    }
+    let now = crate::time::monotonic_nanoseconds();
+    note_guest_udp(packet, now);
+    note_guest_syn(packet, now);
+    transmit(packet)
+}
+
+/// A guest TCP connection's ports and peer, for timing its handshake.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TcpKey {
+    local: u16,
+    remote: [u8; 4],
+    remote_port: u16,
+}
+
+const HANDSHAKE_SLOTS: usize = 32;
+
+/// Guest SYNs waiting for their SYN-ACK, with when they were first sent.
+static HANDSHAKES: crate::sync::TicketLock<[(TcpKey, u64); HANDSHAKE_SLOTS]> =
+    crate::sync::TicketLock::new(
+        [(
+            TcpKey {
+                local: 0,
+                remote: [0; 4],
+                remote_port: 0,
+            },
+            0,
+        ); HANDSHAKE_SLOTS],
+    );
+
+/// Handshake timing for the "guest net" log: (completed, total us, min us,
+/// max us, SYNs sent again).
+static HANDSHAKE_STATS: crate::sync::TicketLock<(u64, u64, u64, u64, u64)> =
+    crate::sync::TicketLock::new((0, 0, u64::MAX, 0, 0));
+
+/// The TCP header of an IPv4 frame, if it is a first fragment.
+fn tcp_header(frame: &[u8]) -> Option<(&[u8], [u8; 4], [u8; 4])> {
+    if frame.get(12..14)? != [0x08, 0x00] || *frame.get(23)? != 6 {
+        return None;
+    }
+    let header = ((*frame.get(14)? & 0x0f) as usize) * 4;
+    let fragment = frame.get(20..22)?;
+    if header < 20 || u16::from_be_bytes([fragment[0], fragment[1]]) & 0x1fff != 0 {
+        return None;
+    }
+    let source = frame.get(26..30)?.try_into().ok()?;
+    let destination = frame.get(30..34)?.try_into().ok()?;
+    Some((
+        frame.get(14 + header..14 + header + 14)?,
+        source,
+        destination,
+    ))
+}
+
+fn note_guest_syn(frame: &[u8], now: u64) {
+    let Some((tcp, _, destination)) = tcp_header(frame) else {
+        return;
+    };
+    if tcp.get(13).is_none_or(|flags| flags & 0x12 != 0x02) {
+        return;
+    }
+    let key = TcpKey {
+        local: u16::from_be_bytes([tcp[0], tcp[1]]),
+        remote: destination,
+        remote_port: u16::from_be_bytes([tcp[2], tcp[3]]),
+    };
+    let mut table = HANDSHAKES.lock();
+    if table
+        .iter()
+        .any(|(known, stamp)| *known == key && *stamp != 0)
+    {
+        HANDSHAKE_STATS.lock().4 += 1;
+        return;
+    }
+    let slot = table
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, (_, stamp))| *stamp)
+        .map(|(index, _)| index);
+    if let Some(entry) = slot.and_then(|slot| table.get_mut(slot)) {
+        *entry = (key, now.max(1));
+    }
+}
+
+/// A SYN-ACK reaching the guest: how long its handshake took.
+fn note_guest_syn_ack(frame: &[u8], now: u64) {
+    let Some((tcp, source, _)) = tcp_header(frame) else {
+        return;
+    };
+    if tcp.get(13).is_none_or(|flags| flags & 0x12 != 0x12) {
+        return;
+    }
+    let key = TcpKey {
+        local: u16::from_be_bytes([tcp[2], tcp[3]]),
+        remote: source,
+        remote_port: u16::from_be_bytes([tcp[0], tcp[1]]),
+    };
+    let mut table = HANDSHAKES.lock();
+    let Some(entry) = table
+        .iter_mut()
+        .find(|(known, stamp)| *known == key && *stamp != 0)
+    else {
+        return;
+    };
+    let micros = now.saturating_sub(entry.1) / 1000;
+    entry.1 = 0;
+    drop(table);
+    let mut stats = HANDSHAKE_STATS.lock();
+    stats.0 += 1;
+    stats.1 = stats.1.saturating_add(micros);
+    stats.2 = stats.2.min(micros);
+    stats.3 = stats.3.max(micros);
+}
+
+/// The egress filter: the guest's own traffic leaves; AerOS's ports, other
+/// addresses and MACs, echo replies, IPv6 and other protocols don't.
+#[cfg(feature = "boot-test")]
+pub fn guest_egress_self_test() -> bool {
+    let mac = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+    let ip = Some([10, 0, 2, 15]);
+    let frame = |ethertype: u16, protocol: u8, source: [u8; 4], port: u16, first_byte: u8| {
+        let mut frame = [0u8; 64];
+        frame[6..12].copy_from_slice(&mac);
+        frame[12..14].copy_from_slice(&ethertype.to_be_bytes());
+        frame[14] = 0x45;
+        frame[23] = protocol;
+        frame[26..30].copy_from_slice(&source);
+        frame[34..36].copy_from_slice(&port.to_be_bytes());
+        frame[34] = if protocol == 1 { first_byte } else { frame[34] };
+        frame
+    };
+    let own = [10, 0, 2, 15];
+    let allowed = guest_egress_allowed(&frame(0x0800, 6, own, 40_000, 0), mac, ip)
+        && guest_egress_allowed(&frame(0x0800, 17, own, 33_000, 0), mac, ip)
+        && guest_egress_allowed(&frame(0x0800, 17, [0; 4], 68, 0), mac, ip)
+        && guest_egress_allowed(&frame(0x0800, 1, own, 0, 8), mac, ip);
+    let mut spoofed_mac = frame(0x0800, 6, own, 40_000, 0);
+    spoofed_mac[6] ^= 2;
+    let mut arp = [0u8; 42];
+    arp[6..12].copy_from_slice(&mac);
+    arp[12..14].copy_from_slice(&[0x08, 0x06]);
+    arp[14..20].copy_from_slice(&[0, 1, 8, 0, 6, 4]);
+    arp[22..28].copy_from_slice(&mac);
+    arp[28..32].copy_from_slice(&own);
+    let own_arp = guest_egress_allowed(&arp, mac, ip);
+    arp[28..32].copy_from_slice(&[10, 0, 2, 2]);
+    let refused = !guest_egress_allowed(&frame(0x0800, 6, own, 50_000, 0), mac, ip)
+        && !guest_egress_allowed(&frame(0x0800, 17, [10, 0, 2, 99], 40_000, 0), mac, ip)
+        && !guest_egress_allowed(&spoofed_mac, mac, ip)
+        && !guest_egress_allowed(&frame(0x0800, 1, own, 0, 0), mac, ip)
+        && !guest_egress_allowed(&frame(0x86dd, 58, own, 0, 0), mac, ip)
+        && !guest_egress_allowed(&frame(0x0800, 47, own, 0, 0), mac, ip)
+        && !guest_egress_allowed(&arp, mac, ip);
+    let verified = allowed && own_arp && refused;
+    crate::serial::format(format_args!(
+        "AEROS_GUEST_EGRESS own_traffic={} own_arp={} spoofing_refused={} verified={}\n",
+        allowed, own_arp, refused, verified
+    ));
+    verified
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     Host,
@@ -183,10 +494,17 @@ enum Route {
 
 static GUEST_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-const QUEUED: usize = 48;
+/// Frames one side read for the other; room for several Wi-Fi bursts.
+const QUEUED: usize = 256;
+/// Frames lost because the guest's queue (0) or AerOS's (1) was full.
+static QUEUE_DROPS: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+/// UDP datagrams to the guest that answered nothing it sent.
+static UDP_UNANSWERED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const FRAME: usize = 1600;
 
 struct Queue {
+    side: usize,
     frames: [[u8; FRAME]; QUEUED],
     lengths: [u16; QUEUED],
     head: usize,
@@ -194,8 +512,9 @@ struct Queue {
 }
 
 impl Queue {
-    const fn new() -> Self {
+    const fn new(side: usize) -> Self {
         Self {
+            side,
             frames: [[0; FRAME]; QUEUED],
             lengths: [0; QUEUED],
             head: 0,
@@ -207,6 +526,9 @@ impl Queue {
         if self.count == QUEUED {
             self.head = (self.head + 1) % QUEUED;
             self.count -= 1;
+            if let Some(drops) = QUEUE_DROPS.get(self.side) {
+                drops.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let slot = (self.head + self.count) % QUEUED;
         let length = frame.len().min(FRAME);
@@ -238,8 +560,8 @@ struct QueueCell(core::cell::UnsafeCell<Queues>);
 // SAFETY: only touched while `RINGS` is held.
 unsafe impl Sync for QueueCell {}
 static QUEUES: QueueCell = QueueCell(core::cell::UnsafeCell::new(Queues {
-    host: Queue::new(),
-    guest: Queue::new(),
+    host: Queue::new(1),
+    guest: Queue::new(0),
 }));
 
 fn route(frame: &[u8]) -> Route {
@@ -339,8 +661,20 @@ fn route_shared(frame: &[u8], now: u64) -> Route {
                             _ => return Route::Drop,
                         }
                     }
+                    let answer = UdpFlow {
+                        local: port,
+                        remote: key.source,
+                        remote_port: u16::from_be_bytes([ports[0], ports[1]]),
+                    };
+                    if protocol == 17 && !udp_answers(answer, now) {
+                        UDP_UNANSWERED.fetch_add(1, Ordering::Relaxed);
+                        return Route::Drop;
+                    }
                     if fragment & 0x2000 != 0 {
                         remember_fragmented(key, now);
+                    }
+                    if protocol == 6 {
+                        note_guest_syn_ack(packet, now);
                     }
                     Route::One(Side::Guest)
                 }
@@ -378,6 +712,19 @@ pub fn guest_route_self_test() -> bool {
     };
     let guest = Route::One(Side::Guest);
     let host = Route::One(Side::Host);
+    // The guest sends from 40000 and 40001 to 192.0.2.77:443.
+    for local in [40_000u16, 40_001] {
+        let mut sent = [0u8; 60];
+        sent[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        sent[14] = 0x45;
+        sent[23] = 17;
+        sent[26..30].copy_from_slice(&[10, 0, 2, 15]);
+        sent[30..34].copy_from_slice(&source);
+        sent[34..36].copy_from_slice(&local.to_be_bytes());
+        sent[36..38].copy_from_slice(&443u16.to_be_bytes());
+        note_guest_udp(&sent, now);
+    }
+    let unsolicited_udp = route_of(17, 40_002, 0, 7, 0, 20) == Route::Drop;
     let syn_dropped = route_of(6, 40_000, 0x02, 1, 0, 20) == Route::Drop;
     let replies = route_of(6, 40_000, 0x12, 2, 0, 20) == guest
         && route_of(6, 40_000, 0x10, 3, 0, 20) == guest
@@ -395,10 +742,16 @@ pub fn guest_route_self_test() -> bool {
             entry.1 = 0;
         }
     }
-    let verified = syn_dropped && replies && own_port && tiny_dropped && fragments_follow;
+    for entry in UDP_FLOWS.lock().iter_mut() {
+        if entry.0.remote == source {
+            entry.1 = 0;
+        }
+    }
+    let verified =
+        syn_dropped && replies && own_port && tiny_dropped && fragments_follow && unsolicited_udp;
     crate::serial::format(format_args!(
-        "AEROS_GUEST_ROUTE syn_dropped={} replies={} own_port={} tiny_dropped={} fragments_follow={} verified={}\n",
-        syn_dropped, replies, own_port, tiny_dropped, fragments_follow, verified
+        "AEROS_GUEST_ROUTE syn_dropped={} replies={} own_port={} tiny_dropped={} fragments_follow={} unsolicited_udp_dropped={} verified={}\n",
+        syn_dropped, replies, own_port, tiny_dropped, fragments_follow, unsolicited_udp, verified
     ));
     verified
 }
@@ -491,6 +844,10 @@ pub fn mac_address() -> Option<[u8; 6]> {
 }
 
 static LINK_EPOCH: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The clock setting last handed to Linux (MAX: not yet).
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+static GUEST_CLOCK_SETS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(u32::MAX);
 #[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
 static GUEST_NET_EPOCH: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(u32::MAX);
@@ -549,13 +906,43 @@ pub fn sync_guest() {
         if report != 0 && now >= report {
             let (rx, tx, dropped) = crate::svm::linux_net_counters();
             crate::mt7921::note(format_args!(
-                "guest net rx={rx} tx={tx} tx_dropped={dropped}"
+                "guest net rx={rx} tx={tx} tx_dropped={dropped} wifi_rx_dropped={} guest_queue_dropped={} host_queue_dropped={} udp_unanswered={}",
+                crate::mt7921::rx_queue_drops(),
+                QUEUE_DROPS[0].load(Ordering::Relaxed),
+                QUEUE_DROPS[1].load(Ordering::Relaxed),
+                UDP_UNANSWERED.load(Ordering::Relaxed)
+            ));
+            let (done, total, min, max, resent) = *HANDSHAKE_STATS.lock();
+            crate::mt7921::note(format_args!(
+                "guest tcp handshakes={done} avg_ms={} min_ms={} max_ms={max_ms} syn_resent={resent} egress_blocked={}",
+                total.checked_div(done).unwrap_or(0) / 1000,
+                if done == 0 { 0 } else { min / 1000 },
+                GUEST_EGRESS_DROPPED.load(Ordering::Relaxed),
+                max_ms = max / 1000,
+            ));
+            let (counted, resent, missing) = crate::mt7921::rx_air_stats();
+            crate::mt7921::note(format_args!(
+                "wifi air rx_counted={counted} rx_resent_by_ap={resent} rx_missing={missing}"
+            ));
+            let (waits, wait_us, timeouts, rx_data, tx_done) = crate::mt7921::traffic_stats();
+            crate::mt7921::note(format_args!(
+                "wifi tx_waits={waits} tx_wait_us={wait_us} tx_wait_timeouts={timeouts} rx_data={rx_data} tx_done_reports={tx_done} tx_failed={} tx_retries={} rx_too_big_dropped={}",
+                crate::mt7921::tx_outcomes().0,
+                crate::mt7921::tx_outcomes().1,
+                crate::mt7921::tx_outcomes().2
             ));
             crate::mt7921::save_log();
             GUEST_REPORT_MS.store(
-                if now < 600_000 { now + 60_000 } else { 0 },
+                if now < 900_000 { now + 30_000 } else { 0 },
                 Ordering::Relaxed,
             );
+        }
+        // Linux starts with the time AerOS had at boot; a later correction
+        // (from a time server) is handed on, or its secure sites fail.
+        let sets = crate::rtc::clock_sets();
+        if crate::svm::linux_agent_ready() && GUEST_CLOCK_SETS.swap(sets, Ordering::AcqRel) != sets
+        {
+            guest_shell(format_args!("date -u -s @{}", crate::rtc::unix_seconds()));
         }
         let epoch = LINK_EPOCH.load(Ordering::Acquire);
         if GUEST_NET_EPOCH.load(Ordering::Relaxed) == epoch

@@ -6,7 +6,10 @@ use crate::arch;
 use crate::arch::paging::PagingState;
 
 const PAGE_SIZE: usize = 4096;
-const STACK_SIZE: usize = 32 * 1024;
+/// Starting a task from the idle loop takes 37 KiB (`switch_state` copies a
+/// whole process state); a stack that overflows runs into its neighbour's.
+const STACK_SIZE: usize = 256 * 1024;
+const STACK_FILL: u8 = 0xa7;
 const PROTECTED_OFFSET: usize = 0x40;
 const LONG_OFFSET: usize = 0x100;
 const GDT_OFFSET: usize = 0x200;
@@ -197,6 +200,8 @@ fn start_applications(
         if logical >= MAX_PROCESSORS {
             break;
         }
+        // SAFETY: this processor has not started, so nothing uses its stack.
+        unsafe { (*AP_STACKS.0.get())[logical].fill(STACK_FILL) };
         let stack = unsafe { (*AP_STACKS.0.get())[logical].as_ptr().add(STACK_SIZE) as u64 & !15 };
         if !build_trampoline(
             trampoline,
@@ -305,6 +310,37 @@ pub fn online_mask() -> u64 {
 }
 
 /// Sends the work interrupt to a processor, which wakes it from idle.
+/// The most any application processor has used of its stack so far, and
+/// whether that leaves a quarter of it free.
+#[cfg(feature = "boot-test")]
+pub fn stack_use() -> (usize, bool) {
+    let most = (1..MAX_PROCESSORS)
+        .filter(|cpu| online_mask() & (1 << cpu) != 0)
+        .map(|cpu| {
+            // SAFETY: in bounds; other processors write it meanwhile, so each
+            // byte is read volatile.
+            let base = unsafe { (*AP_STACKS.0.get())[cpu].as_ptr() };
+            let untouched = (0..STACK_SIZE)
+                .take_while(|&at| unsafe { core::ptr::read_volatile(base.add(at)) } == STACK_FILL)
+                .count();
+            STACK_SIZE - untouched
+        })
+        .max()
+        .unwrap_or(0);
+    (most, most <= STACK_SIZE / 4 * 3)
+}
+
+/// Processors besides the desktop's that run no long job (the Linux guest,
+/// its disk, the watchdog) and so have time for programs.
+pub fn free_processors() -> usize {
+    (1..MAX_PROCESSORS)
+        .filter(|&cpu| {
+            online_mask() & (1 << cpu) != 0
+                && !matches!(JOBS[cpu].state.load(Ordering::Acquire), 1 | 3)
+        })
+        .count()
+}
+
 pub fn wake(logical: usize) -> bool {
     let Some(observed) = OBSERVED_IDS.get(logical) else {
         return false;

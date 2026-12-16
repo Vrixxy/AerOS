@@ -1,4 +1,4 @@
-//! Short sound effects (boot chime, notification) mixed on top of whatever
+//! Short sound effects (boot chime, notification, Aero) mixed on top of whatever
 //! the audio driver is already playing. The drivers call `mix` for every
 //! buffer they fill.
 
@@ -6,14 +6,19 @@ use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 const BOOT: &[u8] = include_bytes!("../../assets/sounds/bootchime.pcm");
 const NOTIFICATION: &[u8] = include_bytes!("../../assets/sounds/notification.pcm");
+/// Aero's warm pad (made by tools/make-aero-sounds.py).
+const AERO_OPEN: &[u8] = include_bytes!("../../assets/sounds/aero-open.pcm");
+const AERO_CLOSE: &[u8] = include_bytes!("../../assets/sounds/aero-close.pcm");
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     Boot,
     Notification,
+    AeroOpen,
+    AeroClose,
 }
 
-/// 0 = idle, 1 = boot chime, 2 = notification.
+/// 0 = idle, 1 = boot chime, 2 = notification, 3/4 = Aero opening/closing.
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 /// Position in output frames (48 kHz); the effects are 24 kHz.
 static POSITION: AtomicU32 = AtomicU32::new(0);
@@ -21,6 +26,8 @@ static POSITION: AtomicU32 = AtomicU32::new(0);
 fn data(effect: usize) -> &'static [u8] {
     match effect {
         1 => BOOT,
+        3 => AERO_OPEN,
+        4 => AERO_CLOSE,
         _ => NOTIFICATION,
     }
 }
@@ -31,6 +38,8 @@ pub fn start(effect: Effect) {
         match effect {
             Effect::Boot => 1,
             Effect::Notification => 2,
+            Effect::AeroOpen => 3,
+            Effect::AeroClose => 4,
         },
         Ordering::Release,
     );

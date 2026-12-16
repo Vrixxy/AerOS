@@ -782,9 +782,44 @@ fn run_merged(group: &mut [Io], members: &[u8], length: usize) {
     }
 }
 
+/// From this many sectors on a read goes straight to the disk: it would only
+/// push everything else out of the (write-through) cache.
+const BULK_SECTORS: usize = 64;
+
+/// Big reads from NVMe, runs that touch joined into one. `None` when the
+/// request is not one of those.
+fn read_bulk(disk: Disk, extents: &[(u64, usize)], out: &mut [u8]) -> Option<bool> {
+    let total: usize = extents.iter().map(|extent| extent.1).sum();
+    if disk != Disk::Nvme || total < BULK_SECTORS || out.len() < total * SECTOR {
+        return None;
+    }
+    let mut rest = out;
+    let mut next = 0;
+    while let Some(&(first, mut count)) = extents.get(next) {
+        next += 1;
+        while let Some(&(lba, more)) = extents.get(next)
+            && lba == first + count as u64
+        {
+            count += more;
+            next += 1;
+        }
+        let (part, tail) = core::mem::take(&mut rest).split_at_mut_checked(count * SECTOR)?;
+        rest = tail;
+        account(disk, first, count, false);
+        // The ordinary way in small pieces tries again.
+        if !nvme::read_bulk(first, part) {
+            return None;
+        }
+    }
+    Some(true)
+}
+
 /// Reads a list of (first sector, sector count) extents that lie one after
 /// another in `out`, as one scheduled batch per 64 page-aligned pieces.
 pub fn read_scatter(disk: Disk, extents: &[(u64, usize)], out: &mut [u8]) -> bool {
+    if let Some(done) = read_bulk(disk, extents, out) {
+        return done;
+    }
     let mut rest: &mut [u8] = out;
     let mut cursor = 0usize;
     let mut pieces: [(u64, usize); BATCH_MAX] = [(0, 0); BATCH_MAX];

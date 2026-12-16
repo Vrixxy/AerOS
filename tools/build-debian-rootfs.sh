@@ -99,7 +99,8 @@ if [ -n "$NEED" ]; then
 fi
 if [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/fs/overlayfs/overlay.ko.xz" ] \
    || [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/drivers/block/loop.ko.xz" ] \
-   || [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/net/9p/9pnet_virtio.ko.xz" ]; then
+   || [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/net/9p/9pnet_virtio.ko.xz" ] \
+   || [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/drivers/virtio/virtio_input.ko.xz" ]; then
   CLOUD=/mnt/aeros-cloud
   mkdir -p "$CLOUD"
   mount -o loop,ro "$WIN/build/linux-extract/0.img" "$CLOUD"
@@ -108,8 +109,9 @@ if [ ! -e "$WORK/usr/lib/modules/$KVER/kernel/fs/overlayfs/overlay.ko.xz" ] \
   cp "$SRC/kernel/fs/overlayfs/overlay.ko.xz" "$WORK/usr/lib/modules/$KVER/kernel/fs/overlayfs/"
   mkdir -p "$WORK/usr/lib/modules/$KVER/kernel/drivers/block"
   cp "$SRC/kernel/drivers/block/loop.ko.xz" "$WORK/usr/lib/modules/$KVER/kernel/drivers/block/"
-  # 9p over virtio: AerOS's home folder share (tools/aeros-share.sh).
-  for module in fs/netfs/netfs fs/9p/9p net/9p/9pnet net/9p/9pnet_virtio; do
+  # 9p over virtio: AerOS's home folder share (tools/aeros-share.sh);
+  # virtio-input: AerOS's tablet (exact pointer positions).
+  for module in fs/netfs/netfs fs/9p/9p net/9p/9pnet net/9p/9pnet_virtio drivers/virtio/virtio_input; do
     mkdir -p "$WORK/usr/lib/modules/$KVER/kernel/$(dirname $module)"
     cp "$SRC/kernel/$module.ko.xz" "$WORK/usr/lib/modules/$KVER/kernel/$module.ko.xz"
   done
@@ -210,42 +212,7 @@ WPE
 chmod 755 "$WORK/usr/local/bin/aeros-webkit"
 fi
 sh "$(dirname "$0")/guest-app-list.sh" "$WORK"
-cat > "$WORK/usr/local/bin/aeros-install" <<'INSTALL'
-#!/bin/sh
-# Installs Debian packages for the AerOS store (into the RAM overlay).
-# The agent reads the last line of the log: DONE / FAILED / anything = running.
-LOG=/tmp/aeros-install.log
-echo "starting $*" > $LOG
-export DEBIAN_FRONTEND=noninteractive
-# Run apt as root (no _apt sandbox user in this tiny system) and verify
-# signatures with gpgv.
-# (The guest clock can be a few days off the mirror's: skip the date checks.)
-APT="-o APT::Sandbox::User=root -o APT::Key::GPGVCommand=/usr/bin/gpgv -o Acquire::Check-Date=false -o Acquire::Check-Valid-Until=false"
-if [ ! -f /var/lib/apt/aeros-updated ]; then
-  echo "updating package lists" >> $LOG
-  apt-get $APT update -o Acquire::Languages=none >> $LOG 2>&1 || { echo FAILED >> $LOG; exit 1; }
-  : > /var/lib/apt/aeros-updated
-fi
-case "$1" in
-flathub:*)
-  # A Flathub app: needs flatpak itself first (installed on demand).
-  ID=${1#flathub:}
-  if ! command -v flatpak >/dev/null 2>&1; then
-    echo "setting up flatpak" >> $LOG
-    apt-get $APT install -y --no-install-recommends flatpak >> $LOG 2>&1 || { echo FAILED >> $LOG; exit 1; }
-  fi
-  echo "adding Flathub" >> $LOG
-  flatpak remote-add --system --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >> $LOG 2>&1 || { echo FAILED >> $LOG; exit 1; }
-  echo "installing $ID" >> $LOG
-  if flatpak install --system -y --noninteractive flathub "$ID" >> $LOG 2>&1; then echo DONE >> $LOG; else echo FAILED >> $LOG; fi
-  ;;
-*)
-  echo "installing $*" >> $LOG
-  if apt-get $APT install -y --no-install-recommends "$@" >> $LOG 2>&1; then echo DONE >> $LOG; else echo FAILED >> $LOG; fi
-  ;;
-esac
-INSTALL
-chmod 755 "$WORK/usr/local/bin/aeros-install"
+install -D -m 755 "$WIN/tools/aeros-install.sh" "$WORK/usr/local/bin/aeros-install"
 gcc -O2 -Wall -o "$WORK/usr/local/bin/aeros-agent" "$WIN/tools/aeros-agent.c" -lX11 -lXfixes -lXcomposite -lXdamage -lXext
 gcc -O2 -Wall -o "$WORK/usr/local/bin/aeros-mmap-test" "$WIN/tools/mmap-test.c"
 
@@ -371,20 +338,22 @@ fi
 # evdev node for each device by name (numbering depends on probe order).
 modprobe evdev 2>/dev/null
 modprobe psmouse 2>/dev/null
-KBD=; MOUSE=
+modprobe virtio_input 2>/dev/null
+KBD=; MOUSE=; TABLET=
 for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
   for e in /sys/class/input/event*; do
     [ -e "$e" ] || continue
     n=$(cat $e/device/name 2>/dev/null)
     case "$n" in
+      "AerOS Tablet") TABLET=/dev/input/$(basename $e) ;;
       *[Kk]eyboard*) KBD=/dev/input/$(basename $e) ;;
       *[Mm]ouse*) MOUSE=/dev/input/$(basename $e) ;;
     esac
   done
-  [ -n "$KBD" ] && [ -n "$MOUSE" ] && break
+  [ -n "$KBD" ] && [ -n "$MOUSE" ] && { [ -n "$TABLET" ] || [ $i -ge 3 ]; } && break
   $BB sleep 1
 done
-echo "AEROS_LINUX_INPUT kbd=$KBD mouse=$MOUSE"
+echo "AEROS_LINUX_INPUT kbd=$KBD mouse=$MOUSE tablet=$TABLET"
 # libinput refuses devices udev hasn't "initialized" - i.e. that have no entry
 # in the udev database. There is no udevd here, so write the two entries it
 # looks for (an "I:" line marks the device initialized, "E:" are properties).
@@ -396,6 +365,18 @@ udev_entry() {
 }
 udev_entry "$KBD" ID_INPUT_KEYBOARD
 udev_entry "$MOUSE" ID_INPUT_MOUSE
+# An absolute pointer with buttons is what udev calls a mouse (like
+# VMware's); libinput then reports exact positions.
+udev_entry "$TABLET" ID_INPUT_MOUSE
+TABLET_SECTION=; TABLET_LAYOUT=
+if [ -n "$TABLET" ]; then
+  TABLET_SECTION="Section \"InputDevice\"
+  Identifier \"Tablet0\"
+  Driver \"libinput\"
+  Option \"Device\" \"$TABLET\"
+EndSection"
+  TABLET_LAYOUT='  InputDevice "Tablet0" "SendCoreEvents"'
+fi
 cat > /tmp/xorg.conf <<XCONF
 Section "ServerFlags"
   Option "AutoAddDevices" "false"
@@ -413,6 +394,7 @@ Section "InputDevice"
   Option "AccelProfile" "flat"
   Option "AccelSpeed" "0"
 EndSection
+$TABLET_SECTION
 Section "Device"
   Identifier "Framebuffer"
   Driver "fbdev"
@@ -427,6 +409,7 @@ Section "ServerLayout"
   Screen "Screen0"
   InputDevice "Keyboard0" "CoreKeyboard"
   InputDevice "Mouse0" "CorePointer"
+$TABLET_LAYOUT
 EndSection
 XCONF
 

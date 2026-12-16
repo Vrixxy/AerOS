@@ -976,6 +976,40 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Paints `color` over the corners of `bounds` that lie outside its
+    /// rounded shape, so whatever is already drawn there gets round corners.
+    pub fn cover_corners(&mut self, bounds: Rect, radii: CornerRadii, color: Rgba) {
+        let radii = radii.fit(bounds);
+        let corners = [
+            (bounds.x, bounds.y, radii.top_left),
+            (bounds.right() - radii.top_right, bounds.y, radii.top_right),
+            (
+                bounds.x,
+                bounds.bottom() - radii.bottom_left,
+                radii.bottom_left,
+            ),
+            (
+                bounds.right() - radii.bottom_right,
+                bounds.bottom() - radii.bottom_right,
+                radii.bottom_right,
+            ),
+        ];
+        for (x0, y0, size) in corners {
+            let Some(area) = Rect::new(x0, y0, size, size).intersect(self.clip) else {
+                continue;
+            };
+            for y in area.y..area.bottom() {
+                for x in area.x..area.right() {
+                    let outside = 255 - rounded_coverage(bounds, radii, Point::new(x, y));
+                    if outside != 0 {
+                        self.frame
+                            .blend(x, y, color.color(), multiply_alpha(color.alpha, outside));
+                    }
+                }
+            }
+        }
+    }
+
     pub fn stroke_rounded_rect(
         &mut self,
         bounds: Rect,
@@ -1069,6 +1103,20 @@ impl<'a> Painter<'a> {
         noise_seed: u32,
         step: usize,
     ) -> FrostReport {
+        self.frosted_with(bounds, radii, style, noise_seed, step, glass_optics())
+    }
+
+    /// Like `frosted_rounded_rect_stepped`, with this surface's own glass
+    /// (a design that sets its own refraction, depth, frost and light).
+    pub fn frosted_with(
+        &mut self,
+        bounds: Rect,
+        radii: CornerRadii,
+        style: FrostStyle,
+        noise_seed: u32,
+        step: usize,
+        optics: GlassOptics,
+    ) -> FrostReport {
         let step = step.max(1);
         let clipped = bounds.intersect(self.clip);
         let Some(area) = clipped else {
@@ -1088,14 +1136,14 @@ impl<'a> Painter<'a> {
             };
         }
         let pixels = area.width as usize * area.height as usize;
-        if glass_optics().optical() {
+        if optics.optical() {
             let fitted = radii.fit(bounds);
             if step == 1 {
                 let t0 = crate::time::monotonic_nanoseconds();
                 self.paint_shadow(bounds, fitted, style);
                 frost_prof(0, t0);
             }
-            if self.optical_glass(area, bounds, fitted, style, noise_seed) {
+            if self.optical_glass(area, bounds, fitted, style, noise_seed, optics) {
                 self.stroke_rounded_rect(bounds, fitted, style.border_width, style.border);
                 return FrostReport {
                     pixels,
@@ -1866,6 +1914,30 @@ pub fn render_self_test(frame: &mut FrameBuffer) -> UiRenderReport {
     }
 }
 
+/// Blurred glass that differs by this many levels (of 255) or less can't
+/// be told apart; the Radeon's rounding differs from the CPU's by up to 5.
+#[cfg_attr(not(feature = "linux-drivers"), allow(dead_code))]
+const GLASS_VISIBLE_GAP: i32 = 8;
+/// A broken GPU result (wrong shader, garbage memory) is off by far more.
+const GLASS_BROKEN_GAP: i32 = 32;
+
+/// Whether the Radeon's glass may replace the CPU's: at most 2% of the
+/// covered pixels differ visibly and none is off by more than a broken
+/// result would be.
+#[cfg_attr(not(feature = "linux-drivers"), allow(dead_code))]
+fn gpu_glass_matches(covered: usize, differ: usize, worst: i32) -> bool {
+    differ.saturating_mul(50) <= covered.max(1) && worst <= GLASS_BROKEN_GAP
+}
+
+/// The laptop's real check (half the pixels off by 4-5 levels, counted as
+/// 0 visible) keeps the Radeon; garbage or a widespread visible shift doesn't.
+pub fn gpu_glass_rule_self_test() -> bool {
+    gpu_glass_matches(130_132, 0, 5)
+        && !gpu_glass_matches(130_132, 0, 200)
+        && !gpu_glass_matches(130_132, 10_000, 20)
+        && gpu_glass_matches(130_132, 100, 12)
+}
+
 pub fn self_test() -> UiCoreReport {
     let bounds = Rect::new(10, 20, 200, 80);
     let geometry = bounds.contains(Point::new(10, 20))
@@ -2151,8 +2223,8 @@ impl Painter<'_> {
         radii: CornerRadii,
         style: FrostStyle,
         seed: u32,
+        optics: GlassOptics,
     ) -> bool {
-        let optics = glass_optics();
         if !optics.optical() {
             return false;
         }
@@ -2465,7 +2537,7 @@ impl Painter<'_> {
     }
 
     /// The first GPU glass job is also drawn on the CPU: logs how many fully
-    /// covered pixels differ and by how much at most.
+    /// covered pixels differ visibly and by how much at most.
     #[cfg(feature = "linux-drivers")]
     fn compare_gpu_glass(&self, result: &[u32], area: Rect) {
         let (mut differ, mut worst, mut covered) = (0usize, 0i32, 0usize);
@@ -2484,10 +2556,10 @@ impl Painter<'_> {
                     .abs()
                     .max((cpu.green as i32 - (value >> 8 & 255) as i32).abs())
                     .max((cpu.blue as i32 - (value & 255) as i32).abs());
-                if gap > 0 {
+                if gap > GLASS_VISIBLE_GAP {
                     differ += 1;
-                    worst = worst.max(gap);
                 }
+                worst = worst.max(gap);
             }
         }
         crate::serial::format(format_args!(
@@ -2495,10 +2567,10 @@ impl Painter<'_> {
             area.width, area.height
         ));
         crate::linux::log_line(format_args!(
-            "gpu glass check: {}x{}, {covered} pixels, {differ} differ (worst by {worst})",
+            "gpu glass check: {}x{}, {covered} pixels, {differ} visibly differ (worst by {worst})",
             area.width, area.height
         ));
-        if differ * 50 > covered.max(1) || worst > 8 {
+        if !gpu_glass_matches(covered, differ, worst) {
             crate::linux::log_line(format_args!(
                 "gpu glass: doesn't match the CPU, drawing glass on the CPU"
             ));

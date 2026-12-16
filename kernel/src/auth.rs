@@ -44,6 +44,36 @@ const H0: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
+/// AEROS_SHA: both ways of working out a block agree, on blocks that follow
+/// from one another.
+#[cfg(feature = "boot-test")]
+pub fn sha_self_test() -> bool {
+    let fast = crate::arch::sha::available();
+    let kept = crate::arch::sha::keeps_registers(&K);
+    let (mut plain, mut quick) = (H0, H0);
+    let mut block = [0u8; 64];
+    let mut agree = true;
+    for round in 0..200u32 {
+        Sha256::compress_plain(&mut plain, &block);
+        Sha256::compress(&mut quick, &block);
+        agree &= plain == quick;
+        for (index, byte) in block.iter_mut().enumerate() {
+            *byte = (plain[index % 8] >> (index % 4 * 8)) as u8 ^ round as u8;
+        }
+    }
+    let known = sha256(b"abc")[..4] == [0xba, 0x78, 0x16, 0xbf];
+    // Many blocks at once against one byte at a time.
+    let long: [u8; 1000] = core::array::from_fn(|index| (index * 7) as u8);
+    let mut slow = Sha256::new();
+    long.iter().for_each(|byte| slow.update(&[*byte]));
+    let runs = slow.finish() == sha256(&long);
+    let verified = agree && known && kept && runs;
+    crate::serial::format(format_args!(
+        "AEROS_SHA instructions={fast} agree={agree} known_answer={known} registers_kept={kept} runs={runs} verified={verified}\n"
+    ));
+    verified
+}
+
 #[derive(Clone)]
 pub struct Sha256 {
     state: [u32; 8],
@@ -63,6 +93,12 @@ impl Sha256 {
     }
 
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        if !crate::arch::sha::compress(state, block, &K) {
+            Self::compress_plain(state, block);
+        }
+    }
+
+    fn compress_plain(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for (index, chunk) in block.chunks_exact(4).enumerate() {
             w[index] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -107,6 +143,13 @@ impl Sha256 {
 
     pub fn update(&mut self, mut data: &[u8]) {
         self.total = self.total.wrapping_add(data.len() as u64);
+        // Whole blocks in one go where the processor can.
+        if self.filled == 0 && data.len() >= 64 {
+            let (whole, rest) = data.split_at(data.len() & !63);
+            if crate::arch::sha::compress(&mut self.state, whole, &K) {
+                data = rest;
+            }
+        }
         while !data.is_empty() {
             let take = (64 - self.filled).min(data.len());
             self.block[self.filled..self.filled + take].copy_from_slice(&data[..take]);

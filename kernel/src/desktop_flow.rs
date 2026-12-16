@@ -655,14 +655,17 @@ pub(super) fn draw_boot_screen(
         fade,
     );
     if let Some(progress) = progress {
-        let bar_w = unit(300);
-        let bar_h = unit(24);
-        let bar = Rect::new(center_x - bar_w / 2, tile.bottom() + unit(46), bar_w, bar_h);
+        // Figma: 571 x 24 pill in the 1237-wide frame (x 0.608 to design
+        // units), light track #A1A1A1 with a dark #2F2F2F fill, low on screen.
+        let bar_w = unit(571) * 608 / 1000;
+        let bar_h = unit(24) * 608 / 1000;
+        let bar_y = (screen.y + screen.height * 72 / 100).max(tile.bottom() + unit(46));
+        let bar = Rect::new(center_x - bar_w / 2, bar_y, bar_w, bar_h);
         let pill = CornerRadii::all(bar_h / 2);
-        painter.fill_rounded_rect(bar, pill, dim_rgba(Rgba::new(70, 70, 72, 255), fade));
+        painter.fill_rounded_rect(bar, pill, dim_rgba(Rgba::new(161, 161, 161, 255), fade));
         let fill_w = ((bar_w as i64 * progress as i64 / 1000) as i32).max(bar_h);
         let fill = Rect::new(bar.x, bar.y, fill_w, bar_h);
-        painter.fill_rounded_rect(fill, pill, dim_rgba(Rgba::new(176, 176, 180, 255), fade));
+        painter.fill_rounded_rect(fill, pill, dim_rgba(Rgba::new(47, 47, 47, 255), fade));
     }
     if !caption.is_empty() {
         let height = unit(22);

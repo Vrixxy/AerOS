@@ -15,9 +15,13 @@ use crate::volume::Volume;
 pub const HANDLE_FLAG: u32 = 0x8000_0000;
 /// Open files across all volumes; the Linux share may hold up to 8 of them.
 const MAX_HANDLES: usize = 64;
-/// Mount 0 is /home; 1.. are removable media.
-const MOUNTS: usize = 4;
+/// Mount 0 is /home, 1..DATA_MOUNT are removable media, and DATA_MOUNT is
+/// the data partition at /storage.
+const MOUNTS: usize = 5;
+pub const MOUNT_SLOTS: usize = MOUNTS;
 const HOME_MOUNT: usize = 0;
+const DATA_MOUNT: usize = 4;
+pub const STORAGE: &str = "/storage";
 /// Pseudo mount number for the `/media` directory itself.
 pub const MEDIA_ROOT: usize = usize::MAX;
 const HOME_LABEL: &[u8; 9] = b"AEROSHOME";
@@ -92,6 +96,66 @@ const EMPTY_HANDLE: Handle = Handle {
     owner: 0,
 };
 
+/// Changes to file contents, counted in buckets of files: what the virus
+/// scanner found out about a file holds only while its count stands still.
+static CHANGES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
+fn changes_of(epoch: u32, first_cluster: u32) -> &'static AtomicU64 {
+    let mixed = (first_cluster ^ epoch.rotate_left(16)).wrapping_mul(0x9e37_79b1);
+    &CHANGES[(mixed >> 24) as usize % CHANGES.len()]
+}
+
+/// One state of one file's contents: writing to the file, cutting it or
+/// mounting the volume again makes another.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ContentStamp {
+    epoch: u32,
+    first_cluster: u32,
+    size: u32,
+    changes: u64,
+}
+
+impl ContentStamp {
+    pub const NONE: Self = Self {
+        epoch: 0,
+        first_cluster: 0,
+        size: 0,
+        changes: 0,
+    };
+}
+
+/// Whether the file is on the NVMe drive, where a few megabytes take a
+/// couple of milliseconds (from a USB stick they take a fifth of a second).
+pub fn on_fast_disk(descriptor: u32) -> bool {
+    let mut state = STATE.lock();
+    let Ok(mount) = lookup(&mut state, descriptor).map(|handle| handle.mount) else {
+        return false;
+    };
+    state
+        .mounts
+        .get(mount)
+        .is_some_and(|mount| mount.used && mount.disk == Disk::Nvme)
+}
+
+/// The contents `descriptor` is open on; `None` for an empty file.
+pub fn content_stamp(descriptor: u32) -> Option<ContentStamp> {
+    let mut state = STATE.lock();
+    let handle = lookup(&mut state, descriptor).ok()?;
+    let (epoch, node) = (handle.epoch, handle.node);
+    (!handle.directory && node.first_cluster != 0).then(|| ContentStamp {
+        epoch,
+        first_cluster: node.first_cluster,
+        size: node.size,
+        changes: changes_of(epoch, node.first_cluster).load(Ordering::Acquire),
+    })
+}
+
+/// The contents of `node` changed (called with the state locked).
+fn contents_changed(state: &State, mount: usize, node: &Node) {
+    let epoch = state.mounts.get(mount).map_or(0, |mount| mount.epoch);
+    changes_of(epoch, node.first_cluster).fetch_add(1, Ordering::AcqRel);
+}
+
 static NEXT_ORPHAN: AtomicU32 = AtomicU32::new(1);
 
 struct State {
@@ -152,13 +216,14 @@ pub fn route(path: &str) -> Option<(usize, &str)> {
     if let Some(rest) = below("/home") {
         return state.mounts[HOME_MOUNT].used.then_some((HOME_MOUNT, rest));
     }
+    if let Some(rest) = below(STORAGE) {
+        return state.mounts[DATA_MOUNT].used.then_some((DATA_MOUNT, rest));
+    }
     let rest = below("/media")?;
     let trimmed = rest.trim_start_matches('/');
     if trimmed.is_empty() {
-        return state
-            .mounts
+        return state.mounts[1..DATA_MOUNT]
             .iter()
-            .skip(1)
             .any(|mount| mount.used)
             .then_some((MEDIA_ROOT, "/"));
     }
@@ -166,8 +231,7 @@ pub fn route(path: &str) -> Option<(usize, &str)> {
         Some(at) => (&trimmed[..at], &trimmed[at..]),
         None => (trimmed, "/"),
     };
-    state
-        .mounts
+    state.mounts[..DATA_MOUNT]
         .iter()
         .enumerate()
         .skip(1)
@@ -214,7 +278,7 @@ fn disk_read(disk: Disk, lba: u64, out: &mut [u8; 512]) -> bool {
 }
 
 /// Whether sector 0 is a FAT boot sector (a "superfloppy" volume).
-fn is_boot_sector(sector: &[u8; 512]) -> bool {
+pub(crate) fn is_boot_sector(sector: &[u8; 512]) -> bool {
     sector[510] == 0x55
         && sector[511] == 0xaa
         && u16::from_le_bytes([sector[11], sector[12]]) == 512
@@ -484,7 +548,7 @@ fn unique_media_name(label: &[u8], disk: Disk) -> ([u8; NAME_BYTES], usize) {
 /// Mounts removable FAT disks that appeared and drops those that vanished.
 pub fn scan_media() {
     // Vanished disks first.
-    for slot in 1..MOUNTS {
+    for slot in 1..DATA_MOUNT {
         let gone = {
             let state = STATE.lock();
             state.mounts[slot].used && state.mounts[slot].disk.sectors() == 0
@@ -534,11 +598,8 @@ pub fn scan_media() {
         // A stick labelled like the home volume is still only removable media.
         let label = *volume.label();
         let (name, length) = unique_media_name(&label, disk);
-        let free = STATE
-            .lock()
-            .mounts
+        let free = STATE.lock().mounts[1..DATA_MOUNT]
             .iter()
-            .skip(1)
             .position(|mount| !mount.used);
         if let Some(index) = free {
             install(index + 1, disk, &name[..length], volume);
@@ -548,6 +609,41 @@ pub fn scan_media() {
             ));
         }
     }
+}
+
+/// Mounts the FAT volume at `start` on `disk` as /storage. The caller
+/// (`datapart`) has already matched the partition against the user's choice.
+pub(crate) fn mount_data(disk: Disk, start: u64) -> Result<(), VfsError> {
+    if STATE.lock().mounts[DATA_MOUNT].used {
+        return Err(VfsError::Busy);
+    }
+    let fs = fatfs::Fs::mount(disk, start).map_err(map_error)?;
+    install(DATA_MOUNT, disk, b"storage", Volume::Fat(fs));
+    Ok(())
+}
+
+/// Drops /storage; refused while a file on it is open.
+pub(crate) fn unmount_data() -> Result<(), VfsError> {
+    {
+        let state = STATE.lock();
+        let mount = &state.mounts[DATA_MOUNT];
+        if !mount.used {
+            return Ok(());
+        }
+        if state
+            .handles
+            .iter()
+            .any(|handle| handle.used && handle.mount == DATA_MOUNT && handle.epoch == mount.epoch)
+        {
+            return Err(VfsError::Busy);
+        }
+    }
+    unmount(DATA_MOUNT);
+    Ok(())
+}
+
+pub fn data_mounted() -> bool {
+    STATE.lock().mounts[DATA_MOUNT].used
 }
 
 /// Called from the main loop: acts on removable-media changes.
@@ -796,11 +892,11 @@ pub fn next_directory_entry(descriptor: u32) -> Result<Option<DirectoryEntry>, V
     if media_root {
         // Entries are the mounted media, one per call.
         let mut index = (cursor as usize).max(1);
-        while index < MOUNTS && !state.mounts[index].used {
+        while index < DATA_MOUNT && !state.mounts[index].used {
             index += 1;
         }
-        if index >= MOUNTS {
-            lookup(&mut state, descriptor)?.cursor = MOUNTS as u64;
+        if index >= DATA_MOUNT {
+            lookup(&mut state, descriptor)?.cursor = DATA_MOUNT as u64;
             return Ok(None);
         }
         lookup(&mut state, descriptor)?.cursor = index as u64 + 1;
@@ -875,6 +971,7 @@ pub fn write_at(descriptor: u32, offset: usize, source: &[u8]) -> Result<usize, 
         fs.write_at(&mut node, offset as u64, source)
     });
     // Even a failed write may have grown the file part of the way.
+    contents_changed(&state, mount, &node);
     lookup(&mut state, descriptor)?.node = node;
     share(&mut state, descriptor);
     written
@@ -925,6 +1022,7 @@ pub fn truncate(descriptor: u32, length: usize) -> Result<(), VfsError> {
     let result = with_handle_fs(&mut state, mount, |fs| {
         fs.truncate(&mut node, length as u64)
     });
+    contents_changed(&state, mount, &node);
     lookup(&mut state, descriptor)?.node = node;
     share(&mut state, descriptor);
     result
@@ -1182,13 +1280,13 @@ pub fn mount_info(index: usize) -> Option<MountInfo> {
         return None;
     }
     let mut path = [0u8; 32];
-    let prefix: &[u8] = if index == HOME_MOUNT {
-        b"/home"
-    } else {
-        b"/media/"
+    let prefix: &[u8] = match index {
+        HOME_MOUNT => b"/home",
+        DATA_MOUNT => STORAGE.as_bytes(),
+        _ => b"/media/",
     };
     path[..prefix.len()].copy_from_slice(prefix);
-    let name: &[u8] = if index == HOME_MOUNT {
+    let name: &[u8] = if index == HOME_MOUNT || index == DATA_MOUNT {
         b""
     } else {
         &mount.name[..mount.name_len]
@@ -1214,8 +1312,7 @@ pub fn mount_info(index: usize) -> Option<MountInfo> {
 /// disk stays unmounted until it is unplugged.
 pub fn eject(name: &str) -> Result<(), VfsError> {
     let mut state = STATE.lock();
-    let Some(slot) = state
-        .mounts
+    let Some(slot) = state.mounts[..DATA_MOUNT]
         .iter()
         .enumerate()
         .skip(1)
@@ -1305,11 +1402,8 @@ fn attach_media(disk: Disk, volume: Volume) -> Result<([u8; NAME_BYTES], usize),
         return Ok((name, 4));
     }
     let (name, length) = unique_media_name(&label, disk);
-    let free = STATE
-        .lock()
-        .mounts
+    let free = STATE.lock().mounts[1..DATA_MOUNT]
         .iter()
-        .skip(1)
         .position(|mount| !mount.used)
         .ok_or(VfsError::NodeLimit)?;
     install(free + 1, disk, &name[..length], volume);

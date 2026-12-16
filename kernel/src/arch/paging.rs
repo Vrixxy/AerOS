@@ -1,5 +1,7 @@
 use core::arch::asm;
 
+pub mod bigarea;
+
 use crate::arch::CpuInfo;
 use crate::elf::ElfImage;
 use crate::memory::FrameAllocator;
@@ -1267,6 +1269,20 @@ impl ProcessAddressSpace {
             }
         };
         let nx_enabled = self.nx_enabled;
+        let big_first = bigarea::range_for_window(base).is_some_and(|(start, _)| start < base);
+        let big = |visit: &mut dyn FnMut(u64, u64, [u8; 4], &'static str)| {
+            bigarea::regions(self, &mut |start, end, protection| {
+                visit(
+                    start,
+                    end,
+                    permissions(translate_protection(protection, nx_enabled)),
+                    "",
+                );
+            });
+        };
+        if big_first {
+            big(visit);
+        }
         walk(
             0,
             PROCESS_CODE_PAGES,
@@ -1305,6 +1321,9 @@ impl ProcessAddressSpace {
                 "[stack]",
             );
         }
+        if !big_first {
+            big(visit);
+        }
     }
 
     pub fn resident_pages(&self) -> u64 {
@@ -1318,6 +1337,7 @@ impl ProcessAddressSpace {
             + present(PROCESS_STACK_LOWEST_INDEX, PROCESS_STACK_MAX_GROWTH_PAGES)
             + present(PROCESS_HEAP_FIRST_INDEX, self.heap_mapped)
             + present(PROCESS_MMAP_FIRST_INDEX, self.mmap_high)
+            + bigarea::held_pages(self)
     }
 }
 
@@ -1412,6 +1432,36 @@ pub fn process_reserved_end(base: u64) -> u64 {
 /// `space.stack_physical` at the matching virtual addresses.
 pub fn process_stack_base(user_slot: usize) -> u64 {
     process_virtual_base(user_slot) + PROCESS_STACK_FIRST_INDEX as u64 * PAGE_SIZE
+}
+
+/// AEROS_SHARED_FAULT: two threads that touch a page at the same moment both
+/// fault, and the second finds it there already: that is no crash. A write to
+/// a page that may only be read still is.
+#[cfg(feature = "boot-test")]
+pub fn shared_fault_self_test(state: &PagingState) -> bool {
+    const PAGES: usize = EAGER_MAPPING_PAGES * 2;
+    let program: [u8; 7] = [0xb8, 0x00, 0x00, 0x00, 0x00, 0xcd, 0x80];
+    let Some(mut space) = create_process(state, &program) else {
+        return false;
+    };
+    let outcome = (|| {
+        let address = process_mmap(&mut space, PAGES, 3)?;
+        let touched = process_swap_in(&mut space, address) && process_swap_in(&mut space, address);
+        let child = fork_process(&space)?;
+        let copied =
+            process_cow_fault(&mut space, address) && process_cow_fault(&mut space, address);
+        let ended = destroy_process(&child);
+        let fixed = process_mmap(&mut space, PAGES, 1)?;
+        let refused = process_swap_in(&mut space, fixed) && !process_cow_fault(&mut space, fixed);
+        Some((touched, copied, refused && ended))
+    })();
+    let destroyed = destroy_process(&space);
+    let (touched, copied, refused) = outcome.unwrap_or_default();
+    let verified = touched && copied && refused && destroyed;
+    crate::serial::format(format_args!(
+        "AEROS_SHARED_FAULT first_touch={touched} first_write={copied} read_only_refused={refused} verified={verified}\n"
+    ));
+    verified
 }
 
 /// Proves `create_process` gives processes genuinely randomized virtual
@@ -2013,6 +2063,11 @@ fn create_process_from_elf(
 
 pub fn fork_process(parent: &ProcessAddressSpace) -> Option<ProcessAddressSpace> {
     crate::scheduler::stop_siblings(parent.root_physical);
+    // Its gigabytes are neither copied nor shared: better no child than one
+    // with memory missing.
+    if bigarea::held_pages(parent) != 0 {
+        return None;
+    }
     let (block, pml4, pdpt, directory, table) =
         allocate_process_tables(PROCESS_STACK_PAGES as u64)?;
     let stack_physical = table.checked_add(PROCESS_TABLE_PAGES as u64 * PAGE_SIZE)?;
@@ -2257,6 +2312,7 @@ fn exec_teardown(space: &mut ProcessAddressSpace) {
         (PROCESS_STACK_LOWEST_INDEX, PROCESS_STACK_MAX_GROWTH_PAGES),
     ];
     release_ranges(space, &ranges);
+    bigarea::release_all(space);
     space.heap_mapped = 0;
     space.mmap_high = 0;
     space.mmap_hint = 0;
@@ -2471,6 +2527,7 @@ pub fn destroy_process(space: &ProcessAddressSpace) -> bool {
         (PROCESS_STACK_LOWEST_INDEX, PROCESS_STACK_MAX_GROWTH_PAGES),
     ];
     release_ranges(space, &ranges);
+    bigarea::release_all(space);
     // The page tables hold only addresses; the initial stack held the
     // process's data and is wiped as everything else it gives back is.
     for page in 0..PROCESS_STACK_PAGES as u64 {
@@ -2555,8 +2612,18 @@ fn find_free_run(space: &mut ProcessAddressSpace, pages: usize) -> Option<usize>
 /// layered on top via `process_mmap_write` (the syscall layer allocates
 /// through here first either way, then streams file content in only for the
 /// file-backed case).
+///
+/// What does not fit in the window goes to the process's big area, and so do
+/// large requests of a process that uses it already.
 pub fn process_mmap(space: &mut ProcessAddressSpace, pages: usize, protection: u8) -> Option<u64> {
-    let start = find_free_run(space, pages)?;
+    if bigarea::preferred(space, pages)
+        && let Some(address) = bigarea::map(space, pages, protection)
+    {
+        return Some(address);
+    }
+    let Some(start) = find_free_run(space, pages) else {
+        return bigarea::map(space, pages, protection);
+    };
     for index in start..start + pages {
         space.set_mmap(index, fresh_mmap_entry(protection));
         // A small mapping is about to be used whole: its frames now save a
@@ -2572,6 +2639,9 @@ pub fn process_mmap(space: &mut ProcessAddressSpace, pages: usize, protection: u
 }
 
 const EAGER_MAPPING_PAGES: usize = 16;
+/// Pages of a mapping that get their memory together, at least and at most.
+const FAULT_PAGES: usize = 16;
+const FAULT_PAGES_MAX: usize = 256;
 
 /// The entry of a new private mapping page: no frame until it is touched.
 fn fresh_mmap_entry(protection: u8) -> u64 {
@@ -2713,6 +2783,11 @@ pub fn process_mmap_write(
     if source.is_empty() {
         return true;
     }
+    if bigarea::contains(space, address) {
+        return address
+            .checked_add(offset as u64)
+            .is_some_and(|at| bigarea::write(space, at, source));
+    }
     let Some(start_index) = mmap_index_for_address(space.user_slot, address) else {
         return false;
     };
@@ -2767,6 +2842,9 @@ pub fn process_mprotect(
     let base = process_virtual_base(space.user_slot);
     if address >= base && address < base + PROCESS_CODE_PAGES as u64 * PAGE_SIZE {
         return process_mprotect_image(space, address, pages, protection);
+    }
+    if bigarea::contains(space, address) {
+        return bigarea::protect(space, address, pages, protection);
     }
     let Some(start) = mmap_index_for_address(space.user_slot, address) else {
         return false;
@@ -2932,9 +3010,39 @@ pub fn process_swap_out(space: &mut ProcessAddressSpace, start: usize) -> Option
     None
 }
 
+/// Gives the pages around a freshly touched one their memory too: the rest of
+/// its 64 KiB, and as much again as was in use right before it, so a program
+/// that fills memory from one end needs fewer and fewer trips into the kernel.
+fn populate_near(space: &mut ProcessAddressSpace, index: usize) {
+    let start = index - index % FAULT_PAGES;
+    let before = (1..=FAULT_PAGES_MAX.min(start))
+        .take_while(|back| space.mmap_pte(start - back) & PRESENT != 0)
+        .count();
+    let end = start + before.max(FAULT_PAGES);
+    let protection = soft_protection(space.mmap_pte(index));
+    for near in start..end.min(mmap_limit(space.user_slot)) {
+        let entry = space.mmap_pte(near);
+        if entry & PRESENT != 0 {
+            continue;
+        }
+        if entry & RESERVED == 0 || soft_protection(entry) != protection {
+            if near > index {
+                return;
+            }
+            continue;
+        }
+        if !populate_mmap(space, near) {
+            return;
+        }
+    }
+}
+
 /// Brings the evicted page at `address` back. False when it was not evicted
 /// or there is no memory or the disk fails.
 pub fn process_swap_in(space: &mut ProcessAddressSpace, address: u64) -> bool {
+    if bigarea::contains(space, address) {
+        return bigarea::populate(space, address);
+    }
     let base = process_virtual_base(space.user_slot);
     if address < base {
         return false;
@@ -2945,9 +3053,19 @@ pub fn process_swap_in(space: &mut ProcessAddressSpace, address: u64) -> bool {
     }
     let pte = space.pte(slot);
     if pte & (PRESENT | RESERVED) == RESERVED && slot >= PROCESS_MMAP_FIRST_INDEX {
-        return populate_mmap(space, slot - PROCESS_MMAP_FIRST_INDEX);
+        let index = slot - PROCESS_MMAP_FIRST_INDEX;
+        if !populate_mmap(space, index) {
+            return false;
+        }
+        populate_near(space, index);
+        return true;
     }
-    if pte & (PRESENT | SWAPPED) != SWAPPED {
+    // Another thread touched the page at the same moment and got it first.
+    if pte & PRESENT != 0 {
+        invalidate(base + slot as u64 * PAGE_SIZE);
+        return true;
+    }
+    if pte & SWAPPED == 0 {
         return false;
     }
     let swap_slot = (pte & ADDRESS_MASK) >> 12;
@@ -3014,6 +3132,11 @@ pub fn process_cow_fault(space: &mut ProcessAddressSpace, address: u64) -> bool 
         return false;
     }
     let entry = space.pte(slot);
+    // Another thread wrote to the page at the same moment and has the copy.
+    if entry & (PRESENT | COW | WRITABLE) == PRESENT | WRITABLE {
+        invalidate(base + slot as u64 * PAGE_SIZE);
+        return true;
+    }
     if entry & (PRESENT | COW) != (PRESENT | COW) {
         return false;
     }
@@ -3050,6 +3173,9 @@ pub fn process_cow_fault(space: &mut ProcessAddressSpace, address: u64) -> bool 
 /// The physical address behind a user address of a process, if that page is
 /// present.
 pub fn process_translate(space: &ProcessAddressSpace, address: u64) -> Option<u64> {
+    if bigarea::contains(space, address) {
+        return bigarea::translate(space, address);
+    }
     let base = process_virtual_base(space.user_slot);
     if address < base {
         return None;
@@ -3068,6 +3194,10 @@ pub fn process_translate(space: &ProcessAddressSpace, address: u64) -> Option<u6
 /// copy with the same permissions.
 pub fn process_make_private(space: &mut ProcessAddressSpace, address: u64) -> bool {
     crate::scheduler::stop_siblings(space.root_physical);
+    // The big area is never shared.
+    if bigarea::contains(space, address) {
+        return bigarea::translate(space, address).is_some();
+    }
     let base = process_virtual_base(space.user_slot);
     if address < base {
         return false;
@@ -3154,6 +3284,9 @@ pub fn process_stack_fault(space: &mut ProcessAddressSpace, address: u64) -> boo
 
 pub fn process_munmap(space: &mut ProcessAddressSpace, address: u64, pages: usize) -> bool {
     crate::scheduler::stop_siblings(space.root_physical);
+    if bigarea::contains(space, address) {
+        return bigarea::unmap(space, address, pages);
+    }
     let Some(start) = mmap_index_for_address(space.user_slot, address) else {
         return false;
     };
@@ -3176,6 +3309,10 @@ pub fn process_munmap(space: &mut ProcessAddressSpace, address: u64, pages: usiz
 /// their memory back and read as zero when next touched; shared ones keep
 /// theirs, as on Linux. False when the range is not in the mapping area.
 pub fn process_discard(space: &mut ProcessAddressSpace, address: u64, pages: usize) -> bool {
+    if bigarea::contains(space, address) {
+        crate::scheduler::stop_siblings(space.root_physical);
+        return bigarea::discard(space, address, pages);
+    }
     let Some(start) = mmap_index_for_address(space.user_slot, address) else {
         return false;
     };
@@ -3761,11 +3898,13 @@ fn user_page_accessible(address: u64, write: bool) -> bool {
         // with a forked relative.
         // An evicted page comes back, and an untouched mapping page gets its
         // frame, so a syscall can fill a buffer that is not in memory yet.
-        if level == indices.len() - 1
-            && entry & PRESENT == 0
-            && entry & (SWAPPED | RESERVED) != 0
-            && crate::scheduler::handle_swap_fault_current(address)
-        {
+        // So does a chunk of the big area (one level up).
+        let waiting = match level {
+            2 => entry & RESERVED != 0,
+            3 => entry & (SWAPPED | RESERVED) != 0,
+            _ => false,
+        };
+        if waiting && entry & PRESENT == 0 && crate::scheduler::handle_swap_fault_current(address) {
             // SAFETY: the same table, re-read after the fault handler changed it.
             entry = unsafe { core::ptr::read_volatile((table as usize as *const u64).add(*index)) };
         }
@@ -3780,8 +3919,9 @@ fn user_page_accessible(address: u64, write: bool) -> bool {
         if entry & (PRESENT | USER) != PRESENT | USER || write && entry & WRITABLE == 0 {
             return false;
         }
+        // Only the big area maps large pages a program may use.
         if level != indices.len() - 1 && entry & (1 << 7) != 0 {
-            return false;
+            return level == 2;
         }
         table = entry & ADDRESS_MASK;
     }

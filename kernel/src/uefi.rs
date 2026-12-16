@@ -601,6 +601,18 @@ fn hardware_random() -> (u64, bool) {
 
 /// The start of the loaded image whose entry point is `entry`, found by
 /// walking back page by page to a PE header that says so.
+/// A boot test can pin the kernel's slot (`AEROS_KASLR_BASE`, hex, set when
+/// building) to reproduce a placement; other builds always pick at random.
+fn forced_base() -> Option<u64> {
+    #[cfg(feature = "boot-test")]
+    {
+        let text = option_env!("AEROS_KASLR_BASE")?;
+        u64::from_str_radix(text.trim_start_matches("0x"), 16).ok()
+    }
+    #[cfg(not(feature = "boot-test"))]
+    None
+}
+
 pub fn image_base(entry: usize) -> Option<usize> {
     let mut page = entry & !0xfff;
     for _ in 0..(160 * 1024 * 1024 / 4096) {
@@ -703,12 +715,14 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
         .store(u32::from(!hardware), Ordering::Relaxed);
     let mut chosen = None;
     let mut slots = 0u64;
+    let mut forced = forced_base();
     for _ in 0..8 {
         let Some((start, total)) =
             crate::aslr::pick_slot(regions[..count].iter().copied(), size as u64, random)
         else {
             return fail(4);
         };
+        let start = forced.take().unwrap_or(start);
         slots = total;
         let mut address = start;
         // Address allocation, as loader code (so it stays executable).

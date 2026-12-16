@@ -65,7 +65,7 @@ pub(crate) const GUEST_LOG_MAX: usize = 64;
 
 const EXIT_IOIO: u64 = 0x07b;
 const EXIT_HLT: u64 = 0x078;
-#[cfg(feature = "linux-guest")]
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
 const EXIT_INTR: u64 = 0x060;
 #[cfg(feature = "linux-guest")]
 const EXIT_IRET: u64 = 0x074;
@@ -77,6 +77,44 @@ const EXIT_PAUSE: u64 = 0x077;
 #[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
 const EXIT_SHUTDOWN: u64 = 0x07f;
 const EXIT_NPF: u64 = 0x400;
+
+/// Kinds of exit counted for GUEST.LOG's `AEROS_VM_PROFILE` line.
+const PROFILE_KINDS: usize = 8;
+const PROFILE_NAMES: [&str; PROFILE_KINDS] =
+    ["io", "msr", "npf", "intr", "hlt", "pause", "cpuid", "other"];
+
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn profile_kind(exit: u64) -> usize {
+    match exit {
+        EXIT_IOIO => 0,
+        EXIT_MSR => 1,
+        EXIT_NPF => 2,
+        EXIT_INTR => 3,
+        EXIT_HLT => 4,
+        EXIT_PAUSE => 5,
+        EXIT_CPUID => 6,
+        _ => 7,
+    }
+}
+
+/// One line saying how often the guest stopped, why, and how long AerOS
+/// spent on it (microseconds), so a slow guest can be diagnosed from a log.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn profile_line(
+    counts: &[u64; PROFILE_KINDS],
+    ticks: &[u64; PROFILE_KINDS],
+    lock_wait: u64,
+    tsc_hz: u64,
+) -> alloc::string::String {
+    use core::fmt::Write;
+    let micros = |t: u64| (u128::from(t) * 1_000_000 / u128::from(tsc_hz.max(1))) as u64;
+    let mut line = alloc::string::String::from("AEROS_VM_PROFILE");
+    for ((name, count), spent) in PROFILE_NAMES.iter().zip(counts).zip(ticks) {
+        let _ = write!(line, " {name}={count}/{}us", micros(*spent));
+    }
+    let _ = writeln!(line, " lock_wait={}us", micros(lock_wait));
+    line
+}
 
 #[cfg(feature = "linux-guest")]
 const INTERCEPT_INTR: u32 = 1 << 0;
@@ -468,6 +506,69 @@ pub fn start_fallback_self_test() -> (bool, bool) {
     (plan, parse)
 }
 
+/// The guest's CMOS clock registers for `unix` seconds (UTC), in BCD:
+/// seconds, minutes, hours (24-hour), weekday (1 = Sunday), day, month,
+/// year in the century, century.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub(crate) fn cmos_clock(unix: u64) -> [u8; 8] {
+    let bcd = |value: u64| (((value / 10) % 10) << 4 | (value % 10)) as u8;
+    let days = unix / 86_400;
+    let rest = unix % 86_400;
+    // Days to a civil date (proleptic Gregorian, H. Hinnant's method).
+    let shifted = days + 719_468;
+    let era = shifted / 146_097;
+    let of_era = shifted - era * 146_097;
+    let year_of_era = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let day_of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    // 1970-01-01 was a Thursday (5 when Sunday is 1).
+    let weekday = (days + 4) % 7 + 1;
+    [
+        bcd(rest % 60),
+        bcd(rest / 60 % 60),
+        bcd(rest / 3_600),
+        weekday as u8,
+        bcd(day),
+        bcd(month),
+        bcd(year % 100),
+        bcd(year / 100),
+    ]
+}
+
+/// The guest's clock chip shows the real date: a September date, a winter
+/// evening and a leap day, with the right weekdays.
+/// How much RAM the Linux guest may be given when `free` bytes are free:
+/// up to half (its pieces are backed as it touches them, and its page cache
+/// would otherwise grow into what AerOS needs), and never less than the
+/// 2 GiB-or-all-but-384-MiB it always had.
+pub fn linux_ram_budget(free: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    let classic = free.saturating_sub(384 * MIB).min(2048 * MIB);
+    (free / 2).max(classic)
+}
+
+/// The guest RAM rule on a 4 GiB, a 16 GiB and a 6 GiB machine.
+pub fn ram_budget_self_test() -> bool {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    linux_ram_budget(3 * GIB + GIB / 5) == 2 * GIB
+        && linux_ram_budget(14 * GIB) == 7 * GIB
+        && linux_ram_budget(5 * GIB) == 5 * GIB / 2
+        && linux_ram_budget(GIB) == GIB - 384 * 1024 * 1024
+}
+
+pub fn cmos_clock_self_test() -> bool {
+    cmos_clock(1_788_685_200) == [0x00, 0x00, 0x09, 1, 0x06, 0x09, 0x26, 0x20]
+        && cmos_clock(1_796_672_465) == [0x05, 0x41, 0x19, 2, 0x07, 0x12, 0x26, 0x20]
+        && cmos_clock(951_868_799) == [0x59, 0x59, 0x23, 3, 0x29, 0x02, 0x00, 0x20]
+}
+
 /// Bytes of an SVM MSR permission map that cover its three MSR ranges.
 const MSR_MAP_BYTES: usize = 0x1800;
 
@@ -824,6 +925,35 @@ impl GuestWindow {
 
 pub const GUEST_MAX_WINDOWS: usize = 16;
 
+/// X11's limit for coordinates and sizes. The guest's window table is kept
+/// inside it (rule 7), so the desktop's window arithmetic can't overflow.
+const GUEST_SIDE_MAX: u32 = 32767;
+
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn guest_coordinate(raw: u32) -> i32 {
+    (raw as i32).clamp(-(GUEST_SIDE_MAX as i32) - 1, GUEST_SIDE_MAX as i32)
+}
+
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+fn guest_side(raw: u32, least: u32) -> u32 {
+    raw.clamp(least, GUEST_SIDE_MAX)
+}
+
+/// A hostile window table (a zero-sized screen, coordinates and sizes at the
+/// ends of their range) comes out inside X11's limits, with a screen at
+/// least one pixel wide (the desktop clamps pointers to `width - 1`).
+pub fn guest_window_bounds_self_test() -> bool {
+    let max = GUEST_SIDE_MAX as i32;
+    let coordinates = [0u32, 1, 0x7fff_ffff, 0x8000_0000, u32::MAX, 40_000]
+        .iter()
+        .all(|&raw| (-max - 1..=max).contains(&guest_coordinate(raw)));
+    let kept = guest_coordinate(1200) == 1200 && guest_coordinate(u32::MAX) == -1;
+    let sides = guest_side(0, 1) == 1
+        && guest_side(u32::MAX, 0) == GUEST_SIDE_MAX
+        && guest_side(1920, 1) == 1920;
+    coordinates && kept && sides
+}
+
 /// One guest window's own pixels (XRGB8888), kept by the agent in the
 /// framebuffer region; `frame` moves on with every captured change.
 #[derive(Clone, Copy)]
@@ -894,6 +1024,14 @@ pub fn linux_memory_bytes() -> u64 {
     linux::memory_bytes()
 }
 
+/// The Linux program playing sound right now (its executable's name, e.g.
+/// `firefox-esr`), copied into `out`; its length, 0 when none is.
+#[cfg(feature = "linux-guest")]
+#[allow(dead_code)]
+pub fn linux_audio_app(out: &mut [u8; 31]) -> usize {
+    linux::audio_app(out)
+}
+
 /// How far the guest's boot has got: 0 nothing yet, 1 kernel running,
 /// 2 kernel done, 3 init running, 4 input ready, 5 X server up.
 #[cfg(feature = "linux-guest")]
@@ -929,6 +1067,20 @@ pub fn linux_feed_scancode(code: u8) {
 #[cfg(feature = "linux-guest")]
 pub fn linux_mouse_epoch() -> u32 {
     linux::mouse_epoch()
+}
+
+#[path = "svm_virtio.rs"]
+pub mod virtio;
+
+#[path = "svm_snd.rs"]
+pub mod snd;
+
+/// Sends the pointer to the guest's virtio tablet as an exact position on
+/// its `screen`; false while the guest has no tablet driver up (then the
+/// PS/2 mouse is used).
+#[cfg(feature = "linux-guest")]
+pub fn linux_tablet_feed(at: (i32, i32), screen: (i32, i32), buttons: u8, wheel: i32) -> bool {
+    linux::tablet_feed(at, screen, buttons, wheel)
 }
 
 #[cfg(feature = "linux-guest")]
@@ -1119,6 +1271,11 @@ pub fn linux_mouse_epoch() -> u32 {
 pub fn linux_mouse_wheel(_buttons: u8, _wheel: i32) {}
 
 #[cfg(not(feature = "linux-guest"))]
+pub fn linux_tablet_feed(_at: (i32, i32), _screen: (i32, i32), _buttons: u8, _wheel: i32) -> bool {
+    false
+}
+
+#[cfg(not(feature = "linux-guest"))]
 pub fn linux_mouse_feed(_dx: i32, _dy: i32, _buttons: u8) {}
 
 #[cfg(not(feature = "linux-guest"))]
@@ -1132,7 +1289,9 @@ mod linux {
     use crate::fat;
 
     const MIB: u64 = 1024 * 1024;
-    const RAM_CANDIDATES: [u64; 11] = [2048, 1536, 1024, 768, 512, 384, 320, 288, 256, 224, 192];
+    const RAM_CANDIDATES: [u64; 15] = [
+        8192, 6144, 5120, 4096, 3072, 2048, 1536, 1024, 768, 512, 384, 320, 288, 256, 224,
+    ];
 
     const PML4: u64 = 0x1000;
     const PDPT: u64 = 0x2000;
@@ -1166,7 +1325,12 @@ mod linux {
     const MSR_KVM_WALL_CLOCK: u32 = 0x4b56_4d00;
     const MSR_KVM_SYSTEM_TIME: u32 = 0x4b56_4d01;
     const MAX_SERIAL: u64 = 4 * 1024 * 1024;
-    const GUEST_LIMIT: u64 = 0x1_0000_0000;
+    /// Top of the guest-physical space the nested page table covers. The
+    /// guest has no memory-mapped devices, so its RAM is one range from 0
+    /// that may run past 4 GiB.
+    const GUEST_LIMIT: u64 = 0x4_0000_0000;
+    /// One page-directory page per GiB of `GUEST_LIMIT`.
+    const NPT_PDS: usize = (GUEST_LIMIT >> 30) as usize;
     /// Counter ticks per tick of the emulated 1.193182 MHz PIT.
     fn tsc_per_pit() -> u64 {
         (super::guest_tsc_hz() / 1_193_182).max(1)
@@ -1344,9 +1508,10 @@ mod linux {
         [const { core::sync::atomic::AtomicU64::new(0) }; CHUNK_COUNT];
     static RESIDENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     static BOOT_STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-    /// Memory kept back for AerOS when sizing the guest, since the guest's
-    /// pieces come out of what is free.
-    const HOST_MARGIN: u64 = 384 * MIB;
+    /// The program the guest says is playing sound (`AEROS_LINUX_AUDIO
+    /// app=NAME` on its console): up to 31 plain characters, empty if none.
+    static AUDIO_APP: crate::sync::TicketLock<([u8; 31], usize)> =
+        crate::sync::TicketLock::new(([0; 31], 0));
     const EARLY_CHUNKS: usize = 256;
     /// Pieces set aside when the guest is built, for what it touches before
     /// the main allocator is installed; the rest go back then.
@@ -1397,10 +1562,12 @@ mod linux {
     // Legacy virtio-9p at 00:03.0: AerOS's home folder for Linux apps
     // (`ninep`), mount tag "aeroshome", one request queue.
     const P9_IO_BASE: u32 = 0xc080;
+    const TABLET_IO_BASE: u32 = 0xc100;
+    const SOUND_IO_BASE: u32 = 0xc200;
     const P9_IRQ_LINE: u8 = 11;
     const P9_QUEUE_SIZE: u16 = 128;
     const P9_TAG: &[u8] = b"aeroshome";
-    const NET_QUEUE_SIZE: u16 = 64;
+    const NET_QUEUE_SIZE: u16 = 256;
     const NET_HDR_LEN: usize = 10;
     // VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS. No checksum/GSO offload is
     // offered, so the guest builds complete frames the NIC can send as-is.
@@ -1413,7 +1580,7 @@ mod linux {
     struct Machine {
         vmcb: u64,
         host_vmcb: u64,
-        npt_pd: [u64; 4],
+        npt_pd: [u64; NPT_PDS],
         ram: u64,
         ram_bytes: u64,
         scratch: u64,
@@ -1437,6 +1604,11 @@ mod linux {
         cmos_index: u8,
         pci_addr: u32,
         exits: u64,
+        /// Exits by kind (`profile_kind`), the TSC ticks spent handling
+        /// them under the engine lock, and ticks spent waiting for it.
+        profile: [u64; PROFILE_KINDS],
+        profile_tsc: [u64; PROFILE_KINDS],
+        lock_wait_tsc: u64,
         serial_bytes: u64,
         serial_line: [u8; 96],
         serial_line_len: usize,
@@ -1553,6 +1725,13 @@ mod linux {
         p9_last_avail: u16,
         p9_used_idx: u16,
         p9_irq_pending: bool,
+        /// Modern virtio tablet at 00:04.0 (svm_virtio.rs).
+        tablet: super::virtio::Tablet,
+        /// Modern virtio sound card at 00:05.0 (svm_snd.rs).
+        sound: super::snd::Sound,
+        last_sound_poll_tsc: u64,
+        last_sound_log_tsc: u64,
+        sound_log_lines: u32,
     }
 
     /// The one guest VM. It lives here between `pump()` slices so the
@@ -1652,6 +1831,7 @@ mod linux {
                 machine.gpr = machine.vcpus[index].gpr;
                 let now = rdtsc();
                 machine.blk_poll();
+                machine.net_poll_tick();
                 machine.wake_vcpus(now);
                 if index == 0
                     && !machine.vcpu_runnable(0)
@@ -1675,7 +1855,11 @@ mod linux {
                 }
             };
             let Some((vmcb, mut gpr, guest_aux)) = entry else {
-                for _ in 0..2_000 {
+                // Nothing to run: wait ~50 us before taking the shared lock
+                // again, so idle vCPUs don't keep AerOS's desktop (which
+                // takes it to talk to Linux) waiting in line.
+                let until = rdtsc().wrapping_add(super::guest_tsc_hz() / 20_000);
+                while rdtsc() < until {
                     core::hint::spin_loop();
                 }
                 continue;
@@ -1693,10 +1877,13 @@ mod linux {
                 unsafe { write_msr(TSC_AUX_MSR, host_aux) };
             }
             // 3. Under the lock again: why it stopped.
+            let asked = rdtsc();
             let _engine = ENGINE.lock();
             let Some(machine) = guest() else {
                 break;
             };
+            let got = rdtsc();
+            machine.lock_wait_tsc = machine.lock_wait_tsc.wrapping_add(got.wrapping_sub(asked));
             machine.cur = index;
             machine.vmcb = vmcb;
             machine.gpr = gpr;
@@ -1711,6 +1898,14 @@ mod linux {
                 machine.last_tick_tsc = now;
             }
             let flow = machine.handle_exit();
+            let kind = profile_kind(machine.last_exit);
+            if let (Some(count), Some(ticks)) = (
+                machine.profile.get_mut(kind),
+                machine.profile_tsc.get_mut(kind),
+            ) {
+                *count = count.wrapping_add(1);
+                *ticks = ticks.wrapping_add(rdtsc().wrapping_sub(now));
+            }
             machine.vcpus[index].gpr = machine.gpr;
             if let Flow::Stop = flow {
                 machine.dead = true;
@@ -1777,6 +1972,15 @@ mod linux {
             core::arch::asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags));
         }
         flags & (1 << 9) != 0
+    }
+
+    impl super::virtio::GuestMemory for Machine {
+        fn read(&self, gpa: u64, out: &mut [u8]) {
+            self.read_guest(gpa, out);
+        }
+        fn write(&mut self, gpa: u64, data: &[u8]) {
+            self.write_guest(gpa, data);
+        }
     }
 
     fn guest() -> Option<&'static mut Machine> {
@@ -1912,18 +2116,18 @@ mod linux {
             let count = (word(8) as usize).min(GUEST_MAX_WINDOWS);
             let mut result = GuestWindows {
                 count,
-                screen_width: word(12),
-                screen_height: word(16),
+                screen_width: super::guest_side(word(12), 1),
+                screen_height: super::guest_side(word(16), 1),
                 generation: before,
                 windows: [GuestWindow::EMPTY; GUEST_MAX_WINDOWS],
             };
             for (index, slot) in result.windows.iter_mut().take(count).enumerate() {
                 let at = 32 + index as u64 * 88;
                 slot.id = word(at);
-                slot.x = word(at + 4) as i32;
-                slot.y = word(at + 8) as i32;
-                slot.width = word(at + 12);
-                slot.height = word(at + 16);
+                slot.x = super::guest_coordinate(word(at + 4));
+                slot.y = super::guest_coordinate(word(at + 8));
+                slot.width = super::guest_side(word(at + 12), 0);
+                slot.height = super::guest_side(word(at + 16), 0);
                 slot.flags = word(at + 20);
                 for (i, byte) in slot.title.iter_mut().enumerate() {
                     // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
@@ -2273,6 +2477,12 @@ mod linux {
         BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn audio_app(out: &mut [u8; 31]) -> usize {
+        let app = AUDIO_APP.lock();
+        *out = app.0;
+        app.1
+    }
+
     /// The guest's console from its start, for GUEST.LOG: a laptop has no
     /// serial port, and the screen log's tail soon loses Linux's boot.
     #[cfg(feature = "screen-log")]
@@ -2322,6 +2532,17 @@ mod linux {
             crate::serial::text(&line);
             keep_console(line.as_bytes());
         }
+        let line = profile_line(
+            &machine.profile,
+            &machine.profile_tsc,
+            machine.lock_wait_tsc,
+            super::guest_tsc_hz(),
+        );
+        crate::serial::text(&line);
+        keep_console(line.as_bytes());
+        let line = machine.sound.stats_line();
+        crate::serial::text(&line);
+        keep_console(line.as_bytes());
     }
 
     /// Writes GUEST.LOG on the boot partition: the guest's console so far,
@@ -2371,6 +2592,18 @@ mod linux {
         if let Some(machine) = guest() {
             machine.mouse_feed(0, 0, buttons, wheel);
         }
+    }
+
+    pub fn tablet_feed(at: (i32, i32), screen: (i32, i32), buttons: u8, wheel: i32) -> bool {
+        let _engine = ENGINE.lock();
+        let Some(machine) = guest() else {
+            return false;
+        };
+        if !machine.tablet.active() || screen.0 < 2 || screen.1 < 2 {
+            return false;
+        }
+        machine.with_tablet(|tablet, memory| tablet.feed(at, screen, buttons, wheel, memory));
+        true
     }
 
     /// (host pointer, width, height, stride in pixels) of the guest's linear
@@ -2493,7 +2726,7 @@ mod linux {
             crate::serial::line("AEROS_VM_LINUX_KERNEL stage=initrd-too-big");
             return false;
         }
-        let budget = (frames.stats().free_pages * PAGE_SIZE).saturating_sub(HOST_MARGIN);
+        let budget = super::linux_ram_budget(frames.stats().free_pages * PAGE_SIZE);
         let mut chosen = 0u64;
         let mut ram = 0u64;
         for candidate in RAM_CANDIDATES {
@@ -2512,7 +2745,10 @@ mod linux {
             return false;
         }
 
-        let Some(npt) = frames.allocate_contiguous(6, 1).map(|f| f.address()) else {
+        let Some(npt) = frames
+            .allocate_contiguous(2 + NPT_PDS as u64, 1)
+            .map(|f| f.address())
+        else {
             crate::serial::line("AEROS_VM_LINUX_KERNEL stage=npt-alloc");
             return false;
         };
@@ -2711,6 +2947,9 @@ mod linux {
             cmos_index: 0,
             pci_addr: 0,
             exits: 0,
+            profile: [0; PROFILE_KINDS],
+            profile_tsc: [0; PROFILE_KINDS],
+            lock_wait_tsc: 0,
             serial_bytes: 0,
             serial_line: [0; 96],
             serial_line_len: 0,
@@ -2808,6 +3047,11 @@ mod linux {
             p9_last_avail: 0,
             p9_used_idx: 0,
             p9_irq_pending: false,
+            tablet: super::virtio::Tablet::new(TABLET_IO_BASE),
+            sound: super::snd::Sound::new(SOUND_IO_BASE),
+            last_sound_poll_tsc: 0,
+            last_sound_log_tsc: 0,
+            sound_log_lines: 0,
         };
         machine.gpr[3] = ZERO_PAGE;
         // vCPU 0's own copy too: a core per vCPU starts from that copy.
@@ -2836,12 +3080,18 @@ mod linux {
 
     include!("svm_apic.rs");
 
-    fn build_linux_npt(npt: u64, ram: u64, low: u64, ram_bytes: u64, scratch: u64) -> [u64; 4] {
+    fn build_linux_npt(
+        npt: u64,
+        ram: u64,
+        low: u64,
+        ram_bytes: u64,
+        scratch: u64,
+    ) -> [u64; NPT_PDS] {
         let flags = 0b111u64;
-        let mut pd = [0u64; 4];
+        let mut pd = [0u64; NPT_PDS];
         unsafe {
             write_u64(npt, 0, (npt + PAGE_SIZE) | flags);
-            for pdpt_index in 0..4u64 {
+            for pdpt_index in 0..NPT_PDS as u64 {
                 let table = npt + (2 + pdpt_index) * PAGE_SIZE;
                 pd[pdpt_index as usize] = table;
                 write_u64(npt + PAGE_SIZE, pdpt_index * 8, table | flags);
@@ -3291,11 +3541,43 @@ mod linux {
             int_ctl & (1 << 8) != 0
         }
 
+        /// Moves received frames into the guest's buffers, at most once per
+        /// tick, from whichever vCPU passes by (halted ones included):
+        /// waiting for an idle moment on the BSP left replies sitting for
+        /// seconds.
+        fn net_poll_tick(&mut self) {
+            let now = rdtsc();
+            if self.net_status & 4 != 0 && now.wrapping_sub(self.last_net_poll_tsc) >= TICK_TSC {
+                self.last_net_poll_tsc = now;
+                self.net_poll_rx();
+            }
+            // The sound card takes the guest's next periods as AerOS plays.
+            if self.sound.running() && now.wrapping_sub(self.last_sound_poll_tsc) >= TICK_TSC {
+                self.last_sound_poll_tsc = now;
+                self.with_sound(|sound, memory| sound.transmit(memory));
+                // Keeps the output fed when the bootstrap processor's timer
+                // does not (it is running a guest itself, or busy).
+                crate::audio::tick();
+            }
+            if self.sound.active()
+                && self.sound_log_lines < 40
+                && now.wrapping_sub(self.last_sound_log_tsc) >= super::guest_tsc_hz() * 3
+            {
+                self.last_sound_log_tsc = now;
+                self.sound_log_lines += 1;
+                let line = self.sound.stats_line();
+                crate::serial::text(&line);
+                #[cfg(feature = "screen-log")]
+                keep_console(line.as_bytes());
+            }
+        }
+
         fn maybe_tick(&mut self) {
             if self.mouse_event_len > 0 {
                 self.mouse_flush();
             }
             self.blk_poll();
+            self.net_poll_tick();
             if self.smp {
                 if self.virq_pending() {
                     return;
@@ -3330,11 +3612,6 @@ mod linux {
                     return;
                 }
             }
-            let now = rdtsc();
-            if self.net_status & 4 != 0 && now.wrapping_sub(self.last_net_poll_tsc) >= TICK_TSC {
-                self.last_net_poll_tsc = now;
-                self.net_poll_rx();
-            }
             // The NIC's line is on the slave PIC (IRQ 10 = slave line 2).
             if self.net_irq_pending && self.pic[1] & (1 << 2) == 0 {
                 let rflags = self.vmcb_read(0x570);
@@ -3342,6 +3619,26 @@ mod linux {
                 if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
                     self.inject_irq(NET_IRQ_LINE);
                     self.net_irq_pending = false;
+                    return;
+                }
+            }
+            // The tablet's line is slave line 1 (IRQ 9).
+            if self.tablet.irq_pending && self.pic[1] & (1 << 1) == 0 {
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
+                if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
+                    self.inject_irq(super::virtio::IRQ_LINE);
+                    self.tablet.irq_pending = false;
+                    return;
+                }
+            }
+            // The sound card's line is slave line 6 (IRQ 14).
+            if self.sound.irq_pending && self.pic[1] & (1 << 6) == 0 {
+                let rflags = self.vmcb_read(0x570);
+                let int_state = self.vmcb_read(0x068);
+                if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
+                    self.inject_irq(super::snd::IRQ_LINE);
+                    self.sound.irq_pending = false;
                     return;
                 }
             }
@@ -3404,6 +3701,8 @@ mod linux {
                 || self.net_irq_pending
                 || self.virtio_irq_pending
                 || self.p9_irq_pending
+                || self.tablet.irq_pending
+                || self.sound.irq_pending
         }
 
         fn irq_unmasked(&self, line: u8) -> bool {
@@ -3773,6 +4072,29 @@ mod linux {
         /// from the master PIC's programmed base vector (ICW2), the same
         /// scheme `inject_timer` used implicitly for IRQ0 before this was
         /// generalized to also carry virtio-blk's completion IRQ.
+        /// Runs `body` on the tablet with this machine as its guest memory
+        /// (the tablet is moved out for the call, so both can be borrowed).
+        fn with_tablet<R>(
+            &mut self,
+            body: impl FnOnce(&mut super::virtio::Tablet, &mut Self) -> R,
+        ) -> R {
+            let mut tablet = core::mem::replace(&mut self.tablet, super::virtio::Tablet::new(0));
+            let result = body(&mut tablet, self);
+            self.tablet = tablet;
+            result
+        }
+
+        /// `with_tablet` for the sound card.
+        fn with_sound<R>(
+            &mut self,
+            body: impl FnOnce(&mut super::snd::Sound, &mut Self) -> R,
+        ) -> R {
+            let mut sound = core::mem::replace(&mut self.sound, super::snd::Sound::new(0));
+            let result = body(&mut sound, self);
+            self.sound = sound;
+            result
+        }
+
         fn inject_irq(&mut self, irq_line: u8) {
             self.inject_vector(self.pic_base.wrapping_add(irq_line));
         }
@@ -3912,7 +4234,7 @@ mod linux {
             if gpa >= GUEST_LIMIT || self.npf_maps > 4096 {
                 return false;
             }
-            let pdpt_index = (gpa >> 30) & 3;
+            let pdpt_index = (gpa >> 30) as usize % NPT_PDS;
             let pd_index = (gpa >> 21) & 0x1ff;
             let host = if gpa < self.ram_bytes {
                 CHUNKS[(gpa / PAGE_2M) as usize].load(core::sync::atomic::Ordering::Acquire)
@@ -3921,7 +4243,7 @@ mod linux {
             };
             unsafe {
                 write_u64(
-                    self.npt_pd[pdpt_index as usize],
+                    self.npt_pd[pdpt_index],
                     pd_index * 8,
                     host | 0b111 | (1 << 7),
                 );
@@ -3964,9 +4286,6 @@ mod linux {
         /// Follows the guest's console for the milestones of its boot (for
         /// the boot screen's progress bar).
         fn watch_boot(&mut self, byte: u8) {
-            if BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed) >= 5 {
-                return;
-            }
             if byte != 10 {
                 if self.serial_line_len < self.serial_line.len() {
                     self.serial_line[self.serial_line_len] = byte;
@@ -3976,6 +4295,24 @@ mod linux {
             }
             let line = &self.serial_line[..self.serial_line_len];
             let has = |marker: &[u8]| line.windows(marker.len()).any(|window| window == marker);
+            const AUDIO: &[u8] = b"AEROS_LINUX_AUDIO app=";
+            if let Some(at) = line.windows(AUDIO.len()).position(|window| window == AUDIO) {
+                // Guest text (rule 7): plain name characters only, capped.
+                let name = line.get(at + AUDIO.len()..).unwrap_or(&[]);
+                let mut app = ([0u8; 31], 0usize);
+                for &byte in name.iter().take(31) {
+                    if !(byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) {
+                        break;
+                    }
+                    app.0[app.1] = byte;
+                    app.1 += 1;
+                }
+                *AUDIO_APP.lock() = app;
+            }
+            if BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed) >= 5 {
+                self.serial_line_len = 0;
+                return;
+            }
             let stage = if has(b"AEROS_LINUX_X_OK") {
                 5
             } else if has(b"AEROS_LINUX_INPUT") {
@@ -4073,6 +4410,12 @@ mod linux {
                 p if self.net_port_in_range(p) => {
                     self.net_reg_write(p as u32 - self.net_io_base(), value, size)
                 }
+                p if self.tablet.owns_port(p) => {
+                    self.with_tablet(|tablet, memory| tablet.io_write(p, value, size, memory));
+                }
+                p if self.sound.owns_port(p) => {
+                    self.with_sound(|sound, memory| sound.io_write(p, value, size, memory));
+                }
                 p if self.p9_port_in_range(p) => {
                     for i in 0..size as u16 {
                         self.p9_reg_write_byte(
@@ -4094,6 +4437,8 @@ mod linux {
                 // subsystem disables itself before device enumeration ever
                 // starts.
                 0xcf8 => self.pci_addr,
+                p if self.tablet.owns_port(p) => self.tablet.io_read(p, size),
+                p if self.sound.owns_port(p) => self.sound.io_read(p, size),
                 0x3f8 | 0x3f9 if self.uart_lcr & 0x80 != 0 => 0,
                 0x3f8 => self.uart_pop_rx() as u32,
                 0x3f9 => self.uart_ier as u32,
@@ -4196,7 +4541,7 @@ mod linux {
             let bus = (self.pci_addr >> 16) & 0xff;
             let device = (self.pci_addr >> 11) & 0x1f;
             let function = (self.pci_addr >> 8) & 0x7;
-            if bus != 0 || function != 0 || device > 3 {
+            if bus != 0 || function != 0 || device > 5 {
                 return None;
             }
             Some((device as u8, (self.pci_addr & 0xfc) as u16))
@@ -4215,7 +4560,9 @@ mod linux {
                 match device {
                     1 => self.pci_cfg_write_byte(reg + lane + i, byte),
                     2 => self.net_pci_write_byte(reg + lane + i, byte),
-                    _ => self.p9_pci_write_byte(reg + lane + i, byte),
+                    3 => self.p9_pci_write_byte(reg + lane + i, byte),
+                    4 => self.tablet.pci_write_byte(reg + lane + i, byte),
+                    _ => self.sound.pci_write_byte(reg + lane + i, byte),
                 }
             }
         }
@@ -4231,7 +4578,9 @@ mod linux {
                     0 => Self::host_bridge_read_byte(reg + lane + i),
                     1 => self.pci_cfg_read_byte(reg + lane + i),
                     2 => self.net_pci_read_byte(reg + lane + i),
-                    _ => self.p9_pci_read_byte(reg + lane + i),
+                    3 => self.p9_pci_read_byte(reg + lane + i),
+                    4 => self.tablet.pci_read_byte(reg + lane + i),
+                    _ => self.sound.pci_read_byte(reg + lane + i),
                 };
                 result |= (byte as u32) << (8 * i);
             }
@@ -4762,7 +5111,7 @@ mod linux {
                     }
                     cur = next as u64;
                 }
-                if len >= 14 && crate::nic::transmit(&frame[..len]) {
+                if len >= 14 && crate::nic::guest_transmit(&frame[..len]) {
                     self.net_tx_frames += 1;
                 } else {
                     self.net_tx_dropped += 1;
@@ -4787,7 +5136,7 @@ mod linux {
             };
             let num = NET_QUEUE_SIZE as u64;
             let mut delivered = false;
-            for _ in 0..8 {
+            for _ in 0..32 {
                 if self.net_last_avail[0] == self.gread_u16(avail + 2) {
                     break; // no receive buffer posted: leave the frame in the NIC
                 }
@@ -4813,14 +5162,18 @@ mod linux {
                     let next = self.gread_u16(entry + 14);
                     let count = dlen.min(total - written);
                     if addr.saturating_add(count as u64) <= self.ram_bytes {
-                        for i in 0..count {
-                            let index = written + i;
-                            let byte = if index < NET_HDR_LEN {
-                                0
-                            } else {
-                                frame[index - NET_HDR_LEN]
-                            };
-                            self.gwrite_u8(addr.wrapping_add(i as u64), byte);
+                        let mut at = 0usize;
+                        if written < NET_HDR_LEN {
+                            let zeros = (NET_HDR_LEN - written).min(count);
+                            self.write_guest(addr, &[0u8; NET_HDR_LEN][..zeros]);
+                            at = zeros;
+                        }
+                        if at < count {
+                            let start = written + at - NET_HDR_LEN;
+                            let end = start + (count - at);
+                            if let Some(bytes) = frame.get(start..end) {
+                                self.write_guest(addr.wrapping_add(at as u64), bytes);
+                            }
                         }
                         written += count;
                     }
@@ -4871,7 +5224,7 @@ mod linux {
                 }
                 unsafe {
                     write_u64(
-                        self.npt_pd[((gpa >> 30) & 3) as usize],
+                        self.npt_pd[(gpa >> 30) as usize % NPT_PDS],
                         ((gpa >> 21) & 0x1ff) * 8,
                         host | 0b111 | (1 << 7),
                     );
@@ -5383,19 +5736,20 @@ mod linux {
         }
 
         fn cmos_read(&self) -> u32 {
+            let clock = super::cmos_clock(crate::rtc::unix_seconds());
             let value = match self.cmos_index {
-                0x00 => 0x00,
-                0x02 => 0x00,
-                0x04 => 0x09,
-                0x06 => 0x01,
-                0x07 => 0x06,
-                0x08 => 0x09,
-                0x09 => 0x26,
+                0x00 => clock[0],
+                0x02 => clock[1],
+                0x04 => clock[2],
+                0x06 => clock[3],
+                0x07 => clock[4],
+                0x08 => clock[5],
+                0x09 => clock[6],
+                0x32 => clock[7],
                 0x0a => 0x26,
                 0x0b => 0x02,
                 0x0c => 0x00,
                 0x0d => 0x80,
-                0x32 => 0x20,
                 0x50 => 0x20,
                 _ => 0x00,
             };

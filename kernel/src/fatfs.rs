@@ -6,6 +6,28 @@
 pub const NAME_MAX: usize = 255;
 const SECTOR: usize = 512;
 const CACHE_SLOTS: usize = 16;
+/// One anchor is kept for every so many clusters of a long file.
+const ANCHOR_HOPS: u32 = 1024;
+const ANCHORS: usize = 256;
+
+/// A place in a file's cluster chain that a walk has passed, so a jump inside
+/// a big file does not follow the chain from its first cluster again.
+#[derive(Clone, Copy)]
+struct Anchor {
+    first_cluster: u32,
+    hops: u32,
+    cluster: u32,
+}
+
+const NO_ANCHOR: Anchor = Anchor {
+    first_cluster: 0,
+    hops: 0,
+    cluster: 0,
+};
+
+/// FAT links followed for file access (boot test).
+#[cfg(feature = "boot-test")]
+static HOPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const ENTRY: usize = 32;
 
 const ATTR_READ_ONLY: u8 = 0x01;
@@ -71,6 +93,9 @@ pub struct Fs {
     /// the write ends, instead of every FAT copy being rewritten per cluster.
     fat_batch: bool,
     fat_pending: Option<(u32, [u8; SECTOR])>,
+    /// All forgotten when the FAT changes; `next_anchor` is replaced next.
+    anchors: [Anchor; ANCHORS],
+    next_anchor: usize,
 }
 
 /// What the filesystem knows about one file or directory (also the handle
@@ -441,6 +466,10 @@ impl Fs {
 
     fn fat_set(&mut self, cluster: u32, value: u32) -> Result<(), FsError> {
         self.dir_cursor = None;
+        // Growing a chain moves nothing in it; freeing a cluster ends one.
+        if value < 2 {
+            self.forget_anchors();
+        }
         let per_entry = if self.fat_type == FatType::Fat16 {
             2
         } else {
@@ -1113,6 +1142,40 @@ impl Fs {
 
     // ---------------------------------------------------------- file access
 
+    fn forget_anchors(&mut self) {
+        if self.next_anchor != 0 {
+            self.anchors = [NO_ANCHOR; ANCHORS];
+            self.next_anchor = 0;
+        }
+    }
+
+    /// The known place in the chain of `first_cluster` closest before
+    /// `target` and past `after`.
+    fn nearest_anchor(&self, first_cluster: u32, after: u32, target: u32) -> Option<Anchor> {
+        self.anchors
+            .iter()
+            .filter(|anchor| {
+                anchor.first_cluster == first_cluster
+                    && anchor.hops > after
+                    && anchor.hops <= target
+            })
+            .max_by_key(|anchor| anchor.hops)
+            .copied()
+    }
+
+    fn remember_anchor(&mut self, anchor: Anchor) {
+        let known =
+            |seen: &Anchor| seen.first_cluster == anchor.first_cluster && seen.hops == anchor.hops;
+        if self.anchors.iter().any(known) {
+            return;
+        }
+        if let Some(slot) = self.anchors.get_mut(self.next_anchor % ANCHORS) {
+            *slot = anchor;
+        }
+        // Never back to 0, which means none are kept.
+        self.next_anchor = self.next_anchor % ANCHORS + 1;
+    }
+
     /// The cluster holding chain position `target`, optionally allocating.
     fn cluster_at(
         &mut self,
@@ -1133,7 +1196,14 @@ impl Fs {
             }
             (0, node.first_cluster)
         };
+        if target - index > 8
+            && let Some(anchor) = self.nearest_anchor(node.first_cluster, index, target)
+        {
+            (index, cluster) = (anchor.hops, anchor.cluster);
+        }
         while index < target {
+            #[cfg(feature = "boot-test")]
+            HOPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             match self.next_cluster(cluster)? {
                 Some(next) => cluster = next,
                 None => {
@@ -1146,6 +1216,13 @@ impl Fs {
                 }
             }
             index += 1;
+            if index.is_multiple_of(ANCHOR_HOPS) {
+                self.remember_anchor(Anchor {
+                    first_cluster: node.first_cluster,
+                    hops: index,
+                    cluster,
+                });
+            }
         }
         node.cursor_index = index;
         node.cursor_cluster = cluster;
@@ -1419,6 +1496,7 @@ impl Fs {
             hops += 1;
         }
         if previous >= 2 {
+            self.forget_anchors();
             self.fat_set(previous, self.end_marker())?;
             report.chains_cut += 1;
         }
@@ -1525,6 +1603,7 @@ impl Fs {
         node.time = time;
         self.update_entry(node)?;
         if let Some(last) = cut_after {
+            self.forget_anchors();
             self.fat_set(last, self.end_marker())?;
         }
         if let Some(rest) = doomed {
@@ -1805,6 +1884,8 @@ impl Fs {
             dir_cursor: None,
             fat_batch: false,
             fat_pending: None,
+            anchors: [NO_ANCHOR; ANCHORS],
+            next_anchor: 0,
             cache_lba: [u64::MAX; CACHE_SLOTS],
             cache: [[0; SECTOR]; CACHE_SLOTS],
         })
@@ -2238,6 +2319,55 @@ pub fn self_test(disk: Disk, start: u64, sectors: u64) -> SelfTest {
         && report.delete_frees
         && report.remount;
     report
+}
+
+/// AEROS_FAT_JUMPS: jumps inside a long file read the right bytes without
+/// following its whole chain, also after another file took over its clusters.
+#[cfg(feature = "boot-test")]
+pub fn jump_test(disk: Disk, start: u64, sectors: u64) -> bool {
+    use core::sync::atomic::Ordering;
+    const LENGTH: usize = 5_000 * SECTOR;
+    const JUMPS: usize = 200;
+    let jumps_read = |fs: &mut Fs, node: &mut Node, seed: u32| {
+        let before = HOPS.load(Ordering::Relaxed);
+        let right = (0..JUMPS).all(|jump| {
+            // Far apart, mostly backwards.
+            let at = (LENGTH - 64 - jump * 7_919 * 97 % (LENGTH - 64)) & !3;
+            let mut bytes = [0u8; 16];
+            fs.read_at(node, at as u64, &mut bytes) == Ok(bytes.len())
+                && bytes
+                    .iter()
+                    .enumerate()
+                    .all(|(offset, byte)| *byte == pattern(seed, at + offset))
+        });
+        (right, HOPS.load(Ordering::Relaxed) - before)
+    };
+    let outcome = (|| {
+        Fs::format(disk, start, sectors, b"JUMPS").ok()?;
+        let mut fs = Fs::mount(disk, start).ok()?;
+        let root = fs.root_cluster;
+        let mut first = fs.create_file(root, b"first.bin").ok()?;
+        let wrote = write_pattern(&mut fs, &mut first, 7, LENGTH);
+        let (right, hops) = jumps_read(&mut fs, &mut first, 7);
+        fs.remove(&first).ok()?;
+        let forgotten = fs.next_anchor == 0;
+        // The small file takes the first cluster, so the second long file
+        // lies one cluster further along than the first did.
+        let mut small = fs.create_file(root, b"small.bin").ok()?;
+        let mut second = fs.create_file(root, b"second.bin").ok()?;
+        let rewrote = write_pattern(&mut fs, &mut small, 1, 100)
+            && write_pattern(&mut fs, &mut second, 9, LENGTH);
+        let (still_right, _) = jumps_read(&mut fs, &mut second, 9);
+        Some((wrote && rewrote, right, hops, forgotten, still_right))
+    })();
+    let (wrote, right, hops, forgotten, still_right) = outcome.unwrap_or_default();
+    let verified =
+        wrote && right && forgotten && still_right && hops <= JUMPS as u64 * u64::from(ANCHOR_HOPS);
+    crate::serial::format(format_args!(
+        "AEROS_FAT_JUMPS wrote={wrote} right={right} hops_per_jump={} forgotten={forgotten} reused_right={still_right} verified={verified}\n",
+        hops / JUMPS as u64
+    ));
+    verified
 }
 
 #[cfg(feature = "boot-test")]

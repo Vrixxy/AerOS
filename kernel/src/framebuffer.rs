@@ -325,11 +325,15 @@ impl FrameBuffer {
         {
             return false;
         }
+        // Dimmed like `present_diff` does it, or the frames after this one
+        // would leave parts of it behind.
+        let percent = BRIGHTNESS.load(core::sync::atomic::Ordering::Relaxed);
+        BRIGHTNESS_SHOWN.store(percent, core::sync::atomic::Ordering::Relaxed);
         for (index, slot) in shadow.iter_mut().enumerate().take(active_pixels) {
             let value = unsafe { core::ptr::read(source.address.add(index)) };
             *slot = value;
             unsafe {
-                core::ptr::write_volatile(self.address.add(index), value);
+                core::ptr::write_volatile(self.address.add(index), dim_pixel(value, percent));
             }
         }
         true

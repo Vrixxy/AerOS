@@ -991,6 +991,9 @@ fn dns_test() -> DnsReport {
     }
 }
 
+/// How long `ping` waits for its reply.
+const PING_WAIT_NS: u64 = 2_000_000_000;
+
 pub fn ping(destination: [u8; 4]) -> PingReport {
     let config = *CONFIG.lock();
     if !config.ready || !valid_unicast(destination) {
@@ -1033,8 +1036,10 @@ pub fn ping(destination: [u8; 4]) -> PingReport {
         };
     }
     let mut received = [0u8; 2048];
-    for _ in 0..32 {
-        let Some(length) = crate::nic::receive(&mut received) else {
+    // Waits by time (rule 11): other traffic queued ahead of the reply is
+    // skipped, however much of it there is.
+    while crate::time::monotonic_nanoseconds().saturating_sub(start) < PING_WAIT_NS {
+        let Some(length) = crate::nic::try_receive(&mut received) else {
             core::hint::spin_loop();
             continue;
         };

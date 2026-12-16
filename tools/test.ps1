@@ -27,14 +27,19 @@ $firmware = Join-Path $env:ProgramFiles "qemu\share\edk2-x86_64-code.fd"
 $variablesTemplate = Join-Path $env:ProgramFiles "qemu\share\edk2-i386-vars.fd"
 $variables = Join-Path $root "build\edk2-test-vars.fd"
 $serial = Join-Path $root "build\boot-test.log"
+# CPU state at every reset, so a rare triple fault leaves a trace.
+$resetLog = Join-Path $root "build\boot-test-resets.log"
 # The system fonts (assets\fonts\CHDom) are optional; each adds its files and
 # /usr/share/fonts/truetype/chdom (three directories) to the image.
 $fontCount = @(Get-ChildItem -Path (Join-Path $root "assets\fonts\CHDom\*.ttf") -ErrorAction SilentlyContinue).Count
-$directories = if ($fontCount) { 101 } else { 98 }
+$directories = if ($fontCount) { 102 } else { 99 }
 
 Copy-Item -Force -LiteralPath $variablesTemplate -Destination $variables
 if (Test-Path -LiteralPath $serial) {
     Remove-Item -Force -LiteralPath $serial
+}
+if (Test-Path -LiteralPath $resetLog) {
+    Remove-Item -Force -LiteralPath $resetLog
 }
 # The AEROS_FAT_WRITE, AEROS_VFS_PERSIST and AEROS_VFS_PERSIST_DIR self-tests
 # each persist a file or directory to the ESP; remove any leftover copies
@@ -42,8 +47,9 @@ if (Test-Path -LiteralPath $serial) {
 # deterministic regardless of prior test history (these only become visible
 # to a *later* boot's /data enumeration, since they're written after that
 # boot's own VFS mount). The audit log (kernel/src/audit.rs) persists to
-# /data too and otherwise grows across every run, same reason.
-foreach ($name in @("aerosfs.txt", "persist.txt", "audit.log", "CRASHT.BIN")) {
+# /data too and otherwise grows across every run, same reason. The .ko
+# loader test (kmod_files.rs) adds two drivers and DRIVERS.DAT.
+foreach ($name in @("aerosfs.txt", "persist.txt", "audit.log", "CRASHT.BIN", "hello.ko", "coremod.ko", "drivers.dat")) {
     $artifact = Join-Path $esp $name
     if (Test-Path -LiteralPath $artifact) {
         Remove-Item -Force -LiteralPath $artifact
@@ -149,7 +155,7 @@ $arguments = @(
     "-machine", "q35,accel=$Accel",
     "-m", "${MemoryMiB}M",
     "-smp", "$CpuCount",
-    "-cpu", "qemu64,+nx,+smep,+smap,+xsave,+xsaveopt,+rdrand,+rdtscp,+pdpe1gb",
+    "-cpu", "qemu64,+nx,+smep,+smap,+xsave,+xsaveopt,+rdrand,+rdtscp,+pdpe1gb,+ssse3,+sse4.1,+sha-ni",
     "-drive", "if=pflash,format=raw,unit=0,readonly=on,file=$firmware",
     "-drive", "if=pflash,format=raw,unit=1,file=$variables",
     "-drive", "format=raw,file=fat:rw:$esp",
@@ -190,6 +196,8 @@ $arguments = @(
     "-display", "none",
     "-serial", "file:$serial",
     "-monitor", "tcp:127.0.0.1:17656,server,nowait",
+    "-d", "cpu_reset",
+    "-D", $resetLog,
     "-no-reboot",
     "-no-shutdown"
 )
@@ -457,6 +465,12 @@ if ($output -notmatch "AEROS_SVM svm_supported=true npt_supported=true svm_enabl
 }
 if ($output -notmatch "AEROS_VM_CPUID x2apic=true hypervisor=true hidden=true clock=true verified=true") {
     throw "AerOS Linux guest CPUID would hide its x2APIC (no second CPU, no timer)`n$output"
+}
+if ($output -notmatch "AEROS_GUEST_EGRESS own_traffic=true own_arp=true spoofing_refused=true verified=true") {
+    throw "AerOS Linux guest egress filter failed (it could send as AerOS or another device)`n$output"
+}
+if ($output -notmatch "AEROS_VM_CMOS_CLOCK real_date=true verified=true") {
+    throw "AerOS Linux guest clock chip does not show the real date (Firefox rejects every site)`n$output"
 }
 if ($output -notmatch "AEROS_VM_START_FALLBACK plan=true parse=true verified=true") {
     throw "AerOS Linux start fallback (two vCPUs after two failed starts) failed`n$output"
@@ -764,8 +778,29 @@ if ($output -notmatch "AEROS_CRC32 verified=true") {
 if ($output -notmatch "AEROS_SHARED_TABLES pipes=[0-9]+ verified=true") {
     throw "AerOS shared-table reserve validation failed`n$output"
 }
+if ($output -notmatch "AEROS_DRM_SHARE taken=8 verified=true") {
+    throw "AerOS /dev/dri per-program limit validation failed`n$output"
+}
 if ($output -notmatch "AEROS_HANDLE_QUOTA first=24 second=24 programs=[0-9]+ kernel=8 verified=true") {
     throw "AerOS open-file quota validation failed`n$output"
+}
+if ($output -notmatch "AEROS_PHOTOS_WINDOW verified=true") {
+    throw "AerOS Photos window size validation failed`n$output"
+}
+if ($output -notmatch "AEROS_VM_RAM_RULE verified=true") {
+    throw "AerOS Linux guest memory size rule validation failed`n$output"
+}
+if ($output -notmatch "AEROS_VM_TABLET events=5 verified=true") {
+    throw "AerOS Linux tablet device validation failed`n$output"
+}
+if ($output -notmatch "AEROS_VM_SOUND samples=256 verified=true") {
+    throw "AerOS Linux sound card validation failed`n$output"
+}
+if ($output -notmatch "AEROS_GPU_GLASS_RULE verified=true") {
+    throw "AerOS GPU glass comparison rule validation failed`n$output"
+}
+if ($output -notmatch "AEROS_GUEST_WINDOW_BOUNDS verified=true") {
+    throw "AerOS guest window table bounds validation failed`n$output"
 }
 if ($output -notmatch "AEROS_HDA present=true .* path_found=true bytes_played=[1-9][0-9]* verified=true") {
     throw "AerOS Intel HDA audio driver validation failed`n$output"
@@ -797,7 +832,7 @@ if ($output -notmatch "AEROS_PIPE verified=true") {
 if ($output -notmatch "AEROS_IPV6_ROUTER_PINNED pinned=true routed=true no_stranger=true refreshed=true verified=true") {
     throw "AerOS lets another host on the network take over the IPv6 router or DNS server`n$output"
 }
-if ($output -notmatch "AEROS_GUEST_ROUTE syn_dropped=true replies=true own_port=true tiny_dropped=true fragments_follow=true verified=true") {
+if ($output -notmatch "AEROS_GUEST_ROUTE syn_dropped=true replies=true own_port=true tiny_dropped=true fragments_follow=true unsolicited_udp_dropped=true verified=true") {
     throw "AerOS lets the network open connections to Linux programs, or loses their fragmented replies`n$output"
 }
 if ($output -notmatch "AEROS_AML_BITS find_set_left_32bit=true verified=true") {
@@ -909,6 +944,11 @@ foreach ($tlsServer in $tlsServers) {
 # the whole rest of this run is the proof that it still works from there.
 if ($output -notmatch "AEROS_KASLR relocated=true origin=0x[0-9a-f]+ base=0x[0-9a-f]+ aligned=true slots=[1-9][0-9]* relocations=[1-9][0-9]{3,} entropy=rdrand reason=none pointers_fixed=true verified=true") {
     throw "AerOS kernel image randomisation failed`n$output"
+}
+# AerOS's own boot entry starts it through shim, which needs the SBAT section
+# and leaves discardable sections (once .reloc) out of memory.
+if ($output -notmatch "AEROS_SHIM_READY sbat_and_reloc=true verified=true") {
+    throw "AerOS kernel cannot be started by shim (SBAT or relocations)`n$output"
 }
 # The clock must be the calibrated counter, not the HPET: the HPET is read over
 # memory-mapped I/O and costs tens of microseconds per read under a hypervisor.
@@ -1032,6 +1072,13 @@ if ($output -notmatch "AEROS_AERFS_VFS written=true read_back=true listing=true 
 if ($output -notmatch "AEROS_AERFS_HOME adopted=true folders=true system_directories=true written=true fsck_clean=true persists=true restored=true verified=true") {
     throw "AerFS as the home volume failed`n$output"
 }
+# The data partition mounts at /storage only by the GPT GUID the user chose.
+if ($output -notmatch "AEROS_DATAPART_TRUST offered=true unchosen_unmounted=true other_guid_refused=true chosen_found=true non_fat_refused=true boot_skipped=true storage_works=true verified=true") {
+    throw "Data partition trust check failed`n$output"
+}
+if ($output -notmatch "AEROS_DATAPART candidates=\d+ chosen=false mounted=false") {
+    throw "Data partition scan did not run at boot`n$output"
+}
 if ($output -notmatch "AEROS_FATFS_CRASH cases=[1-9][0-9]* structural=0 torn=0 leaks_repaired=[0-9]+ repair_failures=0 verified=true") {
     throw "AerOS /home filesystem power-loss consistency test failed`n$output"
 }
@@ -1057,6 +1104,9 @@ if ($output -notmatch "AEROS_X509_FUZZ certificates=[1-9][0-9]* chains=[1-9][0-9
 if ($output -notmatch "AEROS_NINEP_FUZZ messages=[1-9][0-9]* session=true contained=true verified=true") {
     throw "AerOS 9P file server fuzzing (Linux guest file sharing) failed`n$output"
 }
+if ($output -notmatch "AEROS_WINDOWS_MULTI stacked=true focus_behind=true top_edge_drag=true close_brings_next=true verified=true") {
+    throw "AerOS two windows at once (stack, focus, drag, close) failed`n$output"
+}
 if ($output -notmatch "AEROS_DESKTOP_ICONS positions_file=true placed_at_click=true renamed=true drag_kept=true verified=true") {
     throw "AerOS desktop items (place, rename, drag) failed`n$output"
 }
@@ -1068,6 +1118,12 @@ if ($output -notmatch "AEROS_STORE_CACHE_FUZZ round_trip=true survived=true veri
 }
 if ($output -notmatch "AEROS_NINEP_SIGNIN before_sign_in_closed=true after_sign_in_open=true verified=true") {
     throw "AerOS Linux file share served the home folder before sign-in`n$output"
+}
+if ($output -notmatch "AEROS_KMOD_FILES prepared=true verified=true") {
+    throw "AerOS user-added .ko drivers (allow list, Settings buttons) failed`n$output"
+}
+if ($output -notmatch "AEROS_KMOD_LOAD init=0 base=0x[0-9a-f]+ verified=true") {
+    throw "AerOS .ko loader self-test failed`n$output"
 }
 if ($output -notmatch "AEROS_FUZZ iterations=[1-9][0-9]* elapsed_ms=[0-9]+ verified=true") {
     throw "AerOS parser fuzzing did not complete`n$output"
@@ -1181,6 +1237,48 @@ if ($output -notmatch "AEROS_SWAP slots=[0-9]+ exit=88 reaped=[0-9]+ evicted=[0-
 }
 if ($output -notmatch "AEROS_PTRACE exit=77 reaped=[0-9]+ verified=true") {
     throw "AerOS ptrace test failed`n$output"
+}
+if ($output -notmatch "AEROS_BIG_AREA apart=true crosses_gib=true .* small_shared=true .* fork_refused=true returned=true verified=true") {
+    throw "AerOS big memory area validation failed`n$output"
+}
+if ($output -notmatch "AEROS_MIC_TEST pitch=true loud=true amount=true hiss_removed=true late_reader=true meter=true dead_device=true wiped=true verified=true") {
+    throw "The microphone's sound conversion is wrong`n$output"
+}
+if ($output -notmatch "AEROS_AERO_COMMANDS known=true questions_left_alone=true bounded=true verified=true") {
+    throw "Aero takes a question for a command or misses a command`n$output"
+}
+if ($output -notmatch "AEROS_AERO_MEMORY kept=true refused=true forgets=true bounded=true damaged_file=true private=true verified=true") {
+    throw "Aero's memory self-test failed"
+}
+if ($output -notmatch "AEROS_AERO_LOOK sizes=true taken=true sent=true seen=true wiped=true verified=true") {
+    throw "Aero's picture of the screen self-test failed"
+}
+if ($output -notmatch "AEROS_PERMISSION early_ignored=true modal=true denied_by_default=true escape=true allowed=true verified=true") {
+    throw "The permission prompt self-test failed"
+}
+if ($output -notmatch "AEROS_AERO_PIPE ready=true split=true done=true text=true stale_dropped=true bounded=true no_model_explained=true sound=true in_step=true action=true verified=true") {
+    throw "AerOS Aero engine pipe validation failed`n$output"
+}
+if ($output -notmatch "AEROS_AP_STACK used=[1-9][0-9]* verified=true") {
+    throw "AerOS processor stack validation failed`n$output"
+}
+if ($output -notmatch "AEROS_SHARED_FAULT first_touch=true first_write=true read_only_refused=true verified=true") {
+    throw "Two threads touching one page crashed a program`n$output"
+}
+if ($output -notmatch "AEROS_FAT_JUMPS wrote=true right=true .* forgotten=true reused_right=true verified=true") {
+    throw "Jumps inside long files read the wrong bytes or walk the whole chain`n$output"
+}
+if ($output -notmatch "AEROS_AV_PASSED scanned_once=true rewrite_refused=true rename_refused=true new_signatures_rescan=true verified=true") {
+    throw "AerOS Shield rescans unchanged files or trusts changed ones`n$output"
+}
+if ($output -notmatch "AEROS_SHA instructions=(true|false) agree=true known_answer=true registers_kept=true runs=true verified=true") {
+    throw "SHA-256 with processor instructions is wrong`n$output"
+}
+if ($output -notmatch "AEROS_AERO_STARTS exit=1 reaped=1 verified=true") {
+    throw "AerOS Aero engine start validation failed`n$output"
+}
+if ($output -notmatch "AEROS_BIG_AREA_PROGRAM exit=55 reaped=1 returned=true verified=true") {
+    throw "AerOS big memory area program validation failed`n$output"
 }
 if ($output -notmatch "AEROS_BIG_MMAP exit=55 reaped=1 verified=true") {
     throw "AerOS large mmap validation failed`n$output"

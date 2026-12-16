@@ -684,6 +684,12 @@ impl DesktopState {
         let Some(item) = get().item(index).copied() else {
             return;
         };
+        if item.kind == Kind::Picture {
+            if let Err(message) = self.photos_open(path_of(item.name.as_str()).as_str()) {
+                tell(message);
+            }
+            return;
+        }
         self.open_files();
         if item.kind == Kind::Folder {
             self.files_open_path(path_of(item.name.as_str()).as_str());
@@ -713,6 +719,8 @@ impl DesktopState {
         self.name_tail = 0;
         icons.selected = Some(index);
         icons.renaming = Some(index);
+        // Typing goes to the name, not to a Linux app that had the keyboard.
+        self.seamless.focus = 0;
     }
 
     /// Ends editing a name, renaming the item to it.
@@ -892,7 +900,7 @@ pub(super) fn self_test(rng: &mut dyn FnMut() -> u64) -> (bool, bool) {
     let mut state = DesktopState::new();
     state.screen = Screen::Desktop;
     let _ = vfs::create_directory(folder(), 0o755);
-    for name in ["Stuff", "New folder"] {
+    for name in ["stuff", "New folder"] {
         let _ = vfs::remove(path_of(name).as_str(), true);
     }
     state.desk_create(true, Point::new(300, 150));
@@ -902,14 +910,20 @@ pub(super) fn self_test(rng: &mut dyn FnMut() -> u64) -> (bool, bool) {
     for _ in 0.."New folder".len() {
         state.desk_rename_key(DesktopKey::Backspace);
     }
-    for ch in "Stuff".chars() {
-        state.desk_rename_key(DesktopKey::Character(ch));
+    // Typed as scancodes through the desktop's decoder: s, t and f are app
+    // shortcuts unless renaming switches it to text.
+    let mut decoder = super::KeyDecoder::new();
+    for code in [0x1fu8, 0x14, 0x16, 0x21, 0x21, 0x1c] {
+        decoder.set_text_mode(state.text_input_active());
+        if let Some(key) = decoder.feed(code) {
+            state.handle(key);
+        }
+        let _ = decoder.feed(code | 0x80);
     }
-    state.desk_rename_key(DesktopKey::Activate);
-    let renamed = vfs::metadata(path_of("Stuff").as_str()).is_ok()
+    let renamed = vfs::metadata(path_of("stuff").as_str()).is_ok()
         && vfs::metadata(path_of("New folder").as_str()).is_err();
     let icons = get();
-    let index = (0..icons.count).find(|&i| icons.items[i].name.as_str() == "Stuff");
+    let index = (0..icons.count).find(|&i| icons.items[i].name.as_str() == "stuff");
     let mut dragged = false;
     if let Some(index) = index {
         let at = icons.items[index].at;
@@ -923,11 +937,11 @@ pub(super) fn self_test(rng: &mut dyn FnMut() -> u64) -> (bool, bool) {
         icons.signature = 0;
         icons.refresh();
         dragged = (0..icons.count).any(|i| {
-            icons.items[i].name.as_str() == "Stuff"
+            icons.items[i].name.as_str() == "stuff"
                 && icons.items[i].at == clamp_cell(Point::new(at.x + 100, at.y + 40))
         });
     }
-    let _ = vfs::remove(path_of("Stuff").as_str(), true);
+    let _ = vfs::remove(path_of("stuff").as_str(), true);
     get().refresh();
     get().save_positions();
     crate::serial::format(format_args!(

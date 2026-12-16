@@ -297,14 +297,7 @@ pub fn range_accessible(address: u64, length: usize, write: bool) -> bool {
     if length == 0 {
         return true;
     }
-    let start = ACTIVE_USER_START.load(Ordering::Acquire);
-    let end = ACTIVE_USER_END.load(Ordering::Acquire);
-    let Some(request_end) = address.checked_add(length as u64) else {
-        return false;
-    };
-    address >= start
-        && request_end <= end
-        && request_end >= address
+    range_within_active(address, length)
         && super::paging::user_range_accessible(address, length, write)
 }
 
@@ -314,12 +307,16 @@ pub fn range_in_window(address: u64, length: usize) -> bool {
     range_within_active(address, length)
 }
 
+/// Inside the window, or inside the big area that goes with it.
 fn range_within_active(address: u64, length: usize) -> bool {
     let start = ACTIVE_USER_START.load(Ordering::Acquire);
     let end = ACTIVE_USER_END.load(Ordering::Acquire);
-    address
-        .checked_add(length as u64)
-        .is_some_and(|request_end| address >= start && request_end <= end)
+    let Some(request_end) = address.checked_add(length as u64) else {
+        return false;
+    };
+    address >= start && request_end <= end
+        || super::paging::bigarea::range_for_window(start)
+            .is_some_and(|(start, end)| address >= start && request_end <= end)
 }
 
 pub fn copy_from_user(address: u64, destination: &mut [u8]) -> bool {

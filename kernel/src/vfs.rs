@@ -258,7 +258,7 @@ enum Protection {
 /// Everything directly in `/data` is the system's: readable by anyone and
 /// changed only by the system or an elevated user, unless listed here (a
 /// directory covers what is inside it).
-const SECRET_DATA: [&str; 7] = [
+const SECRET_DATA: [&str; 8] = [
     "ACCOUNT.DAT",
     "QUARKEY.DAT",
     "WIFI.DAT",
@@ -266,6 +266,7 @@ const SECRET_DATA: [&str; 7] = [
     "LOCKED.DAT",
     "DURESS.DAT",
     "BTKEYS.DAT",
+    "AEROMEM.DAT",
 ];
 /// The user's own folders when there is no home volume.
 const USER_DATA: [&str; 5] = ["Notes", "Documents", "Downloads", "Desktop", ".trash"];
@@ -920,6 +921,7 @@ impl Vfs {
         self.mount_directory("/data", 0o777)?;
         self.mount_directory("/home", 0o755)?;
         self.mount_directory("/media", 0o755)?;
+        self.mount_directory(datafs::STORAGE, 0o755)?;
         for path in ["/var", "/opt", "/srv", "/root"] {
             self.mount_directory(path, 0o755)?;
         }
@@ -2458,7 +2460,11 @@ pub fn open_file(
             datafs::mark_dirty(descriptor);
         }
         // Realtime protection: a file is scanned before anyone reads it.
-        if !create && !write && !truncate && !crate::antivirus::on_open(path) {
+        if !create
+            && !write
+            && !truncate
+            && !crate::antivirus::on_open(path, datafs::content_stamp(descriptor))
+        {
             let _ = datafs::close(descriptor);
             return Err(VfsError::PermissionDenied);
         }
@@ -2488,7 +2494,7 @@ pub(crate) fn lower_open_file(
     // Realtime protection: a writable file is scanned before anyone reads
     // it. (The read-only boot image is trusted and scanned at boot.)
     if !create && !write && !truncate && !FILESYSTEM.lock().handle_is_static(descriptor) {
-        let readable = crate::antivirus::on_open(path);
+        let readable = crate::antivirus::on_open(path, None);
         if !readable {
             let _ = FILESYSTEM.lock().close(descriptor);
             return Err(VfsError::PermissionDenied);
@@ -3062,6 +3068,11 @@ pub fn fchmod(descriptor: u32, mode: u16) -> Result<(), VfsError> {
         return datafs::fchmod(descriptor, mode);
     }
     FILESYSTEM.lock().fchmod(descriptor, mode)
+}
+
+/// `datafs::on_fast_disk`; false for a file that is not on a disk.
+pub fn on_fast_disk(descriptor: u32) -> bool {
+    is_mounted_descriptor(descriptor) && datafs::on_fast_disk(descriptor)
 }
 
 pub fn truncate(descriptor: u32, length: usize) -> Result<(), VfsError> {

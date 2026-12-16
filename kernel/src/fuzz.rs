@@ -169,6 +169,20 @@ pub fn run() -> FuzzReport {
         iterations += 1;
     }
 
+    // Aero's commands: letters and spaces mostly, so words come out.
+    for _ in 0..20_000 {
+        let length = rng.below(120);
+        for byte in scratch[..length].iter_mut() {
+            *byte = b"abcdefghijklmnopqrstuvwxyz    0123456789%'-.?"[rng.below(45)];
+        }
+        if let Ok(text) = core::str::from_utf8(&scratch[..length])
+            && let Some(sentence) = crate::aero_commands::Sentence::new(text)
+        {
+            let _ = sentence.command();
+        }
+        iterations += 1;
+    }
+
     for _ in 0..20_000 {
         let length = 1 + rng.below(512);
         for byte in scratch[..length].iter_mut() {
@@ -191,6 +205,56 @@ pub fn run() -> FuzzReport {
             scratch[23] = [6, 17, 1][rng.below(3)];
         }
         let _ = crate::firewall::blocks(&scratch[..length]);
+        iterations += 1;
+    }
+
+    // GPT and FAT boot sectors as the data-partition scan reads them.
+    for _ in 0..3000 {
+        let mut disk = [0u8; 8 * 512];
+        let header = 512;
+        disk[header..header + 8].copy_from_slice(b"EFI PART");
+        disk[header + 12..header + 16].copy_from_slice(&92u32.to_le_bytes());
+        disk[header + 24..header + 32].copy_from_slice(&1u64.to_le_bytes());
+        disk[header + 32..header + 40].copy_from_slice(&7u64.to_le_bytes());
+        disk[header + 40..header + 48].copy_from_slice(&3u64.to_le_bytes());
+        disk[header + 48..header + 56].copy_from_slice(&6u64.to_le_bytes());
+        disk[header + 72..header + 80].copy_from_slice(&2u64.to_le_bytes());
+        disk[header + 80..header + 84].copy_from_slice(&4u32.to_le_bytes());
+        disk[header + 84..header + 88].copy_from_slice(&128u32.to_le_bytes());
+        for byte in disk[1024..1536].iter_mut() {
+            *byte = rng.next() as u8;
+        }
+        for _ in 0..1 + rng.below(8) {
+            let at = 512 + rng.below(1024);
+            disk[at] = rng.next() as u8;
+        }
+        if rng.below(2) == 0 {
+            let entries = !crate::crc32::update(u32::MAX, &disk[1024..1536]);
+            disk[header + 88..header + 92].copy_from_slice(&entries.to_le_bytes());
+            disk[header + 16..header + 20].fill(0);
+            let crc = !crate::crc32::update(u32::MAX, &disk[header..header + 92]);
+            disk[header + 16..header + 20].copy_from_slice(&crc.to_le_bytes());
+        }
+        let _ = crate::partition::inspect_gpt_with(8, |lba, out| {
+            let start = (lba as usize).saturating_mul(512);
+            match disk.get(start..start.saturating_add(512)) {
+                Some(bytes) => {
+                    out.copy_from_slice(bytes);
+                    true
+                }
+                None => false,
+            }
+        });
+        let mut sector = [0u8; 512];
+        for byte in sector.iter_mut() {
+            *byte = rng.next() as u8;
+        }
+        sector[510] = 0x55;
+        sector[511] = 0xaa;
+        sector[11..13].copy_from_slice(&512u16.to_le_bytes());
+        sector[13] = 1 << rng.below(8);
+        sector[16] = 1 + rng.below(4) as u8;
+        let _ = crate::datapart::fat_volume(&sector);
         iterations += 1;
     }
 
@@ -367,6 +431,13 @@ pub fn run() -> FuzzReport {
     for _ in 0..2_000 {
         let length = mutate(&mut rng, RESPONSE, &mut scratch[..]);
         crate::desktop::fuzz_page(&scratch[..length]);
+        iterations += 1;
+    }
+
+    for _ in 0..3_000 {
+        let seed = crate::kmod::fuzz_seed();
+        let length = mutate(&mut rng, seed, &mut scratch[..]);
+        crate::kmod::fuzz_inspect(&scratch[..length]);
         iterations += 1;
     }
 

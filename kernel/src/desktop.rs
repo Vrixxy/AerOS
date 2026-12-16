@@ -14,6 +14,8 @@ use crate::serial;
 use crate::shell;
 use crate::vfs;
 
+#[path = "desktop_aero.rs"]
+mod aero;
 #[path = "desktop_copy.rs"]
 mod copy;
 #[path = "desktop_files.rs"]
@@ -30,6 +32,10 @@ mod menu;
 mod motion;
 #[path = "desktop_panels.rs"]
 mod panels;
+#[path = "desktop_permission.rs"]
+mod permission;
+#[path = "desktop_photos.rs"]
+mod photos;
 #[path = "desktop_search.rs"]
 mod search;
 #[path = "desktop_settings.rs"]
@@ -56,10 +62,10 @@ const DESIGN_HEIGHT: i32 = 458;
 const WALLPAPER_WIDTH: usize = 1_237;
 const WALLPAPER_HEIGHT: usize = 751;
 const WALLPAPER: &[u8] = include_bytes!("../../assets/wallpapers/aeros-valley.rgb565");
-/// Hand-designed dock/app-grid icon art (built by tools\build-desktop-icons.ps1
+/// Dock, app-grid and system icon art (built by tools\build-desktop-icons.ps1
 /// from assets\icons\src\*.png), straight-alpha RGBA, one 64x64 tile per icon:
-/// 0 apps, 1 terminal, 2 files (dock), 3 browser, 4 notes, 5 trash,
-/// 6 files (app grid, a brighter variant for the bigger bright tile).
+/// most are drawn by tools\make-icons.py. Order: the `$names` list in
+/// build-desktop-icons.ps1 (0 apps, 1 terminal, 2 files, ..., 33 Settings).
 const DESKTOP_ICONS: &[u8] = include_bytes!("../../assets/desktop-icons.bin");
 const DESKTOP_ICON_SIZE: usize = 64;
 
@@ -378,6 +384,15 @@ fn ease_out_milli(progress_milli: u32) -> u32 {
 /// holding the time and the date (logical units).
 const DOCK_RECT: Rect = Rect::new(27, 364, 697, 58);
 const DOCK_ICON_SIZE: i32 = 39;
+/// Between frames programs may use the kernel this long at least and at most
+/// (when they are waiting for it).
+/// Between two looks at the screen's frame counter.
+#[cfg(feature = "linux-drivers")]
+const VBLANK_LOOK_NS: u64 = 200_000;
+const SHARE_MIN_NS: u64 = 1_000_000;
+const SHARE_MAX_NS: u64 = 8_000_000;
+/// Nobody in the kernel for this long: the next frame starts early.
+const SHARE_QUIET_NS: u64 = 1_000_000;
 const DOCK_ICON_X: i32 = 43;
 const DOCK_ICON_Y: i32 = 374;
 const DOCK_PITCH: i32 = 51;
@@ -693,6 +708,7 @@ enum DesktopApp {
     Terminal,
     Linux,
     Store,
+    Photos,
 }
 
 impl DesktopApp {
@@ -707,6 +723,7 @@ impl DesktopApp {
             Self::Trash => "trash",
             Self::Terminal => "terminal",
             Self::Store => "store",
+            Self::Photos => "photos",
         }
     }
 }
@@ -1386,6 +1403,42 @@ struct DesktopState {
     search_input: [u8; search::SEARCH_MAX],
     search_len: usize,
     search_focus: usize,
+    aero_open: bool,
+    aero_at_ns: u64,
+    aero_input: [u8; aero::AERO_MAX],
+    aero_len: usize,
+    /// When the answer card first dripped out (0: no card).
+    aero_asked_ns: u64,
+    /// When the question on the card was asked.
+    aero_text_ns: u64,
+    aero_question: [u8; aero::AERO_MAX],
+    aero_question_len: usize,
+    aero_answer: [u8; aero::AERO_ANSWER_MAX],
+    aero_answer_len: usize,
+    /// When each of the answer's words appears, and how many have a time.
+    aero_born: [u64; aero::AERO_WORDS_MAX],
+    aero_words: usize,
+    aero_progress: crate::brain::Progress,
+    /// A restart, shut down or sleep Aero asked about, and when.
+    /// Something Aero asked AerOS to do that waits for the end of its answer.
+    aero_request: Option<shell::Text<{ crate::brain::ACTION_MAX }>>,
+    /// The question asked for something to be remembered, and that has not
+    /// happened yet.
+    aero_owes_memory: bool,
+    /// Aero may look at the screen when it asks to (until the screen locks).
+    aero_may_look: bool,
+    /// When the picture of the screen is taken (0: not now); Aero itself is
+    /// not drawn until then. And whether this question has had one.
+    aero_look_at_ns: u64,
+    aero_looked: bool,
+    aero_seen_ns: u64,
+    /// Aero may search the web by itself (allowed once, until a restart).
+    aero_may_search: bool,
+    permission: Option<permission::Permission>,
+    /// Aero has forgotten the conversation since the screen was locked.
+    aero_forgot: bool,
+    /// Lines scrolled back from the end of the answer.
+    aero_back: i32,
     search_typed_ns: u64,
     hover_index: usize,
     hover_prev: usize,
@@ -1591,6 +1644,13 @@ struct DesktopState {
     /// Bytes of the name after the caret (the kept extension, or where the
     /// arrow keys moved it); typing goes in before them.
     name_tail: usize,
+    /// Windows open behind the front one (`app`), nearest first.
+    behind: [DesktopApp; BEHIND_MAX],
+    /// A window being dragged by its top edge, and where it was grabbed
+    /// (relative to the window).
+    window_drag: Option<(DesktopApp, Point)>,
+    /// The open photo's name is being edited in its title bar.
+    photo_renaming: bool,
 }
 
 impl DesktopState {
@@ -1689,6 +1749,29 @@ impl DesktopState {
             search_input: [0; search::SEARCH_MAX],
             search_len: 0,
             search_focus: 0,
+            aero_open: false,
+            aero_at_ns: 0,
+            aero_input: [0; aero::AERO_MAX],
+            aero_len: 0,
+            aero_asked_ns: 0,
+            aero_text_ns: 0,
+            aero_question: [0; aero::AERO_MAX],
+            aero_question_len: 0,
+            aero_answer: [0; aero::AERO_ANSWER_MAX],
+            aero_answer_len: 0,
+            aero_born: [0; aero::AERO_WORDS_MAX],
+            aero_words: 0,
+            aero_progress: crate::brain::Progress::None,
+            aero_request: None,
+            aero_owes_memory: false,
+            aero_may_look: false,
+            aero_look_at_ns: 0,
+            aero_looked: false,
+            aero_seen_ns: 0,
+            aero_may_search: false,
+            permission: None,
+            aero_forgot: false,
+            aero_back: 0,
             search_typed_ns: 0,
             hover_index: usize::MAX,
             hover_prev: usize::MAX,
@@ -1843,6 +1926,9 @@ impl DesktopState {
             name_input: shell::Text::new(),
             name_select: false,
             name_tail: 0,
+            behind: [DesktopApp::None; BEHIND_MAX],
+            window_drag: None,
+            photo_renaming: false,
         }
     }
 
@@ -1867,6 +1953,18 @@ impl DesktopState {
     fn set_app(&mut self, target: DesktopApp) {
         if self.app == DesktopApp::Notes && target != DesktopApp::Notes {
             self.notes_autosave();
+        }
+        // An AerOS window that opens gets the keyboard back from Linux apps.
+        if target != DesktopApp::None && target != DesktopApp::Linux {
+            self.seamless.focus = 0;
+        }
+        if target != DesktopApp::None && target != self.app && self.behind.contains(&target) {
+            self.focus_window(target);
+            return;
+        }
+        if target != DesktopApp::None && self.app != DesktopApp::None && target != self.app {
+            let front = self.app;
+            self.push_behind(front);
         }
         if target != self.app {
             MAXIMIZED_APP.store(0, Ordering::Relaxed);
@@ -1898,6 +1996,51 @@ impl DesktopState {
             self.settings_home = true;
         }
         self.app = target;
+    }
+
+    /// Puts `app` first among the windows behind the front one.
+    fn push_behind(&mut self, app: DesktopApp) {
+        if app == DesktopApp::None {
+            return;
+        }
+        let mut next = [DesktopApp::None; BEHIND_MAX];
+        next[0] = app;
+        let mut used = 1;
+        for other in self.behind {
+            if other != DesktopApp::None && other != app && used < BEHIND_MAX {
+                next[used] = other;
+                used += 1;
+            }
+        }
+        self.behind = next;
+    }
+
+    /// Brings a window that is open behind to the front, as it was.
+    fn focus_window(&mut self, app: DesktopApp) {
+        let front = self.app;
+        self.behind = self.behind.map(|other| {
+            if other == app {
+                DesktopApp::None
+            } else {
+                other
+            }
+        });
+        self.behind.sort_by_key(|other| *other == DesktopApp::None);
+        self.push_behind(front);
+        self.app = app;
+    }
+
+    /// The front window went away: the next one behind comes forward.
+    fn promote_behind(&mut self) {
+        if self.app != DesktopApp::None {
+            return;
+        }
+        let next = self.behind[0];
+        if next != DesktopApp::None {
+            self.behind.copy_within(1.., 0);
+            self.behind[BEHIND_MAX - 1] = DesktopApp::None;
+            self.app = next;
+        }
     }
 
     fn set_overlay(&mut self, target: Overlay) {
@@ -1944,6 +2087,7 @@ impl DesktopState {
     /// only the one being opened is on screen.
     fn close_popups(&mut self) {
         self.close_search();
+        self.close_aero();
         if self.notif_open {
             self.toggle_notify_center();
         }
@@ -1991,6 +2135,7 @@ impl DesktopState {
     /// Whether something on screen is waiting for typed text.
     fn text_input_active(&self) -> bool {
         self.search_open
+            || self.aero_open
             || (self.app == DesktopApp::Browser && self.url_active)
             || (self.app == DesktopApp::Store
                 && self.overlay == Overlay::None
@@ -2005,6 +2150,8 @@ impl DesktopState {
                 && self.settings_page == 0
                 && self.wifi_choice.is_some())
             || (self.app == DesktopApp::Notes && self.notes_mode != NotesMode::List)
+            || (self.screen == Screen::Desktop && icons::get().renaming.is_some())
+            || (self.app == DesktopApp::Photos && self.photo_renaming)
             || matches!(
                 self.screen,
                 Screen::Keyboard
@@ -2111,6 +2258,12 @@ impl DesktopState {
         {
             return action;
         }
+        if self.screen == Screen::Desktop
+            && self.overlay == Overlay::None
+            && let Some(action) = self.photos_key(key)
+        {
+            return action;
+        }
         if self.overlay == Overlay::Apps
             && !self.ctx_open
             && let DesktopKey::Character(ch) = key
@@ -2164,10 +2317,17 @@ impl DesktopState {
             return action;
         }
         if self.screen == Screen::Desktop {
+            let now = crate::time::monotonic_nanoseconds();
+            if let Some(action) = self.permission_key(key, now) {
+                return action;
+            }
             if self.usb_confirm.is_some() {
                 return self.usb_confirm_key(key);
             }
             if let Some(action) = self.backgrounds_key(key) {
+                return action;
+            }
+            if let Some(action) = self.aero_key(key) {
                 return action;
             }
             if let Some(action) = self.search_key(key) {
@@ -2765,6 +2925,10 @@ impl DesktopState {
             return action;
         }
         if self.screen == Screen::Desktop {
+            let now = crate::time::monotonic_nanoseconds();
+            if let Some(action) = self.permission_click(point, now) {
+                return action;
+            }
             if self.usb_confirm.is_some() {
                 return self.usb_confirm_click(point);
             }
@@ -2772,6 +2936,9 @@ impl DesktopState {
                 return action;
             }
             if let Some(action) = self.switcher_click(point) {
+                return action;
+            }
+            if let Some(action) = self.aero_click(point) {
                 return action;
             }
             if let Some(action) = self.search_click(point) {
@@ -2809,10 +2976,31 @@ impl DesktopState {
             }
             return self.setup_click(point);
         }
+        if self.overlay == Overlay::None {
+            let in_front =
+                self.app != DesktopApp::None && window_base_rect(self.app).contains(point);
+            if !in_front
+                && let Some(app) =
+                    self.behind.iter().copied().find(|app| {
+                        *app != DesktopApp::None && window_base_rect(*app).contains(point)
+                    })
+            {
+                self.focus_window(app);
+                self.start_window_drag(point);
+                return DesktopAction::Redraw;
+            }
+            if in_front && self.start_window_drag(point) {
+                return DesktopAction::Redraw;
+            }
+        }
         // Items on the desktop itself, where no window covers it.
         if self.overlay == Overlay::None
             && point.y < 350
             && !(self.app != DesktopApp::None && window_base_rect(self.app).contains(point))
+            && !self
+                .behind
+                .iter()
+                .any(|app| *app != DesktopApp::None && window_base_rect(*app).contains(point))
             && let Some(action) = self.desk_click(point)
         {
             return action;
@@ -2838,12 +3026,18 @@ impl DesktopState {
             if minimize.contains(point) {
                 // Minimize hides the window; its state is kept for next time.
                 self.set_app(DesktopApp::None);
+                self.promote_behind();
                 return DesktopAction::Redraw;
             }
             if maximize.contains(point) {
                 self.toggle_maximize();
                 return DesktopAction::Redraw;
             }
+        }
+        if self.overlay == Overlay::None
+            && let Some(action) = self.photos_click(point)
+        {
+            return action;
         }
         if self.app == DesktopApp::Settings
             && self.overlay == Overlay::None
@@ -4169,6 +4363,10 @@ impl DesktopState {
         self.clip_open = false;
         self.switcher_open = false;
         self.set_overlay(Overlay::None);
+        self.permission = None;
+        self.aero_may_search = false;
+        self.aero_may_look = false;
+        self.aero_look_at_ns = 0;
         crate::clipboard::get().clear();
         // Linux's copy of it too.
         crate::svm::linux_clipboard_set(b"");
@@ -4293,6 +4491,7 @@ impl DesktopState {
             self.save_account();
         }
         if matches_duress && !matches_password {
+            self.behind = [DesktopApp::None; BEHIND_MAX];
             for line in self.terminal_lines.iter_mut() {
                 crate::auth::wipe(line);
             }
@@ -4582,6 +4781,11 @@ fn terminal_submit(state: &mut DesktopState, shell: &mut shell::Shell<'_>) -> sh
 
     if linuxsh::claims(state, command.as_str()) {
         linuxsh::submit(state, command.as_str());
+        return shell::Control::None;
+    }
+    // As in any terminal, `exit` closes it.
+    if command.as_str().trim() == "exit" {
+        state.app_close();
         return shell::Control::None;
     }
     if command.as_str().trim() == "duress" {
@@ -5256,10 +5460,33 @@ pub fn render_self_test(real_frame: &mut FrameBuffer, fonts: &FontCatalog) -> De
         panels::draw_clipboard_panel(&mut painter, layout, ui_font, &ui_state, now);
         panels::draw_hud(&mut painter, layout, &ui_state, now);
         search::draw_search(&mut painter, layout, ui_font, &ui_state, now);
+        ui_state.aero_open = true;
+        ui_state.aero_at_ns = now.saturating_sub(2_000_000_000);
+        ui_state.aero_len = 3;
+        ui_state.aero_input[..3].copy_from_slice(b"Hi?");
+        ui_state.aero_ask();
+        ui_state.aero_asked_ns = now.saturating_sub(1_900_000_000);
+        ui_state.aero_text_ns = ui_state.aero_asked_ns;
+        ui_state.aero_tick(now);
+        ui_state.aero_born = [ui_state.aero_asked_ns; aero::AERO_WORDS_MAX];
+        aero::draw_aero(&mut painter, layout, ui_font, &ui_state, now);
+        #[cfg(feature = "boot-test")]
+        let asks = permission::self_test(&mut ui_state);
+        #[cfg(not(feature = "boot-test"))]
+        let asks = true;
+        ui_state.ask_permission(
+            permission::Asker::App(1),
+            format_args!("Files is asking for microphone permission"),
+            format_args!("A detail long enough to need a second line on the card it is drawn on."),
+            permission::Allowed::Power(shellui::PowerAction::Sleep),
+        );
+        permission::draw_permission(&mut painter, layout, ui_font, &ui_state, now);
         crate::notify::clear();
-        power
+        power && asks
     };
     draw_cursor_at(frame, 40, 40);
+    #[cfg(feature = "boot-test")]
+    let _ = crate::aero_look::self_test(frame);
     let wallpaper = wallpaper_valid();
     let dock = dock && controls;
     let app_switcher = apps;
@@ -5331,7 +5558,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
     ));
     let _ = present_desktop_mode(frame, fonts, &state, true);
     cursor.paint(frame, cursor_target(frame));
-    crate::virtio_gpu::publish(frame);
+    crate::scheduler::outside_kernel(|| crate::virtio_gpu::publish(frame));
     serial::line(
         "AEROS_DESKTOP_RUNTIME active=true keyboard_navigation=true terminal_hotkey=t atomic_present=true session=setup->login->desktop pointer=true",
     );
@@ -5339,11 +5566,13 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
     arch::apic::start_timer(MOTION_TICK_HZ);
     let mut minute = crate::rtc::unix_seconds() / 60;
     let mut pointer_generation = crate::mouse::state().generation;
+    let mut last_pass_ns = 0u64;
     let mut pointer_down = false;
     let mut right_was_down = false;
     let mut idle_ticks: u32 = 0;
     let mut settle_repaints: u32 = 12;
     let mut motion_animating = false;
+    let mut aero_frame_ns = 0u64;
     let mut last_ambient_ns = 0u64;
     let mut last_pointer_event_ns = 0u64;
     let mut last_paint_cost_ns = 0u64;
@@ -5375,6 +5604,10 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
     let mut touch_moved = false;
     let mut last_input_ns = crate::time::monotonic_nanoseconds();
     let mut splash_was_active = true;
+    let mut turn_started_ns = crate::time::monotonic_nanoseconds();
+    let mut logged_view = ("", "", "", false);
+    let mut logged_at_ns = 0u64;
+    let (mut frames_since_log, mut worst_since_log_ns) = (0u32, 0u64);
     let mut screen_time_last_ns = crate::time::monotonic_nanoseconds();
     loop {
         let mut redraw = false;
@@ -5395,7 +5628,13 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             let now = crate::time::monotonic_nanoseconds();
             state.motion_until_ns = state.motion_until_ns.max(now + 200_000_000);
         }
-        crate::scheduler::relax_kernel();
+        // Programs get a share of the kernel for what the last frame took.
+        let turn_ns = crate::time::monotonic_nanoseconds().saturating_sub(turn_started_ns);
+        crate::scheduler::share_kernel(
+            (turn_ns / 2).clamp(SHARE_MIN_NS, SHARE_MAX_NS),
+            SHARE_QUIET_NS,
+        );
+        turn_started_ns = crate::time::monotonic_nanoseconds();
         crate::acpi_events::poll();
         if crate::acpi_events::take_power_button()
             && state.power_action == shellui::PowerAction::None
@@ -5445,6 +5684,10 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             state.screenshot_at_ns = 0;
             save_screenshot(frame);
         }
+        if state.aero_look_at_ns != 0 {
+            state.aero_look(frame);
+            redraw = true;
+        }
         while let Some(scancode) = keyboard::pop_scancode() {
             // Keys typed ahead of the boot splash still count on the lock and
             // sign-in screens (a password typed as soon as the machine starts).
@@ -5493,8 +5736,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                     continue;
                 }
                 // Alt+F4 closes the window in front, as on other systems.
-                if !was_extended && code == 0x3e && alt_down && state.app != DesktopApp::None {
-                    state.app_close();
+                if !was_extended && code == 0x3e && alt_down && state.close_front() {
                     redraw = true;
                     continue;
                 }
@@ -5685,6 +5927,8 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             // every scancode byte goes to its emulated PS/2 controller
             // untouched, except F10, which is the way back to AerOS.
             if state.screen == Screen::Desktop
+                && !state.aero_open
+                && state.permission.is_none()
                 && crate::svm::linux_ready()
                 && (state.app == DesktopApp::Linux
                     || (state.seamless.enabled && state.seamless.focus != 0))
@@ -5709,6 +5953,8 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             if state.seamless.enabled
                 && state.screen == Screen::Desktop
                 && state.overlay == Overlay::None
+                && state.app == DesktopApp::None
+                && icons::get().renaming.is_none()
                 && scancode == 0x25
             {
                 state.seamless.enabled = false;
@@ -6174,6 +6420,14 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             }
         }
         crate::virtio_input::poll();
+        {
+            let pass_start = lag::now();
+            lag::report(state.seamless.enabled && crate::svm::linux_ready());
+            if last_pass_ns != 0 {
+                lag::note(lag::PASS, pass_start.saturating_sub(last_pass_ns));
+            }
+            last_pass_ns = pass_start;
+        }
         let pointer = crate::mouse::state();
         let now_pointer_ns = crate::time::monotonic_nanoseconds();
         let pointer_moved = pointer.generation != pointer_generation;
@@ -6223,7 +6477,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         // A full-screen Linux window (a film, a game on a controller) holds
         // the idle lock off for up to two hours; the lid and the menu still lock.
         let watching = state.seamless.enabled
-            && state.seamless.fullscreen() != 0
+            && state.seamless.covering() != 0
             && now_ns.saturating_sub(last_input_ns) < 2 * 3600 * 1_000_000_000;
         if state.screen == Screen::Desktop
             && !watching
@@ -6273,10 +6527,13 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         }
         let mut seam_consumed = false;
         let mut seam_over = false;
+        let mut seam_on_window = false;
+        let pointer_start = lag::now();
         if state.seamless.enabled {
             let outcome = seamless_pointer(frame, &mut state, &pointer, press_edge, &mut guest_ptr);
             seam_consumed = outcome.consumed;
             seam_over = outcome.over;
+            seam_on_window = outcome.on_window || outcome.over || outcome.consumed;
             redraw |= outcome.redraw;
         }
         // Every press since the last frame, so a tap that came and went
@@ -6350,6 +6607,11 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             redraw |= track_press(pointer.left);
         }
         pointer_down = pointer.left;
+        if state.window_drag.is_some() {
+            let layout = Layout::new(frame);
+            let logical = layout.to_logical(Point::new(pointer.x, pointer.y));
+            redraw |= state.drag_window(logical, pointer.left);
+        }
         if icons::get().dragging() {
             if pointer.left {
                 let layout = Layout::new(frame);
@@ -6362,11 +6624,19 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         }
         let over_linux =
             seam_over || forward_pointer_to_linux(frame, &state, &pointer, &mut guest_ptr);
+        lag::since(lag::POINTER, pointer_start);
         // Scroll wheel: only when it is over guest content, else discard it so
         // stale motion doesn't fire later.
+        state.aero_tick(crate::time::monotonic_nanoseconds());
+        state.mic_tick(crate::time::monotonic_nanoseconds());
         let wheel = crate::mouse::take_wheel();
-        if wheel != 0 && over_linux {
-            crate::svm::linux_mouse_wheel(pointer_buttons(&pointer), wheel);
+        if wheel != 0 && state.aero_scroll(wheel) {
+            redraw = true;
+        } else if wheel != 0 && over_linux {
+            let buttons = pointer_buttons(&pointer);
+            if !crate::svm::linux_tablet_feed(guest_ptr.pos, guest_ptr.screen, buttons, wheel) {
+                crate::svm::linux_mouse_wheel(buttons, wheel);
+            }
         } else if wheel != 0
             && state.app == DesktopApp::Terminal
             && state.overlay == Overlay::None
@@ -6380,15 +6650,20 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             crate::web::get().scroll_by(wheel * 3, BROWSER_VISIBLE_LINES);
             redraw = true;
         }
-        if over_linux != guest_ptr.over {
+        // Linux apps' own windows keep AerOS's cursor (their pixels carry
+        // none); only the whole Linux desktop window shows Linux's.
+        let linux_cursor = over_linux && !state.seamless.enabled;
+        if linux_cursor != cursor.hidden {
             cursor.erase(frame);
-            cursor.hidden = over_linux;
-            hw_cursor_visible(!over_linux);
-            if !over_linux {
+            cursor.hidden = linux_cursor;
+            hw_cursor_visible(!linux_cursor);
+            if !linux_cursor {
                 cursor.paint(frame, cursor_target(frame));
             }
-            guest_ptr.over = over_linux;
         }
+        // Whether the guest's pointer is in step with ours (not whose cursor
+        // shows): while it is, moves are sent as they are, without a resync.
+        guest_ptr.over = over_linux;
         {
             let now = crate::time::monotonic_nanoseconds();
             let generation = crate::notify::generation();
@@ -6455,6 +6730,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 && !state.clip_open
                 && !state.menu_open
                 && !state.parcel_open
+                && !seam_on_window
             {
                 let layout = Layout::new(frame);
                 let logical = layout.to_logical(Point::new(pointer.x, pointer.y));
@@ -6514,7 +6790,9 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         crate::i2c_touch::poll();
         #[cfg(feature = "linux-drivers")]
         {
+            let poll_start = lag::now();
             crate::linux::poll();
+            lag::since(lag::POLL, poll_start);
             if let Some(info) = crate::linux::take_display(frame.info()) {
                 // SAFETY: the driver's framebuffer, mapped and at least this big.
                 unsafe { frame.retarget(info) };
@@ -6546,6 +6824,13 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         };
         if motion_animating_now || motion_animating {
             redraw = true;
+        }
+        {
+            let now = crate::time::monotonic_nanoseconds();
+            if state.aero_visible(now) && now.saturating_sub(aero_frame_ns) >= aero::FRAME_NS {
+                aero_frame_ns = now;
+                redraw = true;
+            }
         }
         motion_animating = motion_animating_now;
         if crate::mouse::ready() && live_wallpaper_tick(frame, &mut state) {
@@ -6633,34 +6918,51 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             // a full `width*height*4` copy plus a device round trip on every
             // mouse-move would be the same "per-frame cost" trap the dock
             // animation work earlier already had to design around.
-            crate::virtio_gpu::publish(frame);
-            let gpu = crate::virtio_gpu::frost_stats();
-            serial::format(format_args!(
-                "AEROS_DESKTOP_REDRAW overlay={} window={} verified={} app={} screen={} cost_us={} gpu_calls={} gpu_px={} gpu_up={} gpu_to={} gpu_draw={} gpu_from={} gpu_down={} wall_us={} win_us={} panel_us={} dock_us={} frost_us={:?}\n",
-                state.overlay.name(),
-                state.app != DesktopApp::None,
-                verified,
-                state.app.name(),
+            crate::scheduler::outside_kernel(|| crate::virtio_gpu::publish(frame));
+            frames_since_log += 1;
+            worst_since_log_ns = worst_since_log_ns.max(last_paint_cost_ns);
+            // What is shown changed, or two seconds passed: a line per frame
+            // left no room in DESKTOP.LOG for anything else.
+            let shown = (
                 state.screen.name(),
-                last_paint_cost_ns / 1000,
-                gpu[0],
-                gpu[1],
-                gpu[2],
-                gpu[3],
-                gpu[4],
-                gpu[5],
-                gpu[6],
-                prof_take(PROF_WALLPAPER),
-                prof_take(PROF_WINDOW),
-                prof_take(PROF_PANELS),
-                prof_take(PROF_DOCK),
-                crate::aerui::frost_profile_take()
-            ));
+                state.app.name(),
+                state.overlay.name(),
+                verified,
+            );
+            if shown != logged_view || paint_start.saturating_sub(logged_at_ns) >= 2_000_000_000 {
+                logged_view = shown;
+                logged_at_ns = paint_start;
+                let gpu = crate::virtio_gpu::frost_stats();
+                serial::format(format_args!(
+                    "AEROS_DESKTOP_REDRAW overlay={} window={} verified={} app={} screen={} cost_us={} gpu_calls={} gpu_px={} gpu_up={} gpu_to={} gpu_draw={} gpu_from={} gpu_down={} wall_us={} win_us={} panel_us={} dock_us={} frost_us={:?} frames={} worst_us={}\n",
+                    state.overlay.name(),
+                    state.app != DesktopApp::None,
+                    verified,
+                    state.app.name(),
+                    state.screen.name(),
+                    last_paint_cost_ns / 1000,
+                    gpu[0],
+                    gpu[1],
+                    gpu[2],
+                    gpu[3],
+                    gpu[4],
+                    gpu[5],
+                    gpu[6],
+                    prof_take(PROF_WALLPAPER),
+                    prof_take(PROF_WINDOW),
+                    prof_take(PROF_PANELS),
+                    prof_take(PROF_DOCK),
+                    crate::aerui::frost_profile_take(),
+                    frames_since_log,
+                    worst_since_log_ns / 1000
+                ));
+                (frames_since_log, worst_since_log_ns) = (0, 0);
+            }
         } else if pointer_moved {
             cursor.erase(frame);
             cursor.paint(frame, cursor_target(frame));
             if !crate::virtio_gpu::cursor_active() {
-                crate::virtio_gpu::publish(frame);
+                crate::scheduler::outside_kernel(|| crate::virtio_gpu::publish(frame));
             }
         }
         if settle_repaints > 0 {
@@ -6671,7 +6973,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 let _ = present_desktop_mode(frame, fonts, &state, true);
                 cursor.erase(frame);
                 cursor.paint(frame, cursor_target(frame));
-                crate::virtio_gpu::publish(frame);
+                crate::scheduler::outside_kernel(|| crate::virtio_gpu::publish(frame));
             }
         }
         if state.browser_pending {
@@ -6797,10 +7099,14 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             } else {
                 66_000_000
             };
-            if !animating
+            let fast_start = lag::now();
+            let fast = !animating
                 && now_ns.saturating_sub(linux_last_paint_ns) >= 8_000_000
-                && seamless_fast_present(frame, &state, now_ns, &mut seam_frames)
-            {
+                && seamless_fast_present(frame, &state, now_ns, &mut seam_frames);
+            if fast {
+                lag::since(lag::FAST, fast_start);
+            }
+            if fast {
                 linux_last_paint_ns = now_ns;
                 cursor.erase(frame);
                 cursor.paint(frame, cursor_target(frame));
@@ -6834,7 +7140,9 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             // A guest that used its whole slice is busy: go straight back
             // to it. One that idled in HLT gets to sleep until the next tick.
             if tsc().wrapping_sub(started) < LINUX_SLICE_TSC / 2 {
+                let halt_start = lag::now();
                 arch::wait_for_interrupt();
+                lag::since(lag::HALT, halt_start);
             }
         } else {
             arch::wait_for_interrupt();
@@ -6898,6 +7206,8 @@ struct GuestPointer {
     buttons: u8,
     epoch: u32,
     over: bool,
+    /// The guest screen the position is on (for the tablet's scale).
+    screen: (i32, i32),
 }
 
 impl GuestPointer {
@@ -6907,6 +7217,7 @@ impl GuestPointer {
             buttons: 0,
             epoch: 0,
             over: false,
+            screen: (0, 0),
         }
     }
 }
@@ -6917,7 +7228,9 @@ fn pointer_buttons(pointer: &crate::mouse::MouseState) -> u8 {
 
 fn release_guest_buttons(guest: &mut GuestPointer) {
     if guest.over && guest.buttons != 0 {
-        crate::svm::linux_mouse_feed(0, 0, 0);
+        if !crate::svm::linux_tablet_feed(guest.pos, guest.screen, 0, 0) {
+            crate::svm::linux_mouse_feed(0, 0, 0);
+        }
         guest.buttons = 0;
     }
 }
@@ -6941,14 +7254,23 @@ fn send_guest_pointer(
     if target == guest.pos && buttons == guest.buttons {
         return;
     }
+    guest.screen = screen;
+    // The guest's tablet takes exact positions: no resync, no stretching.
+    if crate::svm::linux_tablet_feed(target, screen, buttons, 0) {
+        guest.pos = target;
+        guest.buttons = buttons;
+        return;
+    }
     static LAST_EVENT_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     let now = crate::time::monotonic_nanoseconds();
     let idle = now.saturating_sub(LAST_EVENT_NS.swap(now, core::sync::atomic::Ordering::Relaxed))
         > 400_000_000;
     let epoch = crate::svm::linux_mouse_epoch();
-    let resync = !guest.over || idle || epoch != guest.epoch;
-    guest.epoch = epoch;
     let held = guest.buttons;
+    // Never while a button is down in the guest: the trip to the corner
+    // would drag whatever was pressed (a link) along.
+    let resync = held == 0 && (!guest.over || idle || epoch != guest.epoch);
+    guest.epoch = epoch;
     if resync {
         // Moves happen with the previous button state, the new state is
         // applied at the destination, so a click never lands in the corner.
@@ -6999,6 +7321,7 @@ fn forward_pointer_to_linux(
     let active = state.app == DesktopApp::Linux
         && state.screen == Screen::Desktop
         && state.overlay == Overlay::None
+        && state.permission.is_none()
         && crate::svm::linux_ready();
     let geometry = if active {
         crate::svm::linux_framebuffer()
@@ -7045,13 +7368,20 @@ const SEAM_SLOTS: usize = 16;
 #[derive(Clone, Copy)]
 struct SeamSlot {
     id: u32,
-    /// Filling the screen (dock and corners hidden); `restore` is the guest
-    /// size it had before.
+    /// Out of its frame: maximized (above the dock) or full screen;
+    /// `restore` is the guest size it had before.
     max: bool,
+    /// Maximized with its button: fills the screen above the dock.
+    manual: bool,
     restore: (u32, u32),
     /// Top-left of the AerOS frame, in logical desktop coordinates.
     x: i32,
     y: i32,
+    /// The app itself went full screen (it covers the whole guest screen):
+    /// shown over everything, dock included; undone when it stops.
+    auto_max: bool,
+    /// The guest size it last had while not covering the screen.
+    seen: (u32, u32),
 }
 
 /// Host-side bookkeeping for the guest's windows: where each AerOS frame
@@ -7079,6 +7409,15 @@ struct Seamless {
     minimized: [u32; SEAM_SLOTS],
     /// The window shown picture-in-picture (small, above everything).
     pip: u32,
+    /// A press that began in a window's content: the window, where it sat on
+    /// the guest screen and where its frame was (physical), and the guest
+    /// pointer's offset from the host's, all fixed at the press. If the app
+    /// moves itself meanwhile (dragged by its own title bar), the frame
+    /// follows; on release the app goes back to its place on the guest screen.
+    held: u32,
+    held_guest: (i32, i32),
+    held_chrome: (i32, i32),
+    held_offset: (i32, i32),
 }
 
 const SEAM_CONTROLS_DELAY_NS: u64 = 500_000_000;
@@ -7090,9 +7429,12 @@ impl Seamless {
             slots: [SeamSlot {
                 id: 0,
                 max: false,
+                manual: false,
                 restore: (0, 0),
                 x: 0,
                 y: 0,
+                auto_max: false,
+                seen: (0, 0),
             }; SEAM_SLOTS],
             hover: 0,
             hover_since: 0,
@@ -7105,6 +7447,10 @@ impl Seamless {
             resize: 0,
             resize_from: (0, 0, 0, 0),
             resize_sent: (0, 0, 0),
+            held: 0,
+            held_guest: (0, 0),
+            held_chrome: (0, 0),
+            held_offset: (0, 0),
         }
     }
 
@@ -7156,8 +7502,17 @@ impl Seamless {
         }
     }
 
-    /// The maximized window, if any (it hides the dock and the corners).
+    /// The full-screen window, if any (it hides the dock too).
     fn fullscreen(&self) -> u32 {
+        self.slots
+            .iter()
+            .find(|slot| slot.id != 0 && slot.auto_max && !self.is_minimized(slot.id))
+            .map_or(0, |slot| slot.id)
+    }
+
+    /// A maximized or full-screen window, if any: the desktop is covered, so
+    /// its icons and the corner controls are hidden.
+    fn covering(&self) -> u32 {
         self.slots
             .iter()
             .find(|slot| slot.id != 0 && slot.max && !self.is_minimized(slot.id))
@@ -7190,6 +7545,9 @@ impl Seamless {
                 if self.resize == id {
                     self.resize = 0;
                 }
+                if self.held == id {
+                    self.held = 0;
+                }
                 self.slots[index].id = 0;
                 self.restore_window(id);
                 if self.pip == id {
@@ -7199,6 +7557,32 @@ impl Seamless {
                     self.hover = 0;
                 }
                 changed = true;
+            }
+        }
+        // An app that went fullscreen covers the whole guest screen: show it
+        // full screen here too, and back in its frame once it stops.
+        for window in live {
+            let covers = window.x <= 0
+                && window.y <= 0
+                && window.width >= windows.screen_width
+                && window.height >= windows.screen_height;
+            let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == window.id) else {
+                continue;
+            };
+            if covers && !slot.auto_max {
+                if !slot.max {
+                    slot.restore = slot.seen;
+                }
+                slot.max = true;
+                slot.auto_max = true;
+                changed = true;
+            } else if !covers && slot.auto_max {
+                slot.auto_max = false;
+                slot.max = slot.manual;
+                changed = true;
+            }
+            if !covers {
+                slot.seen = (window.width, window.height);
             }
         }
         for window in live {
@@ -7215,9 +7599,12 @@ impl Seamless {
                 *free = SeamSlot {
                     id: window.id,
                     max: false,
+                    manual: false,
                     restore: (0, 0),
                     x: origin.x,
                     y: origin.y,
+                    auto_max: false,
+                    seen: (window.width, window.height),
                 };
                 self.raise(window.id);
                 // The keyboard goes to a new window only when the user just
@@ -7268,16 +7655,27 @@ struct SeamGeometry {
 
 /// Physical-pixel layout of one guest window's AerOS frame. The content area
 /// is the guest window's own size, 1:1, so text stays sharp.
+/// The whole screen (`full`) or, for a maximized window, the part above
+/// the dock.
+fn seam_max_rect(layout: Layout, full: bool) -> Rect {
+    let screen = Rect::new(
+        0,
+        0,
+        layout.scale.logical(DESIGN_WIDTH) + 2 * layout.offset.x,
+        layout.scale.logical(DESIGN_HEIGHT) + 2 * layout.offset.y,
+    );
+    if full {
+        return screen;
+    }
+    let dock_top = layout.rect(DOCK_RECT).y - layout.scale.logical(4);
+    Rect::new(0, 0, screen.width, dock_top.clamp(1, screen.height))
+}
+
 fn seam_geometry(layout: Layout, slot: SeamSlot, window: &crate::svm::GuestWindow) -> SeamGeometry {
     let (width, height) = (window.width as i32, window.height as i32);
     let (chrome, content) = if slot.max {
-        let screen = Rect::new(
-            0,
-            0,
-            layout.scale.logical(DESIGN_WIDTH) + 2 * layout.offset.x,
-            layout.scale.logical(DESIGN_HEIGHT) + 2 * layout.offset.y,
-        );
-        (screen, screen)
+        let area = seam_max_rect(layout, slot.auto_max || !slot.manual);
+        (area, area)
     } else {
         let margin = layout.scale.logical(6);
         let origin = layout.point(Point::new(slot.x, slot.y));
@@ -7289,27 +7687,16 @@ fn seam_geometry(layout: Layout, slot: SeamSlot, window: &crate::svm::GuestWindo
     let size = layout.scale.logical(12);
     let gap = layout.scale.logical(5);
     let top = content.y + layout.scale.logical(5);
-    let right = content.right() - layout.scale.logical(8);
-    let button = |index: i32| {
-        Rect::new(
-            right - (3 - index) * size - (2 - index) * gap,
-            top,
-            size,
-            size,
-        )
-    };
+    // Top left, clear of the rounded corner: minimize, maximize, close.
+    let left = content.x + layout.scale.logical(14);
+    let button = |index: i32| Rect::new(left + index * (size + gap), top, size, size);
     let zone_width = layout.scale.logical(88);
     let corner = layout.scale.logical(18);
     SeamGeometry {
         chrome,
         content,
         buttons: [button(0), button(1), button(2)],
-        controls: Rect::new(
-            content.right() - zone_width,
-            content.y,
-            zone_width,
-            layout.scale.logical(22),
-        ),
+        controls: Rect::new(content.x, content.y, zone_width, layout.scale.logical(22)),
         grip: Rect::new(
             chrome.right() - corner,
             chrome.bottom() - corner,
@@ -7435,7 +7822,7 @@ fn draw_crosshair(frame: &mut FrameBuffer) {
 /// Super combinations (with Super held, a key just pressed). Returns whether
 /// the screen needs redrawing, or `None` when the key isn't a shortcut.
 ///   D desktop (hide the window)   E Files   I Settings   A quick settings
-///   N notifications   B browser   T terminal   S screenshot
+///   N notifications   B browser   T terminal   S screenshot   C Aero
 /// (Super+Up / Super+Down maximize and minimize: see the extended keys.)
 fn super_shortcut(state: &mut DesktopState, code: u8) -> Option<bool> {
     let open = |state: &mut DesktopState, app: DesktopApp| {
@@ -7469,6 +7856,10 @@ fn super_shortcut(state: &mut DesktopState, code: u8) -> Option<bool> {
             state.toggle_notify_center();
             true
         }
+        0x2e => {
+            state.toggle_aero();
+            true
+        }
         0x1f => {
             state.screenshot_at_ns = crate::time::monotonic_nanoseconds() + 150_000_000;
             false
@@ -7496,6 +7887,8 @@ fn super_shortcut(state: &mut DesktopState, code: u8) -> Option<bool> {
 /// Whether keystrokes currently go to a Linux guest window.
 fn guest_has_keyboard(state: &DesktopState) -> bool {
     state.screen == Screen::Desktop
+        && !state.aero_open
+        && state.permission.is_none()
         && crate::svm::linux_ready()
         && (state.app == DesktopApp::Linux || (state.seamless.enabled && state.seamless.focus != 0))
 }
@@ -7870,12 +8263,7 @@ fn draw_loading(
     );
 }
 
-fn draw_seamless(
-    painter: &mut Painter<'_>,
-    layout: Layout,
-    ui_font: RasterFont,
-    state: &DesktopState,
-) {
+fn draw_seamless(painter: &mut Painter<'_>, layout: Layout, state: &DesktopState) {
     let seam = &state.seamless;
     let Some(windows) = crate::svm::linux_windows() else {
         return; // the loading overlay covers this (see `loading_overlay`)
@@ -7935,7 +8323,13 @@ fn draw_seamless(
                 .min(screen_height as i32 - crop_y)
                 .max(0);
             if crop_w > 0 && crop_h > 0 {
-                let dest = Rect::new(geometry.content.x, geometry.content.y, crop_w, crop_h);
+                // A maximized (fullscreen) app is stretched over its whole
+                // frame, like the surface path above, not drawn at 1:1.
+                let dest = if slot.max {
+                    geometry.content
+                } else {
+                    Rect::new(geometry.content.x, geometry.content.y, crop_w, crop_h)
+                };
                 // SAFETY: the crop is clamped to the guest screen, whose
                 // pixels the hypervisor guarantees for FB_PITCH * FB_HEIGHT.
                 unsafe {
@@ -7948,6 +8342,14 @@ fn draw_seamless(
                     );
                 }
             }
+        }
+        if !slot.max {
+            // The app's own picture gets corners that follow the frame's.
+            painter.cover_corners(
+                geometry.content,
+                layout.radii(CornerRadii::all(14)),
+                Rgba::opaque(217, 217, 217),
+            );
         }
     }
     let now = crate::time::monotonic_nanoseconds();
@@ -7967,17 +8369,6 @@ fn draw_seamless(
                 let pointer = crate::mouse::state();
                 Point::new(pointer.x, pointer.y)
             },
-        );
-    }
-    if seam.focus == 0 && seam.fullscreen() == 0 {
-        text(
-            painter,
-            layout,
-            ui_font,
-            Point::new(60, 4),
-            "Linux apps    X terminal    N NetSurf    F Firefox    K back    Super+V clipboard    click a window to type",
-            11,
-            Color::rgb(240, 244, 248),
         );
     }
 }
@@ -8095,6 +8486,8 @@ struct SeamOutcome {
     consumed: bool,
     /// The pointer is over guest window content (the host cursor steps aside).
     over: bool,
+    /// The pointer is over any part of a guest window, frame included.
+    on_window: bool,
     redraw: bool,
 }
 
@@ -8110,10 +8503,12 @@ fn seamless_pointer(
     let mut outcome = SeamOutcome {
         consumed: false,
         over: false,
+        on_window: false,
         redraw: false,
     };
     let active = state.screen == Screen::Desktop
         && state.overlay == Overlay::None
+        && state.permission.is_none()
         && crate::svm::linux_ready();
     let windows = if active {
         crate::svm::linux_windows()
@@ -8190,7 +8585,62 @@ fn seamless_pointer(
             }
         }
     }
+    if state.seamless.held != 0 {
+        let id = state.seamless.held;
+        let window = windows.windows[..windows.count]
+            .iter()
+            .find(|window| window.id == id)
+            .copied();
+        match window {
+            Some(window) if pointer.left => {
+                let seam = &mut state.seamless;
+                let (start_x, start_y) = seam.held_guest;
+                let chrome = Point::new(
+                    seam.held_chrome.0 + (window.x - start_x),
+                    seam.held_chrome.1 + (window.y - start_y),
+                );
+                let origin = layout.to_logical(chrome);
+                if let Some(slot) = seam
+                    .slots
+                    .iter_mut()
+                    .find(|slot| slot.id == id && !slot.max)
+                    && (slot.x, slot.y) != (origin.x, origin.y.max(0))
+                {
+                    slot.x = origin.x;
+                    slot.y = origin.y.max(0);
+                    outcome.redraw = true;
+                }
+                let (screen_w, screen_h) =
+                    (windows.screen_width as i32, windows.screen_height as i32);
+                let target = (
+                    (point.x + seam.held_offset.0).clamp(0, screen_w - 1),
+                    (point.y + seam.held_offset.1).clamp(0, screen_h - 1),
+                );
+                send_guest_pointer(
+                    guest,
+                    target,
+                    pointer_buttons(pointer),
+                    (screen_w, screen_h),
+                    (point.x, point.y),
+                );
+                outcome.consumed = true;
+                outcome.over = true;
+                return outcome;
+            }
+            Some(window) => {
+                let (start_x, start_y) = state.seamless.held_guest;
+                if (window.x, window.y) != (start_x, start_y)
+                    && let (Ok(x), Ok(y)) = (u32::try_from(start_x), u32::try_from(start_y))
+                {
+                    crate::svm::linux_command(4, [id, x, y, 0], b"");
+                }
+                state.seamless.held = 0;
+            }
+            None => state.seamless.held = 0,
+        }
+    }
     let hit = seam_hit(layout, &state.seamless, &windows, point);
+    outcome.on_window = hit.is_some();
     let now = crate::time::monotonic_nanoseconds();
     let zone = match hit {
         Some(
@@ -8257,15 +8707,26 @@ fn seamless_pointer(
                         .iter()
                         .find(|window| window.id == id),
                 ) {
+                    slot.auto_max = false;
                     if slot.max {
                         slot.max = false;
+                        slot.manual = false;
                         let (width, height) = slot.restore;
                         crate::svm::linux_command(5, [id, width.max(120), height.max(80), 0], b"");
                     } else {
+                        // Above the dock: the guest window gets that area's
+                        // shape, so it isn't stretched.
                         slot.max = true;
+                        slot.manual = true;
                         slot.restore = (window.width, window.height);
+                        let full = seam_max_rect(layout, true);
+                        let area = seam_max_rect(layout, false);
+                        let height = (screen.1 as u64 * area.height as u64
+                            / full.height.max(1) as u64)
+                            .clamp(80, screen.1.saturating_sub(1).max(80) as u64)
+                            as u32;
                         crate::svm::linux_command(4, [id, 0, 0, 0], b"");
-                        crate::svm::linux_command(5, [id, screen.0, screen.1, 0], b"");
+                        crate::svm::linux_command(5, [id, screen.0, height, 0], b"");
                     }
                 }
                 state.seamless.raise(id);
@@ -8295,6 +8756,20 @@ fn seamless_pointer(
             Some(SeamHit::Content(id)) => {
                 state.seamless.raise(id);
                 state.seamless.focus = id;
+                if let (Some(slot), Some(window)) = (
+                    state.seamless.slot(id),
+                    windows.windows[..windows.count]
+                        .iter()
+                        .find(|window| window.id == id),
+                ) {
+                    let geometry = seam_geometry(layout, slot, window);
+                    let seam = &mut state.seamless;
+                    seam.held = id;
+                    seam.held_guest = (window.x, window.y);
+                    seam.held_chrome = (geometry.chrome.x, geometry.chrome.y);
+                    seam.held_offset =
+                        (window.x - geometry.content.x, window.y - geometry.content.y);
+                }
                 outcome.consumed = true;
                 outcome.redraw = true;
             }
@@ -8408,6 +8883,7 @@ fn seamless_fast_present(
     let layout = Layout::new(frame);
     let screen = Rect::new(0, 0, frame.width() as i32, frame.height() as i32);
     let fullscreen = seam.fullscreen();
+    let covering = seam.covering();
     let hint = if seam.focus == 0 && fullscreen == 0 {
         layout.rect(Rect::new(0, 0, DESIGN_WIDTH, 20))
     } else {
@@ -8415,6 +8891,20 @@ fn seamless_fast_present(
     };
     let shell = if fullscreen != 0 {
         [Rect::new(0, 0, 0, 0); 4]
+    } else if covering != 0 {
+        // Maximized: only the dock shows, below the app.
+        let area = seam_max_rect(layout, false);
+        [
+            Rect::new(
+                0,
+                area.bottom(),
+                screen.width,
+                screen.height - area.bottom(),
+            ),
+            Rect::new(0, 0, 0, 0),
+            Rect::new(0, 0, 0, 0),
+            hint,
+        ]
     } else {
         [
             layout.rect(Rect::new(8, 350, 736, 108)),
@@ -8454,7 +8944,11 @@ fn seamless_fast_present(
         }
         let geometry = seam_geometry(layout, slot, window);
         if slot.max {
-            if seam.fullscreen() != id {
+            if covering != id
+                || shell
+                    .iter()
+                    .any(|area| area.intersect(geometry.content).is_some())
+            {
                 return false;
             }
             // Scaled to fill the screen: redrawn whole, through the same blit.
@@ -8519,7 +9013,7 @@ fn seamless_fast_present(
     let mut staging = unsafe { FrameBuffer::new(staging_info) };
     let shadow = &mut shadow_slice()[..required];
     #[cfg(feature = "linux-drivers")]
-    crate::linux::wait_vblank();
+    wait_vblank_moving();
     #[cfg(feature = "linux-drivers")]
     let on_gpu = GPU_FRAME.load(Ordering::Acquire) && !crate::framebuffer::software_dimming();
     #[cfg(not(feature = "linux-drivers"))]
@@ -8529,9 +9023,16 @@ fn seamless_fast_present(
     }
     for &(content, surface, sx, sy) in dirty.iter().flatten() {
         let full = Rect::new(content.x, content.y, content.width, content.height);
-        {
+        // In bands, moving the pointer between them: a whole maximized
+        // window is a long copy.
+        const BAND: i32 = 160;
+        let mut top = full.y;
+        while top < full.bottom() {
+            let band = Rect::new(full.x, top, full.width, BAND.min(full.bottom() - top));
+            top += BAND;
+            pump_cursor();
             let mut painter = Painter::new(&mut staging);
-            painter.set_clip(full);
+            painter.set_clip(band);
             // SAFETY: the offset and size stay inside the checked surface.
             unsafe {
                 if sx == usize::MAX {
@@ -8642,7 +9143,23 @@ fn linux_screen_signature(seamless: bool) -> u64 {
 }
 
 fn present_desktop(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &DesktopState) -> bool {
-    present_desktop_mode(frame, fonts, state, false)
+    let start = lag::now();
+    let drawn = present_desktop_mode(frame, fonts, state, false);
+    lag::since(lag::REDRAW, start);
+    drawn
+}
+
+/// Waits for the display's vblank with the pointer kept moving around it.
+#[cfg(feature = "linux-drivers")]
+fn wait_vblank_moving() {
+    pump_cursor();
+    let start = lag::now();
+    crate::linux::wait_vblank(|| {
+        pump_cursor();
+        crate::scheduler::lend_kernel(VBLANK_LOOK_NS);
+    });
+    lag::since(lag::VBLANK, start);
+    pump_cursor();
 }
 
 fn present_desktop_mode(
@@ -8676,9 +9193,7 @@ fn present_desktop_mode(
     }
     #[cfg(feature = "linux-drivers")]
     {
-        pump_cursor();
-        crate::linux::wait_vblank();
-        pump_cursor();
+        wait_vblank_moving();
         if gpu_present(&staging) {
             return true;
         }
@@ -9012,6 +9527,14 @@ fn pointer_light(
     }
 }
 
+/// Between two layers of a frame: programs waiting for the kernel get in. No
+/// lock may be held here, or one of them could wait for it for good.
+fn breathe() {
+    const BREATH_NS: u64 = 2_000_000;
+    const QUIET_NS: u64 = 200_000;
+    crate::scheduler::share_kernel(BREATH_NS, QUIET_NS);
+}
+
 fn draw_desktop(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &DesktopState) -> bool {
     let now = crate::time::monotonic_nanoseconds();
     if state.screen == Screen::Desktop && state.bg_open {
@@ -9033,6 +9556,7 @@ fn draw_desktop(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &DesktopSta
     let mut ok = true;
     if !covered && !asleep {
         ok = draw_desktop_base(frame, fonts, state);
+        breathe();
     }
     let Some(ui_font) = fonts.ui() else {
         return ok;
@@ -9052,6 +9576,8 @@ fn draw_desktop(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &DesktopSta
         menu::draw_menu(&mut painter, layout, ui_font, state, now);
         menu::draw_parcel(&mut painter, layout, ui_font, state, now);
         switcher::draw_switcher(&mut painter, layout, ui_font, state, now);
+        aero::draw_aero(&mut painter, layout, ui_font, state, now);
+        permission::draw_permission(&mut painter, layout, ui_font, state, now);
     }
     if acting {
         shellui::draw_power_action(&mut painter, layout, ui_font, screen_bounds, state, now);
@@ -9162,6 +9688,7 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         }
     }
     prof_add(PROF_WALLPAPER, t_wall);
+    breathe();
     let wallpaper = wallpaper_valid();
     let Some(ui_font) = fonts.ui() else {
         return false;
@@ -9274,12 +9801,22 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         draw_launcher_lift(&mut painter, layout, ui_font, state, now);
         return wallpaper;
     }
-    if state.seamless.fullscreen() == 0 {
+    if state.seamless.covering() == 0 {
         icons::draw(&mut painter, layout, ui_font, state, wallpaper_region);
     }
     let t_window = crate::time::monotonic_nanoseconds();
     if state.seamless.enabled {
-        draw_seamless(&mut painter, layout, ui_font, state);
+        draw_seamless(&mut painter, layout, state);
+    }
+    for app in state.behind.iter().rev().copied() {
+        if app == DesktopApp::None || app == state.app {
+            continue;
+        }
+        let mut back = *state;
+        back.app = app;
+        back.window_open_at_ns = 0;
+        back.app_closing = DesktopApp::None;
+        let _ = draw_window(&mut painter, layout, ui_font, mono_font, &back, now, false);
     }
     if state.app != DesktopApp::None {
         let _ = draw_window(&mut painter, layout, ui_font, mono_font, state, now, false);
@@ -9297,6 +9834,7 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         );
     }
     prof_add(PROF_WINDOW, t_window);
+    breathe();
     let t_panels = crate::time::monotonic_nanoseconds();
     // Background and content share one shifted layout (glass + icons move
     // as one rigid unit — see overlay_slide_layout), so nothing appears to
@@ -10215,11 +10753,11 @@ fn draw_app_tile(painter: &mut Painter<'_>, layout: Layout, tile: Rect) {
 }
 
 fn draw_icon(painter: &mut Painter<'_>, layout: Layout, kind: usize, bounds: Rect) {
-    // Real designed art for every icon except Quick Settings/Settings (2),
-    // which still falls back to a drawn glyph until that art arrives.
+    // Atlas art for every app; a blank tile falls back to the glyphs below.
     let icon_index = match kind {
         0 => Some(0),
         1 => Some(1),
+        2 => Some(33),
         3 => Some(2),
         4 => Some(3),
         5 => Some(4),
@@ -10303,7 +10841,11 @@ static MAXIMIZED_APP: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU
 fn can_maximize(app: DesktopApp) -> bool {
     matches!(
         app,
-        DesktopApp::Store | DesktopApp::Terminal | DesktopApp::Linux
+        DesktopApp::Store
+            | DesktopApp::Terminal
+            | DesktopApp::Linux
+            | DesktopApp::Files
+            | DesktopApp::Notes
     )
 }
 
@@ -10695,7 +11237,100 @@ fn window_controls_anchor(app: DesktopApp, window: Rect) -> (i32, i32, i32) {
         DesktopApp::Notes => (window.right() - 36, window.y + 40, 24),
         DesktopApp::Browser => (window.right() - 22, window.y + 31, 24),
         DesktopApp::Files => (window.right() - 22, window.y + 22, 24),
+        // Left of the pencil, which sits in the title's right end.
+        DesktopApp::Photos => (window.right() - 50, window.y + 14, 24),
         _ => (window.right() - 20, window.y + 14, 26),
+    }
+}
+
+/// The most windows kept open behind the front one.
+const BEHIND_MAX: usize = 3;
+
+/// How far each app's window was dragged from its usual place (x in the high
+/// half, y in the low half, design units).
+static WINDOW_SHIFT: [core::sync::atomic::AtomicU32; 16] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 16];
+
+fn reset_window_shift(app: DesktopApp) {
+    if let Some(slot) = WINDOW_SHIFT.get(app as usize) {
+        slot.store(0, Ordering::Relaxed);
+    }
+}
+
+fn window_shift(app: DesktopApp) -> Point {
+    let packed = WINDOW_SHIFT
+        .get(app as usize)
+        .map_or(0, |slot| slot.load(Ordering::Relaxed));
+    Point::new(
+        (packed >> 16) as u16 as i16 as i32,
+        packed as u16 as i16 as i32,
+    )
+}
+
+/// Moves `app`'s window so its top-left is at `at`, keeping its top edge on
+/// screen and at least 60 units of it across.
+fn move_window(app: DesktopApp, at: Point) {
+    let home = window_home_rect(app);
+    let x = at.x.clamp(60 - home.width, DESIGN_WIDTH - 60);
+    let y = at.y.clamp(0, 330);
+    let (dx, dy) = (
+        (x - home.x) as i16 as u16 as u32,
+        (y - home.y) as i16 as u16 as u32,
+    );
+    if let Some(slot) = WINDOW_SHIFT.get(app as usize) {
+        slot.store(dx << 16 | dy, Ordering::Relaxed);
+    }
+}
+
+/// Where a window can be dragged from: its top edge, left of its buttons
+/// (none while it fills the screen).
+fn window_handle(app: DesktopApp) -> Option<Rect> {
+    if app == DesktopApp::None || app == DesktopApp::Browser || is_maximized(app) {
+        return None;
+    }
+    let window = window_base_rect(app);
+    // The Terminal's and Photos' whole title bars; the others have toolbars
+    // at the top and are held by their top edge.
+    let height = match app {
+        DesktopApp::Terminal => 53,
+        DesktopApp::Photos => 29,
+        _ => 12,
+    };
+    Some(Rect::new(window.x, window.y, window.width - 110, height))
+}
+
+impl DesktopState {
+    /// A press on the front window's top edge starts dragging it.
+    fn start_window_drag(&mut self, point: Point) -> bool {
+        let Some(handle) = window_handle(self.app) else {
+            return false;
+        };
+        if !handle.contains(point) {
+            return false;
+        }
+        let window = window_base_rect(self.app);
+        let tab = terminal_tab(window);
+        if self.app == DesktopApp::Terminal
+            && Rect::new(tab.right() - 24, tab.y, 24, tab.height).contains(point)
+        {
+            return false;
+        }
+        self.window_drag = Some((self.app, Point::new(point.x - window.x, point.y - window.y)));
+        true
+    }
+
+    /// Follows the pointer while a window is held; false once let go.
+    fn drag_window(&mut self, point: Point, held: bool) -> bool {
+        let Some((app, grab)) = self.window_drag else {
+            return false;
+        };
+        if !held {
+            self.window_drag = None;
+            return true;
+        }
+        let before = window_base_rect(app);
+        move_window(app, Point::new(point.x - grab.x, point.y - grab.y));
+        window_base_rect(app) != before
     }
 }
 
@@ -10706,6 +11341,13 @@ fn window_base_rect(app: DesktopApp) -> Rect {
     if is_maximized(app) {
         return Rect::new(10, 10, 732, 354);
     }
+    let home = window_home_rect(app);
+    let shift = window_shift(app);
+    Rect::new(home.x + shift.x, home.y + shift.y, home.width, home.height)
+}
+
+/// A window's usual place.
+fn window_home_rect(app: DesktopApp) -> Rect {
     match app {
         DesktopApp::Terminal => Rect::new(121, 31, 510, 320),
         DesktopApp::Files => Rect::new(70, 36, 610, 300),
@@ -10714,6 +11356,7 @@ fn window_base_rect(app: DesktopApp) -> Rect {
         // 602x320 of content: the guest screen is scaled down to fit.
         DesktopApp::Linux => Rect::new(65, 10, 622, 364),
         DesktopApp::Store => Rect::new(80, 18, 592, 346),
+        DesktopApp::Photos => photos::window_rect(),
         DesktopApp::Settings => Rect::new(91, 29, 570, 330),
         _ => Rect::new(113, 32, 531, 303),
     }
@@ -10915,7 +11558,11 @@ fn draw_window(
             painter,
             layout,
             outer,
-            CornerRadii::all(30),
+            CornerRadii::all(if state.app == DesktopApp::Photos {
+                18
+            } else {
+                30
+            }),
             window_style_for(state.app),
             0xaec5_0001,
             blur_off,
@@ -10961,6 +11608,10 @@ fn draw_window(
             1,
             Rgba::new(255, 255, 255, 70),
         );
+    } else if state.app == DesktopApp::Photos {
+        photos::draw(painter, layout, ui_font, state, outer);
+        draw_window_controls(painter, layout, state.app, outer);
+        return captured;
     } else if state.app == DesktopApp::Browser {
         draw_browser(painter, layout, ui_font, mono_font, state);
         draw_window_controls(painter, layout, state.app, outer);
@@ -10986,6 +11637,7 @@ fn draw_window(
             DesktopApp::Terminal => "",
             DesktopApp::Linux => "Linux",
             DesktopApp::Store => "App Store",
+            DesktopApp::Photos => "",
             DesktopApp::None => "AerOS",
         },
         13,
@@ -12732,7 +13384,48 @@ fn format_bytes(size: u64, out: &mut shell::Text<24>) {
     }
 }
 
-fn draw_entry_icon(painter: &mut Painter<'_>, layout: Layout, origin: Point, is_dir: bool) {
+/// A picture: a framed landscape, flat like the desktop's picture icons.
+fn draw_picture_icon(painter: &mut Painter<'_>, layout: Layout, frame: Rect) {
+    let corners = layout.radii(CornerRadii::all(2));
+    painter.fill_rounded_rect(layout.rect(frame), corners, Rgba::new(255, 255, 255, 235));
+    painter.stroke_rounded_rect(
+        layout.rect(frame),
+        corners,
+        layout.scale.logical(1).max(1) as u8,
+        Rgba::new(128, 128, 128, 255),
+    );
+    let inner = Rect::new(frame.x + 2, frame.y + 2, frame.width - 4, frame.height - 4);
+    let sun = (inner.height / 3).max(2);
+    painter.fill_rounded_rect(
+        layout.rect(Rect::new(inner.right() - sun - 1, inner.y + 1, sun, sun)),
+        layout.radii(CornerRadii::all(sun / 2)),
+        Rgba::new(128, 128, 128, 255),
+    );
+    const STEPS: i32 = 4;
+    let peak = inner.x + inner.width * 2 / 5;
+    let step_height = ((inner.height * 3 / 5) / STEPS).max(1);
+    for step in 0..STEPS {
+        let half = (inner.width * 2 / 5) * (STEPS - step) / STEPS;
+        let y = inner.bottom() - step_height * (step + 1);
+        painter.fill_rounded_rect(
+            layout.rect(Rect::new(peak - half, y, half * 2, step_height)),
+            layout.radii(CornerRadii::all(0)),
+            Rgba::new(40, 40, 40, 255),
+        );
+    }
+}
+
+fn draw_entry_icon(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    origin: Point,
+    is_dir: bool,
+    picture: bool,
+) {
+    if picture && !is_dir {
+        draw_picture_icon(painter, layout, Rect::new(origin.x, origin.y + 1, 15, 12));
+        return;
+    }
     if is_dir {
         painter.fill_rounded_rect(
             layout.rect(Rect::new(origin.x, origin.y, 15, 12)),
@@ -12748,7 +13441,17 @@ fn draw_entry_icon(painter: &mut Painter<'_>, layout: Layout, origin: Point, is_
     }
 }
 
-fn draw_entry_icon_large(painter: &mut Painter<'_>, layout: Layout, origin: Point, is_dir: bool) {
+fn draw_entry_icon_large(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    origin: Point,
+    is_dir: bool,
+    picture: bool,
+) {
+    if picture && !is_dir {
+        draw_picture_icon(painter, layout, Rect::new(origin.x + 1, origin.y, 24, 19));
+        return;
+    }
     if is_dir {
         painter.fill_rounded_rect(
             layout.rect(Rect::new(origin.x, origin.y, 26, 20)),
@@ -12851,6 +13554,7 @@ enum FilesPlace {
     Recent(usize),
     Computer,
     Drive,
+    Storage,
 }
 
 fn files_place_path(place: FilesPlace) -> &'static str {
@@ -12862,12 +13566,13 @@ fn files_place_path(place: FilesPlace) -> &'static str {
         FilesPlace::Desktop => "/data/Desktop",
         FilesPlace::Computer => "/",
         FilesPlace::Drive => "/media",
+        FilesPlace::Storage => crate::datafs::STORAGE,
         FilesPlace::Recents | FilesPlace::Recent(_) => "",
     }
 }
 
 /// Each sidebar row and the place it opens: four places, the recent
-/// folders, then This PC and the external drives.
+/// folders, then This PC, the external drives and the AerOS data partition.
 fn files_sidebar_rows(outer: Rect) -> [(Rect, FilesPlace); 10] {
     let top = outer.y + FILES_HEADER;
     let row =
@@ -12880,15 +13585,16 @@ fn files_sidebar_rows(outer: Rect) -> [(Rect, FilesPlace); 10] {
         (row(107, 20), FilesPlace::Recent(0)),
         (row(127, 20), FilesPlace::Recent(1)),
         (row(147, 20), FilesPlace::Recent(2)),
-        (row(167, 20), FilesPlace::Recent(3)),
-        (row(199, 22), FilesPlace::Computer),
-        (row(221, 22), FilesPlace::Drive),
+        (row(179, 22), FilesPlace::Computer),
+        (row(201, 22), FilesPlace::Drive),
+        (row(223, 22), FilesPlace::Storage),
     ]
 }
 
 fn files_place_shown(state: &DesktopState, place: FilesPlace) -> bool {
     match place {
         FilesPlace::Recent(slot) => !state.files_recent[slot].as_str().is_empty(),
+        FilesPlace::Storage => crate::datafs::data_mounted(),
         _ => true,
     }
 }
@@ -12901,6 +13607,7 @@ fn files_place_label(state: &DesktopState, place: FilesPlace) -> &str {
         FilesPlace::Documents => "Documents",
         FilesPlace::Computer => "This PC",
         FilesPlace::Drive => "External drive",
+        FilesPlace::Storage => "AerOS data",
         FilesPlace::Recent(slot) => {
             let path = state.files_recent[slot].as_str();
             match path.trim_end_matches('/').rsplit('/').next() {
@@ -12919,7 +13626,7 @@ fn files_place_icon(place: FilesPlace) -> usize {
         FilesPlace::Documents => 24,
         FilesPlace::Recent(_) => 25,
         FilesPlace::Computer => 26,
-        FilesPlace::Drive => 27,
+        FilesPlace::Drive | FilesPlace::Storage => 27,
     }
 }
 
@@ -13174,6 +13881,7 @@ fn draw_files(
                 layout,
                 Point::new(bounds.x + bounds.width / 2 - 13, bounds.y + 10),
                 false,
+                wallpaper::is_picture(row.name_str()),
             );
         }
         if state.files_mode == FilesMode::Renaming && index == state.files_selected {
@@ -13784,6 +14492,7 @@ fn draw_trash(
             layout,
             Point::new(bounds.x, bounds.y + 4),
             row.is_dir,
+            wallpaper::is_picture(row.name_str()),
         );
         let mut label: shell::Text<28> = shell::Text::new();
         let full = row.name_str();
@@ -14358,6 +15067,106 @@ fn linux_cursor_set(at: Option<Point>, visible: bool) -> bool {
     false
 }
 
+/// Where desktop passes spend their time while Linux windows are up, to
+/// find what holds the pointer back: an `AEROS_CURSOR_LAG` line in BOOT.LOG
+/// every 5 seconds (the first 120).
+mod lag {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    pub const PASS: usize = 0;
+    pub const REDRAW: usize = 1;
+    pub const FAST: usize = 2;
+    #[cfg_attr(not(feature = "linux-drivers"), allow(dead_code))]
+    pub const VBLANK: usize = 3;
+    #[cfg_attr(not(feature = "linux-drivers"), allow(dead_code))]
+    pub const POLL: usize = 4;
+    pub const POINTER: usize = 5;
+    pub const MOVE: usize = 6;
+    pub const GAP: usize = 7;
+    pub const HALT: usize = 8;
+    const KINDS: usize = 9;
+    const NAMES: [&str; KINDS] = [
+        "pass", "redraw", "fast", "vblank", "poll", "pointer", "move", "gap", "halt",
+    ];
+
+    static COUNT: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+    static SUM: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+    static MAX: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    static LAST_MOVE: AtomicU64 = AtomicU64::new(0);
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub fn now() -> u64 {
+        crate::time::monotonic_nanoseconds()
+    }
+
+    pub fn note(kind: usize, nanoseconds: u64) {
+        if !ACTIVE.load(Relaxed) {
+            return;
+        }
+        let micros = nanoseconds / 1_000;
+        if let (Some(count), Some(sum), Some(max)) = (COUNT.get(kind), SUM.get(kind), MAX.get(kind))
+        {
+            count.fetch_add(1, Relaxed);
+            sum.fetch_add(micros, Relaxed);
+            max.fetch_max(micros, Relaxed);
+        }
+    }
+
+    pub fn since(kind: usize, start: u64) {
+        note(kind, now().saturating_sub(start));
+    }
+
+    /// A pointer move reached the screen: the gap since the previous one
+    /// counts when the pointer was moving all along (under half a second).
+    pub fn moved(at: u64) {
+        let previous = LAST_MOVE.swap(at, Relaxed);
+        let gap = at.saturating_sub(previous);
+        if previous != 0 && gap < 500_000_000 {
+            note(GAP, gap);
+        }
+    }
+
+    /// Called once per pass: starts or stops counting and writes the line.
+    pub fn report(active: bool) {
+        let now = now();
+        let was = ACTIVE.swap(active, Relaxed);
+        if !active || !was {
+            for kind in 0..KINDS {
+                COUNT[kind].store(0, Relaxed);
+                SUM[kind].store(0, Relaxed);
+                MAX[kind].store(0, Relaxed);
+            }
+            SINCE.store(now, Relaxed);
+            return;
+        }
+        if now.saturating_sub(SINCE.load(Relaxed)) < 5_000_000_000 || LINES.load(Relaxed) >= 120 {
+            return;
+        }
+        LINES.fetch_add(1, Relaxed);
+        SINCE.store(now, Relaxed);
+        let mut line = crate::shell::Text::<640>::new();
+        let _ = core::fmt::Write::write_str(&mut line, "AEROS_CURSOR_LAG");
+        for kind in 0..KINDS {
+            let count = COUNT[kind].swap(0, Relaxed);
+            let sum = SUM[kind].swap(0, Relaxed);
+            let max = MAX[kind].swap(0, Relaxed);
+            let _ = core::fmt::Write::write_fmt(
+                &mut line,
+                format_args!(
+                    " {}={}/{}/{}us",
+                    NAMES[kind],
+                    count,
+                    sum.checked_div(count).unwrap_or(0),
+                    max
+                ),
+            );
+        }
+        crate::serial::line(line.as_str());
+    }
+}
+
 /// Whether the GPU's cursor is on screen, so `pump_cursor` may move it.
 static CURSOR_PUMP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static PUMPED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -14381,9 +15190,17 @@ pub(crate) fn pump_cursor() {
 fn move_hw_cursor(at: Point) -> bool {
     if crate::virtio_gpu::cursor_active() {
         crate::virtio_gpu::move_cursor(at.x, at.y);
+        lag::moved(lag::now());
         return true;
     }
-    LINUX_CURSOR.load(Ordering::Acquire) && linux_cursor_set(Some(at), true)
+    let start = lag::now();
+    let moved = LINUX_CURSOR.load(Ordering::Acquire) && linux_cursor_set(Some(at), true);
+    let end = lag::now();
+    lag::note(lag::MOVE, end.saturating_sub(start));
+    if moved {
+        lag::moved(end);
+    }
+    moved
 }
 
 /// Shows or hides the GPU's cursor (hidden while a guest draws its own).
@@ -15539,6 +16356,42 @@ fn wallpaper_valid() -> bool {
             != source_color(WALLPAPER_WIDTH / 2, WALLPAPER_HEIGHT - 1)
 }
 
+/// Two apps at once: opening a second stacks the first behind it, a click on
+/// the one behind brings it forward, its top edge drags it, and closing the
+/// front window brings the next forward.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+fn windows_self_test() -> bool {
+    let mut state = DesktopState::new();
+    state.screen = Screen::Desktop;
+    state.set_app(DesktopApp::Files);
+    state.set_app(DesktopApp::Notes);
+    let stacked = state.app == DesktopApp::Notes && state.behind[0] == DesktopApp::Files;
+    let files = window_base_rect(DesktopApp::Files);
+    let uncovered = Point::new(files.x + 6, files.y + files.height / 2);
+    let reachable = !window_base_rect(DesktopApp::Notes).contains(uncovered);
+    state.click(uncovered);
+    let focused =
+        reachable && state.app == DesktopApp::Files && state.behind[0] == DesktopApp::Notes;
+    let dragged = window_handle(DesktopApp::Files).is_some_and(|handle| {
+        let grab = Point::new(handle.x + 20, handle.y + 5);
+        state.click(grab);
+        state.drag_window(Point::new(grab.x + 50, grab.y + 30), true);
+        state.drag_window(Point::new(grab.x + 50, grab.y + 30), false);
+        let moved = window_base_rect(DesktopApp::Files);
+        moved.x == files.x + 50 && moved.y == files.y + 30 && state.window_drag.is_none()
+    });
+    let home = window_home_rect(DesktopApp::Files);
+    move_window(DesktopApp::Files, Point::new(home.x, home.y));
+    state.app_close();
+    let closed = state.app == DesktopApp::Notes && state.behind[0] == DesktopApp::None;
+    serial::format(format_args!(
+        "AEROS_WINDOWS_MULTI stacked={stacked} focus_behind={focused} top_edge_drag={dragged} close_brings_next={closed} verified={}
+",
+        stacked && focused && dragged && closed
+    ));
+    stacked && focused && dragged && closed
+}
+
 #[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
 fn input_self_test() -> bool {
     let mut decoder = KeyDecoder::new();
@@ -15580,6 +16433,15 @@ fn input_self_test() -> bool {
         tab && prefix && right && terminal && redraw && launch && switcher && settings,
         files_ui::files_self_test(),
         files_ui::files_create_self_test(),
+        windows_self_test(),
+        {
+            let fits = photos::self_test();
+            crate::serial::format(format_args!(
+                "AEROS_PHOTOS_WINDOW verified={fits}
+"
+            ));
+            fits
+        },
         {
             let mut seed = 0x9e37_79b9_7f4a_7c15u64;
             let mut next = || {
@@ -16203,12 +17065,11 @@ const MUSIC_TRACKS: [(&str, &str); 4] = [
     ("Blue Hour", "Dock and Roll"),
 ];
 const MUSIC_COLORS: [(u8, u8, u8); 4] = [
-    (72, 156, 58),
+    (42, 159, 48),
     (66, 112, 208),
     (206, 86, 124),
     (222, 158, 56),
 ];
-const MUSIC_TRACK_NS: u64 = 200_000_000_000;
 const MUSIC_EXPAND_NS: u64 = 4_500_000_000;
 const MUSIC_SLIDE_NS: u64 = 520_000_000;
 const MUSIC_PAUSE_LINGER_NS: u64 = 2_500_000_000;
@@ -16348,7 +17209,7 @@ pub(crate) fn notes_self_test() -> (bool, bool) {
 
 /// What the forgot-password reset removes from `/data`: the account and
 /// everything its password stood guard over.
-const RESET_ERASES: [&str; 8] = [
+const RESET_ERASES: [&str; 9] = [
     "/data/ACCOUNT.DAT",
     "/data/WIFI.DAT",
     "/data/LOCKED.DAT",
@@ -16357,6 +17218,7 @@ const RESET_ERASES: [&str; 8] = [
     "/data/BTKEYS.DAT",
     "/data/LOCKOUT.DAT",
     "/data/WALLPAPR.IMG",
+    "/data/AEROMEM.DAT",
 ];
 
 /// Erases the user's data for the forgot-password reset: the home volume is
@@ -16521,14 +17383,6 @@ impl DesktopState {
         crate::audio::set_volume(if self.muted { 0 } else { self.volume });
     }
 
-    fn music_now_elapsed(&self, now: u64) -> u64 {
-        if self.music_playing {
-            now.saturating_sub(self.music_started_ns)
-        } else {
-            self.music_elapsed_ns
-        }
-    }
-
     fn music_visible(&self, now: u64) -> bool {
         self.music_active
             && (self.music_playing
@@ -16636,6 +17490,8 @@ impl DesktopState {
         self.toast_visible(now)
             || self.notify_center_visible(now)
             || self.search_visible(now)
+            || self.aero_visible(now)
+            || self.permission.is_some()
             || self.preview_wanted()
             || self.ctx_open
             || self.menu_open
@@ -16711,8 +17567,16 @@ impl DesktopState {
             return None;
         }
         if self.music_expanded(now) && morph > 700 {
-            let controls_y = bounds.y + 56;
-            let button = |slot: i32| Rect::new(bounds.x + 76 + slot * 44, controls_y, 40, 28);
+            // Figma: previous 138-170, play 180-198, next 208-241 px.
+            let edges = [80, 106, 124, 150];
+            let button = |slot: usize| {
+                Rect::new(
+                    bounds.x + edges[slot],
+                    bounds.y + 34,
+                    edges[slot + 1] - edges[slot],
+                    26,
+                )
+            };
             if button(0).contains(point) {
                 self.music_skip(-1);
             } else if button(1).contains(point) {
@@ -16725,28 +17589,6 @@ impl DesktopState {
         }
         self.motion_until_ns = self.motion_until_ns.max(now + 700_000_000);
         Some(DesktopAction::Redraw)
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_triangle(
-    painter: &mut Painter<'_>,
-    layout: Layout,
-    x: i32,
-    cy: i32,
-    w: i32,
-    h: i32,
-    right: bool,
-    color: Rgba,
-) {
-    for i in 0..w {
-        let span = (h * (w - i) / w).max(1);
-        let column = if right { x + i } else { x + w - 1 - i };
-        painter.fill_rounded_rect(
-            layout.rect(Rect::new(column, cy - span / 2, 1, span)),
-            layout.radii(CornerRadii::all(0)),
-            color,
-        );
     }
 }
 
@@ -16837,106 +17679,260 @@ fn draw_music_hub(
             );
         }
     } else {
-        for layer in 1..=10 {
-            let height = bounds.height * layer / 10;
-            painter.fill_rounded_rect(
-                layout.rect(Rect::new(
-                    bounds.x,
-                    bounds.y + bounds.height - height,
-                    bounds.width,
-                    height,
-                )),
-                layout.radii(CornerRadii::new(0, 0, bottom, bottom)),
-                Rgba::new(r / 4 * 3, g / 4 * 3, b / 4 * 3, 24),
-            );
-        }
-        let art = 62 + pop / 30;
-        painter.fill_rounded_rect(
-            layout.rect(Rect::new(
-                bounds.x + 14 - (art - 62) / 2,
-                bounds.y + 14 - (art - 62) / 2,
-                art,
-                art,
-            )),
-            layout.radii(CornerRadii::all(16)),
-            Rgba::new(r, g, b, 255),
-        );
-        painter.fill_rounded_rect(
-            layout.rect(Rect::new(bounds.x + 22, bounds.y + 22, 20, 20)),
-            layout.radii(CornerRadii::all(10)),
-            Rgba::new(255, 255, 255, 46),
-        );
-        text(
-            painter,
-            layout,
-            font,
-            Point::new(bounds.x + 85, bounds.y + 12),
-            track.0,
-            12,
-            Color::rgb(244, 246, 248),
-        );
-        text(
-            painter,
-            layout,
-            font,
-            Point::new(bounds.x + 85, bounds.y + 24),
-            track.1,
-            9,
-            Color::rgb(196, 214, 202),
-        );
-        let white = Rgba::new(244, 246, 248, 255);
-        let cy = bounds.y + 47;
-        draw_triangle(painter, layout, bounds.x + 88, cy, 8, 12, false, white);
-        draw_triangle(painter, layout, bounds.x + 95, cy, 8, 12, false, white);
-        if state.music_playing {
-            for offset in [0, 6] {
-                painter.fill_rounded_rect(
-                    layout.rect(Rect::new(bounds.x + 130 + offset, cy - 7, 4, 14)),
-                    layout.radii(CornerRadii::all(1)),
-                    white,
-                );
+        draw_music_expanded(painter, layout, font, state, bounds, morph, pop);
+    }
+}
+
+/// Figma group 704:2 measures in Figma pixels; one is 0.608 design units.
+/// Positions here are tenths of a Figma pixel, so nothing snaps to the
+/// 2.5-pixel design grid.
+fn figma_px(layout: Layout, tenths: i32) -> i64 {
+    tenths as i64 * 608 * layout.scale.logical(1_000) as i64 / 10_000_000
+}
+
+/// The same in 1/64 device pixels, for the anti-aliased triangles.
+fn figma_px64(layout: Layout, tenths: i32) -> i64 {
+    tenths as i64 * 608 * layout.scale.logical(1_000) as i64 * 64 / 10_000_000
+}
+
+/// A triangle with rounded corners, anti-aliased from its signed distance.
+/// `tip` and `base` are x in tenths of a Figma pixel; `inset` (same units)
+/// shrinks the shape to leave an outline of that width.
+#[allow(clippy::too_many_arguments)]
+fn music_triangle(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    origin: Point,
+    tip: i32,
+    base: i32,
+    center_y: i32,
+    half_height: i32,
+    inset: i32,
+    color: Rgba,
+) {
+    let ox = origin.x as i64 * 64;
+    let oy = origin.y as i64 * 64;
+    let at = |x: i32, y: i32| (ox + figma_px64(layout, x), oy + figma_px64(layout, y));
+    let tip_point = at(tip, center_y);
+    let top = at(base, center_y - half_height);
+    let bottom = at(base, center_y + half_height);
+    // Rounding = the triangle shrunk about its incentre, then grown back.
+    let width = (base - tip).abs() as i64;
+    let height = 2 * half_height as i64;
+    let side = panels::isqrt(width * width + (height / 2) * (height / 2));
+    let inradius_tenths = (width * height / (height + 2 * side).max(1)).max(1);
+    let round_tenths = 55i64.min(inradius_tenths - 1);
+    let direction = if base > tip { 1 } else { -1 };
+    let incentre = at(base - direction * inradius_tenths as i32, center_y);
+    let shrink = |p: (i64, i64)| {
+        let keep = inradius_tenths - round_tenths;
+        (
+            incentre.0 + (p.0 - incentre.0) * keep / inradius_tenths,
+            incentre.1 + (p.1 - incentre.1) * keep / inradius_tenths,
+        )
+    };
+    let corners = [shrink(tip_point), shrink(top), shrink(bottom)];
+    let round = figma_px64(layout, round_tenths as i32) - figma_px64(layout, inset);
+    let left = (tip_point.0.min(top.0) / 64 - 1) as i32;
+    let right = (tip_point.0.max(top.0) / 64 + 2) as i32;
+    let first = (top.1 / 64 - 1) as i32;
+    let last = (bottom.1 / 64 + 2) as i32;
+    let point = |p: (i64, i64)| (p.0 as i32, p.1 as i32);
+    let edges = [
+        (corners[0], corners[1]),
+        (corners[1], corners[2]),
+        (corners[2], corners[0]),
+    ];
+    for y in first..last {
+        for x in left..right {
+            let (px, py) = (x as i64 * 64 + 32, y as i64 * 64 + 32);
+            let mut nearest = i64::MAX;
+            let mut sign = 0i32;
+            for (a, b) in edges {
+                nearest = nearest.min(panels::segment_d2(px as i32, py as i32, point(a), point(b)));
+                let cross = (b.0 - a.0) * (py - a.1) - (b.1 - a.1) * (px - a.0);
+                sign += cross.signum() as i32;
             }
-        } else {
-            draw_triangle(painter, layout, bounds.x + 131, cy, 10, 14, true, white);
+            let mut distance = panels::isqrt(nearest);
+            if sign.abs() == 3 {
+                distance = -distance;
+            }
+            let coverage = (32 - (distance - round)).clamp(0, 64);
+            if coverage > 0 {
+                let alpha = (color.alpha as i64 * coverage / 64) as u8;
+                painter.blend_pixel(x, y, color.color(), alpha);
+            }
         }
-        draw_triangle(painter, layout, bounds.x + 172, cy, 8, 12, true, white);
-        draw_triangle(painter, layout, bounds.x + 179, cy, 8, 12, true, white);
-        let elapsed = state.music_now_elapsed(now) % MUSIC_TRACK_NS;
-        let fill = (elapsed * 230 / MUSIC_TRACK_NS) as i32;
-        painter.fill_rounded_rect(
-            layout.rect(Rect::new(
-                bounds.x + 16,
-                bounds.y + bounds.height - 12,
-                230,
-                3,
-            )),
-            layout.radii(CornerRadii::all(1)),
-            Rgba::new(255, 255, 255, 50),
-        );
-        painter.fill_rounded_rect(
-            layout.rect(Rect::new(
-                bounds.x + 16,
-                bounds.y + bounds.height - 12,
-                fill.max(2),
-                3,
-            )),
-            layout.radii(CornerRadii::all(1)),
-            Rgba::new(r, g, b, 255),
-        );
-        for bar in 0..4u64 {
-            let h = 3 + 14 * eq_level(state.music_playing, now, bar) / 1000;
+    }
+}
+
+/// The art square: a rounded square in `fill` with a white border, both
+/// edges anti-aliased from the signed distance (all sizes in 1/64 pixels).
+fn music_art(
+    painter: &mut Painter<'_>,
+    from: (i64, i64),
+    to: (i64, i64),
+    radius: i64,
+    border: i64,
+    fill: Rgba,
+) {
+    let centre = ((from.0 + to.0) / 2, (from.1 + to.1) / 2);
+    let half = ((to.0 - from.0) / 2, (to.1 - from.1) / 2);
+    let white = Color::rgb(255, 255, 255);
+    for y in (from.1 / 64) as i32..=(to.1 / 64) as i32 {
+        for x in (from.0 / 64) as i32..=(to.0 / 64) as i32 {
+            let qx = (x as i64 * 64 + 32 - centre.0).abs() - (half.0 - radius);
+            let qy = (y as i64 * 64 + 32 - centre.1).abs() - (half.1 - radius);
+            let outside = panels::isqrt(qx.max(0) * qx.max(0) + qy.max(0) * qy.max(0));
+            let distance = outside + qx.max(qy).min(0) - radius;
+            let outer = (32 - distance).clamp(0, 64);
+            if outer == 0 {
+                continue;
+            }
+            painter.blend_pixel(x, y, white, (255 * outer / 64) as u8);
+            let inner = (32 - (distance + border)).clamp(0, 64);
+            if inner > 0 {
+                let alpha = (fill.alpha as i64 * inner / 64) as u8;
+                painter.blend_pixel(x, y, fill.color(), alpha);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_music_expanded(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    state: &DesktopState,
+    bounds: Rect,
+    morph: i32,
+    pop: i32,
+) {
+    let (r, g, b) = MUSIC_COLORS[state.music_track as usize % MUSIC_COLORS.len()];
+    let track = MUSIC_TRACKS[state.music_track as usize % MUSIC_TRACKS.len()];
+    let origin = layout.point(Point::new(bounds.x, bounds.y));
+    let shape = layout.rect(Rect::new(
+        bounds.x,
+        bounds.y - 8,
+        bounds.width,
+        bounds.height + 8,
+    ));
+    let bottom = lerp_i32(13, 30, morph);
+    let radii = layout.radii(CornerRadii::new(0, 0, bottom, bottom));
+    // The art's colour glows up from the bottom: black down to 40 Figma px,
+    // full glow from 120, a little darker towards the sides.
+    let full = figma_px(layout, 1_560).max(1);
+    let device_height = layout.scale.logical(bounds.height) as i64;
+    let glow = (
+        r as i64 * 36 / 100,
+        g as i64 * 49 / 100,
+        b as i64 * 37 / 100,
+    );
+    let fade_from = figma_px(layout, 400);
+    let fade_to = figma_px(layout, 1_200);
+    let side = figma_px(layout, 400).max(1);
+    let previous_clip = painter.clip();
+    for row in shape.y..shape.bottom() {
+        let y = (row - origin.y) as i64 * full / device_height.max(1);
+        let t = ((y - fade_from) * 1_000 / (fade_to - fade_from).max(1)).clamp(0, 1_000);
+        let t = t * t * (3_000 - 2 * t) / 1_000_000 * morph as i64 / 1_000;
+        let Some(strip) = previous_clip.intersect(Rect::new(shape.x, row, shape.width, 1)) else {
+            continue;
+        };
+        if t == 0 {
+            painter.set_clip(strip);
+            painter.fill_rounded_rect(shape, radii, Rgba::new(0, 0, 0, 255));
+            continue;
+        }
+        // Three bands per row: darker edges, full middle.
+        let edge = side.min(shape.width as i64 / 2) as i32;
+        let steps = 8;
+        for step in 0..steps {
+            let band = edge * (step + 1) / steps - edge * step / steps;
+            let shade = 870 + 130 * step as i64 / steps as i64;
+            let color = |c: i64| (c * t * shade / 1_000_000) as u8;
+            let rgba = Rgba::new(color(glow.0), color(glow.1), color(glow.2), 255);
+            for x in [
+                shape.x + edge * step / steps,
+                shape.right() - edge * (step + 1) / steps,
+            ] {
+                if let Some(clip) = strip.intersect(Rect::new(x, row, band, 1)) {
+                    painter.set_clip(clip);
+                    painter.fill_rounded_rect(shape, radii, rgba);
+                }
+            }
+        }
+        let color = |c: i64| (c * t / 1_000) as u8;
+        if let Some(clip) =
+            strip.intersect(Rect::new(shape.x + edge, row, shape.width - 2 * edge, 1))
+        {
+            painter.set_clip(clip);
             painter.fill_rounded_rect(
-                layout.rect(Rect::new(
-                    bounds.x + bounds.width - 30 + bar as i32 * 5,
-                    bounds.y + 28 - h,
-                    3,
-                    h,
-                )),
-                layout.radii(CornerRadii::all(1)),
-                Rgba::new(r, g, b, 255),
+                shape,
+                radii,
+                Rgba::new(color(glow.0), color(glow.1), color(glow.2), 255),
             );
         }
     }
+    painter.set_clip(previous_clip);
+
+    let at = |x: i32, y: i32| {
+        Point::new(
+            origin.x + figma_px(layout, x) as i32,
+            origin.y + figma_px(layout, y) as i32,
+        )
+    };
+    // Art: 99 x 99 at (26, 9), radius 35, 1 px white border.
+    let grow = pop / 2;
+    let ox = origin.x as i64 * 64;
+    let oy = origin.y as i64 * 64;
+    music_art(
+        painter,
+        (
+            ox + figma_px64(layout, 260 - grow / 2),
+            oy + figma_px64(layout, 90 - grow / 2),
+        ),
+        (
+            ox + figma_px64(layout, 1_250 + grow / 2),
+            oy + figma_px64(layout, 1_080 + grow / 2),
+        ),
+        figma_px64(layout, 350),
+        figma_px64(layout, 10),
+        Rgba::new(r, g, b, 255),
+    );
+    // Title 15 px at (140, 20), artist 10 px at (142, 40), CH Dom Round.
+    let white = Color::rgb(255, 255, 255);
+    let size =
+        |figma: i32| (figma as i64 * 760 * layout.scale.logical(1_000) as i64 / 1_000_000) as i32;
+    painter.text(font, at(1_400, 200), track.0, size(15), white);
+    painter.text(font, at(1_420, 400), track.1, size(10), white);
+
+    // Controls: grey rounded triangles, the front ones of each pair
+    // outlined in black, centred 76.8 px down.
+    let grey = Rgba::new(217, 217, 217, 255);
+    let black = Rgba::new(0, 0, 0, 255);
+    // Sharp outlines before rounding, fitted to the drawn shapes.
+    let (cy, half) = (768, 120);
+    music_triangle(painter, layout, origin, 1_470, 1_705, cy, half, 0, grey);
+    music_triangle(painter, layout, origin, 1_325, 1_560, cy, half, 0, black);
+    music_triangle(painter, layout, origin, 1_325, 1_560, cy, half, 15, grey);
+    if state.music_playing {
+        for x in [1_815, 1_915] {
+            let from = at(x, cy - 88);
+            let to = at(x + 60, cy + 88);
+            painter.fill_rounded_rect(
+                Rect::new(from.x, from.y, to.x - from.x, to.y - from.y),
+                CornerRadii::all(figma_px(layout, 20) as i32),
+                grey,
+            );
+        }
+    } else {
+        music_triangle(painter, layout, origin, 2_035, 1_800, cy, half, 0, grey);
+    }
+    music_triangle(painter, layout, origin, 2_315, 2_080, cy, half, 0, grey);
+    music_triangle(painter, layout, origin, 2_470, 2_235, cy, half, 0, black);
+    music_triangle(painter, layout, origin, 2_470, 2_235, cy, half, 15, grey);
 }
 
 fn draw_lock(

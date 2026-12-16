@@ -344,9 +344,10 @@ impl DesktopState {
             let path = self.files_child_path(row.name_str());
             self.background_from_file(path.as_str());
         } else if wallpaper::is_picture(row.name_str()) {
-            self.files_set_status(
-                "No picture viewer yet - Photos is coming. It can be a background.",
-            );
+            let path = self.files_child_path(row.name_str());
+            if let Err(message) = self.photos_open(path.as_str()) {
+                self.files_set_status(message);
+            }
         } else if !self.files_offer_usb_write(row.name_str()) {
             self.files_open_text(row.name_str());
         }

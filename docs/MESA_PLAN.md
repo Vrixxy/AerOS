@@ -60,6 +60,40 @@ C++; MIT licence) is loaded by each app and talks to amdgpu through
    AerOS's mmap on the device fd must look it up (drm_vma_manager) and map
    the buffer's pages (GTT system pages or VRAM through the BAR) into the
    process.
+   Design (2026-12-08, not started; needs a supervised session because it
+   changes the process memory layer):
+   - The trap: the module frees buffer pages with `page_free`, which drops
+     the `PageBuffer` straight back to the allocator and ignores the
+     per-frame counts (`FRAME_REFS` in arch/paging.rs) that shared mappings
+     use. A process that still maps a freed buffer would then read and write
+     memory reused by someone else, and munmap's `frame_release` on those
+     pages would free them a second time.
+   - So a GEM mapping never owns its frames. C side (drm_bridge.c):
+     `aeros_drm_map(handle, offset, pages, frames, &kind)` looks the fake
+     offset up in `dev->vma_offset_manager`, refuses a node the file may
+     not use (`drm_vma_node_is_allowed`, EACCES), takes a GEM reference
+     kept in a mapping record (cookie), runs `obj->funcs->mmap` on a stub
+     `vm_area_struct`, then calls its `vm_ops->fault` for every page with
+     `vmf_insert_pfn(_prot)` recording frame and caching into `frames`
+     (everything faulted up front; AerOS has no lazy faults here). `kind`
+     says RAM (GTT/system pages) or IO (VRAM through the BAR).
+     `aeros_drm_unmap(cookie)` drops the reference.
+   - Rust side: `linux_mmap` sends a `DEVICE_DRM` descriptor to
+     `syscall::drm` before the read-only shared-file branch. The pages go in
+     with a new `SOFT_FOREIGN` PTE bit: munmap, exit and exec skip
+     `frame_release` for them, fork shares them (never copy-on-write),
+     procfs/core-dump readers skip them, and IO pages get write-combining
+     through PAT. A per-process table of (address, pages, cookie) calls
+     `aeros_drm_unmap` when the last process mapping the range unmaps it
+     (partial munmap of a GEM range is refused with EINVAL, as a first cut).
+   - Limits: mapping records per program (rule 22), pages per mapping
+     capped by the object size (rule 9), offsets checked with checked_*.
+   - VM test: the KMS self-test device's dumb buffers move from kzalloc to
+     `page_alloc` pages and gain `drm_gem_dumb_map_offset`; drmtest creates
+     a dumb buffer, maps it, writes a pattern, and the kernel reads it back
+     (`AEROS_DRM_MMAP`); also: unmap after the buffer's handle is closed,
+     fork with the mapping, and a second process given a stolen offset
+     (must get EACCES). Laptop: AMDGPU_GEM_CREATE in GTT + GEM_MMAP.
 5. **Fences and sync**: syncobj ioctls already build (drm_syncobj.c);
    waits must not block the desktop loop that runs the module (it is
    single-threaded and cooperative): a waiting process yields until

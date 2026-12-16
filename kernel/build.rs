@@ -215,6 +215,9 @@ const AMD_INCLUDES: &[&str] = &[
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=AEROS_ZIG");
+    // Keeps .reloc in memory: shim's loader skips discardable sections, and
+    // the kernel's self-relocation (uefi::relocate) reads the table there.
+    println!("cargo:rustc-link-arg=/SECTION:.reloc,R");
     if env::var_os("CARGO_FEATURE_LINUX_DRIVERS").is_none() {
         return;
     }

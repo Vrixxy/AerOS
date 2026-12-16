@@ -6,10 +6,24 @@ use crate::ac97::Player;
 use crate::memory::FrameAllocator;
 use crate::pci::PciInventory;
 use crate::sync::TicketLock;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Times the controller got past the filled buffers, timer ticks that found
+/// the sound card busy, and the longest wait between fills (microseconds).
+static LATE: AtomicU64 = AtomicU64::new(0);
+static BUSY: AtomicU64 = AtomicU64::new(0);
+static WORST_GAP_US: AtomicU64 = AtomicU64::new(0);
+static LAST_PUMP_NS: AtomicU64 = AtomicU64::new(0);
+/// Buffers filled, and when `health` last read it.
+static FILLED: AtomicU64 = AtomicU64::new(0);
+static HEALTH_NS: AtomicU64 = AtomicU64::new(0);
 
 const PAGE_SIZE: u64 = 4096;
 const BDL_ENTRIES: usize = 8;
-const SAMPLES_PER_BUFFER: usize = 8192;
+/// 21 ms per buffer at 48 kHz stereo; only `LEAD` buffers are filled ahead
+/// of the one playing, so mixed-in sound (Linux apps) is heard quickly.
+const SAMPLES_PER_BUFFER: usize = 2048;
+const LEAD: usize = 3;
 const BUFFER_BYTES: usize = SAMPLES_PER_BUFFER * 2;
 const TIMEOUT: usize = 4_000_000;
 
@@ -60,6 +74,7 @@ struct HdaState {
     quiet: u32,
     volume: i32,
     player: Player,
+    fills: u64,
 }
 
 impl HdaState {
@@ -79,6 +94,7 @@ impl HdaState {
         quiet: 0,
         volume: 60,
         player: Player::new(0),
+        fills: 0,
     };
 }
 
@@ -242,6 +258,8 @@ impl HdaState {
     }
 
     fn fill(&mut self, index: usize) {
+        self.fills = self.fills.saturating_add(1);
+        FILLED.fetch_add(1, Ordering::Relaxed);
         let samples =
             // SAFETY: one of this stream's DMA sample buffers (`SAMPLES_PER_BUFFER` samples each); callers pass `index` < the buffer count.
             unsafe { core::slice::from_raw_parts_mut(self.buffer(index), SAMPLES_PER_BUFFER) };
@@ -251,7 +269,8 @@ impl HdaState {
         } else {
             samples.fill(0);
         }
-        if self.playing || crate::sfx::active() {
+        let guest = crate::audio::guest_mix(samples, self.volume);
+        if self.playing || crate::sfx::active() || guest {
             self.quiet = 0;
         } else {
             self.quiet = self.quiet.saturating_add(1);
@@ -282,9 +301,15 @@ impl HdaState {
             wait_for(|| r8(base, sd) & 1 == 0);
         }
         for index in 0..BDL_ENTRIES {
-            self.fill(index);
+            if index < LEAD {
+                self.fill(index);
+            } else {
+                // SAFETY: one of this stream's DMA sample buffers.
+                unsafe { core::slice::from_raw_parts_mut(self.buffer(index), SAMPLES_PER_BUFFER) }
+                    .fill(0);
+            }
         }
-        self.next_fill = 0;
+        self.next_fill = LEAD % BDL_ENTRIES;
         // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
         unsafe {
             w32(base, sd + 0x18, self.bdl as u32);
@@ -314,18 +339,87 @@ impl HdaState {
             self.stop_stream();
             return;
         }
-        // Refill every buffer the controller has finished with.
+        // Keep `LEAD` buffers filled ahead of the one playing; if the
+        // controller got past them, start again from where it is.
+        let now = crate::time::monotonic_nanoseconds();
+        let before = LAST_PUMP_NS.swap(now, Ordering::Relaxed);
+        if before != 0 {
+            WORST_GAP_US.fetch_max(now.saturating_sub(before) / 1000, Ordering::Relaxed);
+        }
         let current = self.playing_buffer();
-        while self.next_fill != current {
+        let mut ahead = (self.next_fill + BDL_ENTRIES - current) % BDL_ENTRIES;
+        if ahead > LEAD {
+            LATE.fetch_add(1, Ordering::Relaxed);
+            self.next_fill = current;
+            ahead = 0;
+        }
+        while ahead < LEAD {
             let index = self.next_fill;
             self.fill(index);
             self.next_fill = (index + 1) % BDL_ENTRIES;
+            ahead += 1;
+        }
+        // Buffers outside the filled lead were played already: if a late
+        // fill lets the controller reach them, it plays silence, not old sound.
+        for step in LEAD..BDL_ENTRIES {
+            let index = (current + step) % BDL_ENTRIES;
+            // SAFETY: one of this stream's DMA sample buffers, not in the part being played.
+            unsafe { core::slice::from_raw_parts_mut(self.buffer(index), SAMPLES_PER_BUFFER) }
+                .fill(0);
         }
     }
 }
 
 pub fn pump() {
     HDA.lock().pump();
+}
+
+/// `pump` from the timer interrupt: skipped when the desktop holds the lock.
+pub fn try_pump() {
+    if let Some(mut state) = HDA.try_lock() {
+        state.pump();
+    } else {
+        BUSY.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Runs `work` with the sound card held, so no fill runs meanwhile.
+#[cfg(feature = "boot-test")]
+pub fn while_held<R>(work: impl FnOnce() -> R) -> R {
+    let _held = HDA.lock();
+    work()
+}
+
+/// Since the last call: (late, busy, worst gap in microseconds, frames
+/// played per second).
+pub fn health() -> (u64, u64, u64, u64) {
+    let now = crate::time::monotonic_nanoseconds();
+    let since = now
+        .saturating_sub(HEALTH_NS.swap(now, Ordering::Relaxed))
+        .max(1);
+    let frames = FILLED.swap(0, Ordering::Relaxed) * (SAMPLES_PER_BUFFER as u64 / 2);
+    (
+        LATE.swap(0, Ordering::Relaxed),
+        BUSY.swap(0, Ordering::Relaxed),
+        WORST_GAP_US.swap(0, Ordering::Relaxed),
+        frames.saturating_mul(1_000_000_000) / since,
+    )
+}
+
+/// Ready, stream running, buffers filled so far (for the sound log line).
+pub fn stats() -> (bool, bool, u64) {
+    let state = HDA.lock();
+    (state.ready, state.stream_on, state.fills)
+}
+
+/// The Linux guest started playing: run the stream if it is off.
+pub fn guest_started() {
+    let mut state = HDA.lock();
+    if state.ready && !state.stream_on {
+        state.stream_on = true;
+        state.quiet = 0;
+        state.start_stream();
+    }
 }
 
 pub fn play_song(song: usize) {
@@ -353,12 +447,14 @@ pub fn play_effect(effect: crate::sfx::Effect) {
 }
 
 pub fn stop() {
+    // Pausing AerOS's music must not cut off a Linux app that is playing.
+    let guest = crate::audio::guest_playing();
     let mut state = HDA.lock();
     if !state.ready {
         return;
     }
     state.playing = false;
-    if !crate::sfx::active() {
+    if !crate::sfx::active() && !guest {
         state.stop_stream();
     }
 }
@@ -451,19 +547,41 @@ pub fn ready() -> bool {
     HDA.lock().ready
 }
 
-pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport {
-    let Some(device) = pci.find_class(0x04, 0x03, 0x00) else {
-        return HdaReport::EMPTY;
-    };
+/// What an output pin's default configuration says it is, ranked for the
+/// built-in speakers first: speaker 3, headphones 2, line out 1; digital
+/// outputs (S/PDIF, HDMI) and unconnected pins 0.
+fn output_rank(config: u32) -> u32 {
+    if (config >> 30) & 3 == 1 {
+        return 0;
+    }
+    match (config >> 20) & 0xf {
+        1 => 3,
+        2 => 2,
+        0 => 1,
+        _ => 0,
+    }
+}
+
+/// One controller reset and walked: its best analog output path (pin,
+/// converter, mixer/selector between them) and how good that pin is.
+struct Probe {
+    base: u64,
+    codec: u32,
+    report: HdaReport,
+    path: Option<(u32, u32, Option<u32>)>,
+    rank: u32,
+}
+
+fn probe(pci: &PciInventory, device: crate::pci::PciDevice) -> Option<Probe> {
     if device.bars[0] & 1 != 0 || !pci.enable_memory_bus_master(device) {
-        return HdaReport::EMPTY;
+        return None;
     }
     let mut base = (device.bars[0] & 0xffff_fff0) as u64;
     if device.bars[0] & 0x6 == 0x4 {
         base |= (device.bars[1] as u64) << 32;
     }
     if base == 0 {
-        return HdaReport::EMPTY;
+        return None;
     }
     let mut report = HdaReport {
         present: true,
@@ -482,7 +600,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     }
     // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     if !wait_for(|| unsafe { r32(base, GCTL) } & 1 == 1) {
-        return report;
+        return None;
     }
     // Codecs announce themselves shortly after reset.
     let start = crate::time::monotonic_nanoseconds();
@@ -492,10 +610,125 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.
     let present = unsafe { r16(base, STATESTS) } & 0x7fff;
     report.codecs = present.count_ones();
-    if present == 0 {
-        return report;
+    let mut best: Option<Probe> = None;
+    for codec in (0..15).filter(|codec| present & (1 << codec) != 0) {
+        state.codec = codec;
+        let codec_id = state.parameter(0, 0x00);
+        crate::serial::format(format_args!(
+            "AEROS_HDA_CODEC controller={:04x}:{:04x} at {:02x}:{:02x}.{} codec={codec} id={codec_id:08x}\n",
+            device.vendor, device.device, device.bus, device.slot, device.function
+        ));
+        // Walk the codec: an audio-output converter, and the best output
+        // pin that connects to it (directly or through one mixer/selector).
+        let root_children = state.parameter(0, 0x04);
+        let (function_start, function_count) = ((root_children >> 16) & 0xff, root_children & 0xff);
+        for function in function_start..function_start + function_count {
+            // The audio function group itself must be powered (D0).
+            let _ = state.verb(function, 0x705, 0);
+            let widgets = state.parameter(function, 0x04);
+            let (first, count) = ((widgets >> 16) & 0xff, widgets & 0xff);
+            let mut converters = [0u32; 16];
+            let mut converter_count = 0;
+            let mut pins = [(0u32, 0u32, 0u32); 16];
+            let mut pin_count = 0;
+            for node in first..first + count {
+                let caps = state.parameter(node, 0x09);
+                let kind = (caps >> 20) & 0xf;
+                if kind == 0 && converter_count < converters.len() {
+                    converters[converter_count] = node;
+                    converter_count += 1;
+                }
+                if kind == 4 && pin_count < pins.len() {
+                    let pin_caps = state.parameter(node, 0x0c);
+                    let config = state.verb(node, 0xf1c, 0).unwrap_or(0);
+                    if pin_caps & (1 << 4) != 0 {
+                        crate::serial::format(format_args!(
+                            "AEROS_HDA_PIN node={node} config={config:08x} rank={}\n",
+                            output_rank(config)
+                        ));
+                        if output_rank(config) > 0 {
+                            pins[pin_count] = (node, config, output_rank(config));
+                            pin_count += 1;
+                        }
+                    }
+                }
+            }
+            for &(candidate, _config, rank) in &pins[..pin_count] {
+                if best.as_ref().is_some_and(|best| best.rank >= rank) {
+                    continue;
+                }
+                let mut list = [0u32; 8];
+                let count = state.connections(candidate, &mut list);
+                let path = list[..count].iter().find_map(|&source| {
+                    if converters[..converter_count].contains(&source) {
+                        return Some((candidate, source, None));
+                    }
+                    let mut second = [0u32; 8];
+                    let mid_count = state.connections(source, &mut second);
+                    second[..mid_count]
+                        .iter()
+                        .find(|node| converters[..converter_count].contains(node))
+                        .map(|&converter| (candidate, converter, Some(source)))
+                });
+                if path.is_some() {
+                    best = Some(Probe {
+                        base,
+                        codec,
+                        report,
+                        path,
+                        rank,
+                    });
+                }
+            }
+        }
     }
-    state.codec = present.trailing_zeros();
+    best.or(Some(Probe {
+        base,
+        codec: state.codec,
+        report,
+        path: None,
+        rank: 0,
+    }))
+}
+
+pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport {
+    // Every HD Audio controller, the graphics card's HDMI audio (AMD/ATI
+    // 1002) last: the one with the best analog output (speakers) wins.
+    let mut chosen: Option<Probe> = None;
+    for pass in 0..2 {
+        for device in pci
+            .devices()
+            .iter()
+            .filter(|device| device.class == 0x04 && device.subclass == 0x03)
+            .filter(|device| (device.vendor == 0x1002) == (pass == 1))
+        {
+            let Some(found) = probe(pci, *device) else {
+                continue;
+            };
+            if chosen
+                .as_ref()
+                .is_none_or(|chosen| found.rank > chosen.rank)
+            {
+                chosen = Some(found);
+            }
+        }
+    }
+    let Some(Probe {
+        base,
+        codec,
+        mut report,
+        path,
+        ..
+    }) = chosen
+    else {
+        return HdaReport::EMPTY;
+    };
+    let mut state = HdaState::EMPTY;
+    state.base = base;
+    state.codec = codec;
+    let Some((pin_node, dac_node, middle)) = path else {
+        return report;
+    };
 
     // One DMA block: the buffer descriptor list, then the audio buffers.
     let buffer_pages = (BDL_ENTRIES * BUFFER_BYTES) as u64 / PAGE_SIZE;
@@ -521,56 +754,6 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
             core::ptr::write_volatile(entry.add(1), BUFFER_BYTES as u64);
         }
     }
-    // Walk the codec: find an audio-output converter and the output pin
-    // that connects to it (directly or through one mixer/selector).
-    let root_children = state.parameter(0, 0x04);
-    let (function_start, function_count) = ((root_children >> 16) & 0xff, root_children & 0xff);
-    let (mut dac, mut pin) = (None, None);
-    'search: for function in function_start..function_start + function_count {
-        let widgets = state.parameter(function, 0x04);
-        let (first, count) = ((widgets >> 16) & 0xff, widgets & 0xff);
-        let mut pins = [0u32; 16];
-        let mut pin_count = 0;
-        for node in first..first + count {
-            let caps = state.parameter(node, 0x09);
-            let kind = (caps >> 20) & 0xf;
-            if kind == 0 && dac.is_none() {
-                dac = Some(node);
-            }
-            if kind == 4 && pin_count < pins.len() {
-                let pin_caps = state.parameter(node, 0x0c);
-                let config = state.verb(node, 0xf1c, 0).unwrap_or(0);
-                let connectivity = (config >> 30) & 3;
-                // Output-capable pin that is physically connected.
-                if pin_caps & (1 << 4) != 0 && connectivity != 1 {
-                    pins[pin_count] = node;
-                    pin_count += 1;
-                }
-            }
-        }
-        let Some(converter) = dac else {
-            continue;
-        };
-        for &candidate in &pins[..pin_count] {
-            let mut list = [0u32; 8];
-            let count = state.connections(candidate, &mut list);
-            for &source in &list[..count] {
-                if source == converter {
-                    pin = Some((candidate, converter, None));
-                    break 'search;
-                }
-                let mut second = [0u32; 8];
-                let mid_count = state.connections(source, &mut second);
-                if second[..mid_count].contains(&converter) {
-                    pin = Some((candidate, converter, Some(source)));
-                    break 'search;
-                }
-            }
-        }
-    }
-    let Some((pin_node, dac_node, middle)) = pin else {
-        return report;
-    };
     report.dac = dac_node;
     report.pin = pin_node;
     report.path_found = true;
@@ -592,7 +775,16 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     state.ready = true;
     *HDA.lock() = state;
 
-    // Self-test: play a tune and confirm the stream position advanced.
+    crate::serial::format(format_args!(
+        "AEROS_HDA_OUTPUT codec={codec} pin={pin_node} dac={dac_node} mixer={}\n",
+        middle.unwrap_or(0)
+    ));
+    // The boot test plays a tune and checks the stream position advanced;
+    // a normal boot stays silent.
+    if !cfg!(feature = "boot-test") {
+        report.verified = report.path_found;
+        return report;
+    }
     play_song(0);
     let start = crate::time::monotonic_nanoseconds();
     let mut position_max = 0u32;

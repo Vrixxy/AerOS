@@ -334,7 +334,9 @@ const PATTERNS: &[Pattern] = &[
     Pattern {
         name: "Rootkit.Linux.Diamorphine",
         class: Class::Malware,
-        all: &[b"diamorphine"],
+        // The bare word is in dictionaries (Aero's voice lexicon); the
+        // rootkit also names the table it hooks.
+        all: &[b"diamorphine", b"sys_call_table"],
     },
     Pattern {
         name: "Rootkit.Linux.Reptile",
@@ -608,6 +610,7 @@ fn import_bytes(data: &[u8]) -> ImportReport {
     // New signatures: files the sweep passed are worth another look.
     forget_swept();
     let mut db = DYN_DB.lock();
+    SIGNATURES_AGE.fetch_add(1, Ordering::AcqRel);
     for raw in data.split(|byte| *byte == b'\n') {
         let Ok(line) = core::str::from_utf8(raw) else {
             report.skipped += 1;
@@ -670,11 +673,13 @@ pub fn signature_count() -> usize {
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack.len() >= needle.len()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
+    let Some(first) = needle.first() else {
+        return false;
+    };
+    haystack
+        .iter()
+        .enumerate()
+        .any(|(at, byte)| byte == first && haystack[at..].starts_with(needle))
 }
 
 /// A cheap, log-free approximation of "this looks encrypted or compressed":
@@ -747,30 +752,78 @@ impl NeedleIndex {
         hits: &mut [u8],
         needle: impl Fn(usize, usize) -> &'static [u8] + Copy,
     ) {
-        for (position, &byte) in window.iter().enumerate() {
-            let from = self.start[byte as usize] as usize;
-            let to = self.start[byte as usize + 1] as usize;
-            if from == to {
-                continue;
-            }
-            let rest = &window[position..];
-            for &(pattern, bit) in &self.entries[from..to] {
-                let mask = 1u8 << bit;
-                if hits[pattern as usize] & mask == 0
-                    && rest.starts_with(needle(pattern as usize, bit as usize))
-                {
-                    hits[pattern as usize] |= mask;
-                }
+        if self.start[256] == 0 {
+            return;
+        }
+        for position in 0..window.len() {
+            self.look_at(&window[position..], hits, needle);
+        }
+    }
+
+    /// Notes the needles that `rest` starts with.
+    fn look_at(
+        &self,
+        rest: &[u8],
+        hits: &mut [u8],
+        needle: impl Fn(usize, usize) -> &'static [u8],
+    ) {
+        let Some(&byte) = rest.first() else {
+            return;
+        };
+        let from = self.start[byte as usize] as usize;
+        let to = self.start[byte as usize + 1] as usize;
+        for &(pattern, bit) in &self.entries[from..to] {
+            let mask = 1u8 << bit;
+            if hits[pattern as usize] & mask == 0
+                && rest.starts_with(needle(pattern as usize, bit as usize))
+            {
+                hits[pattern as usize] |= mask;
             }
         }
     }
 }
 
+/// One bit per pair of bytes some compiled-in needle starts with. Almost no
+/// position of a big file passes it, so almost none is looked at closer.
+struct Pairs([u64; 1024]);
+
+impl Pairs {
+    fn add(&mut self, needle: &[u8]) {
+        match needle {
+            [first, second, ..] => self.set(*first, *second),
+            [only] => (0..=255).for_each(|second| self.set(*only, second)),
+            [] => {}
+        }
+    }
+
+    fn set(&mut self, first: u8, second: u8) {
+        self.0[first as usize * 4 + second as usize / 64] |= 1 << (second % 64);
+    }
+
+    fn has(&self, first: u8, second: u8) -> bool {
+        self.0[first as usize * 4 + second as usize / 64] & (1 << (second % 64)) != 0
+    }
+}
+
 static STATIC_INDEX_READY: AtomicBool = AtomicBool::new(false);
 static STATIC_INDEX_BUILD: TicketLock<()> = TicketLock::new(());
-static mut STATIC_INDEX: NeedleIndex = NeedleIndex::EMPTY;
+static mut STATIC_INDEX: (NeedleIndex, Pairs) = (NeedleIndex::EMPTY, Pairs([0; 1024]));
 
-fn static_index() -> &'static NeedleIndex {
+/// Looks for the compiled-in needles in `window`.
+fn scan_static(window: &[u8], hits: &mut [u8]) {
+    let (index, pairs) = static_index();
+    let needle = |pattern: usize, bit: usize| PATTERNS[pattern].all[bit];
+    for (at, pair) in window.windows(2).enumerate() {
+        if pairs.has(pair[0], pair[1]) {
+            index.look_at(&window[at..], hits, needle);
+        }
+    }
+    if let Some(last) = window.len().checked_sub(1) {
+        index.look_at(&window[last..], hits, needle);
+    }
+}
+
+fn static_index() -> &'static (NeedleIndex, Pairs) {
     if !STATIC_INDEX_READY.load(Ordering::Acquire) {
         let _build = STATIC_INDEX_BUILD.lock();
         if !STATIC_INDEX_READY.load(Ordering::Acquire) {
@@ -783,8 +836,13 @@ fn static_index() -> &'static NeedleIndex {
                         .filter(|(_, needle)| !needle.is_empty())
                         .map(move |(bit, needle)| (needle[0], pattern as u8, bit as u8))
                 }));
+            let mut pairs = Pairs([0; 1024]);
+            PATTERNS
+                .iter()
+                .flat_map(|pattern| pattern.all)
+                .for_each(|needle| pairs.add(needle));
             // SAFETY: written once under the build lock, before the flag.
-            unsafe { *core::ptr::addr_of_mut!(STATIC_INDEX) = built };
+            unsafe { *core::ptr::addr_of_mut!(STATIC_INDEX) = (built, pairs) };
             STATIC_INDEX_READY.store(true, Ordering::Release);
         }
     }
@@ -854,9 +912,7 @@ impl Scanner {
         if !self.eicar_hit && contains(window, &self.eicar) {
             self.eicar_hit = true;
         }
-        static_index().scan(window, &mut self.hits, |pattern, bit| {
-            PATTERNS[pattern].all[bit]
-        });
+        scan_static(window, &mut self.hits);
         {
             let db = DYN_DB.lock();
             let index =
@@ -973,17 +1029,30 @@ pub fn scan_bytes(data: &[u8]) -> Option<Detection> {
     scanner.finish().0
 }
 
+/// One file at a time is read in big pieces (fewer disk commands); a scan
+/// that finds this taken reads in small ones.
+static BIG_PIECE: TicketLock<[u8; 64 * 1024]> = TicketLock::new([0; 64 * 1024]);
+
 /// Scan one file through the VFS.
 pub fn scan_file(path: &str) -> Result<(Option<Detection>, [u8; 32]), vfs::VfsError> {
+    if let Some(mut piece) = BIG_PIECE.try_lock() {
+        return scan_file_through(path, &mut piece[..]);
+    }
+    scan_file_through(path, &mut [0u8; CHUNK])
+}
+
+fn scan_file_through(
+    path: &str,
+    buffer: &mut [u8],
+) -> Result<(Option<Detection>, [u8; 32]), vfs::VfsError> {
     let descriptor = vfs::open_file_raw(path)?;
     let mut scanner = Scanner::new();
-    let mut buffer = [0u8; CHUNK];
     let mut read_total = 0u64;
     let outcome = loop {
-        match vfs::read(descriptor, &mut buffer) {
+        match vfs::read(descriptor, buffer) {
             Ok(0) => break Ok(()),
             Ok(count) => {
-                scanner.feed(&buffer[..count]);
+                scanner.feed(buffer.get(..count).unwrap_or(&[]));
                 read_total += count as u64;
                 if read_total >= MAX_FILE_BYTES {
                     break Ok(());
@@ -1735,19 +1804,106 @@ pub fn on_modified(path: &str) {
     }
 }
 
+/// Contents `on_open` passed, each with the age of the signatures it was
+/// checked against: an unchanged file is not read whole at every open.
+const PASSED_SLOTS: usize = 256;
+type Passed = (crate::datafs::ContentStamp, u64);
+static PASSED: TicketLock<([Passed; PASSED_SLOTS], usize)> =
+    TicketLock::new(([(crate::datafs::ContentStamp::NONE, 0); PASSED_SLOTS], 0));
+/// Goes up whenever signatures are loaded.
+static SIGNATURES_AGE: AtomicU64 = AtomicU64::new(1);
+static OPEN_SCANS: AtomicU64 = AtomicU64::new(0);
+
 /// Someone opens the writable file `path` for reading. False refuses it:
-/// known malware cannot be read (or run) by anything.
-pub fn on_open(path: &str) -> bool {
+/// known malware cannot be read (or run) by anything. `stamp` names its
+/// contents as they were before this call, if they can be named.
+pub fn on_open(path: &str, stamp: Option<crate::datafs::ContentStamp>) -> bool {
     if !realtime_enabled() || in_quarantine(path) {
         return true;
     }
+    // Both taken before the scan: a change during it makes the entry useless.
+    let entry = stamp.map(|stamp| (stamp, SIGNATURES_AGE.load(Ordering::Acquire)));
+    if let Some(entry) = entry
+        && PASSED.lock().0.contains(&entry)
+    {
+        return true;
+    }
+    OPEN_SCANS.fetch_add(1, Ordering::Relaxed);
     match scan_file(path) {
         Ok((Some(found), _)) if found.class == Class::Malware => {
             push_event("Blocked", found.name, path);
             false
         }
-        _ => true,
+        Ok(_) => {
+            if let Some(entry) = entry {
+                let mut passed = PASSED.lock();
+                let next = passed.1;
+                passed.0[next % PASSED_SLOTS] = entry;
+                passed.1 = next.wrapping_add(1);
+            }
+            true
+        }
+        Err(_) => true,
     }
+}
+
+/// AEROS_AV_PASSED: an unchanged file is scanned once, and nothing that can
+/// change what a path holds (a write, a rename over it, a cut, new
+/// signatures) lets malware be opened on the strength of an earlier scan.
+#[cfg(feature = "boot-test")]
+pub fn passed_self_test() -> bool {
+    const CLEAN: &str = "/home/AV_PASSED";
+    const OTHER: &str = "/home/AV_OTHER";
+    if crate::datafs::route("/home").is_none() {
+        crate::serial::line("AEROS_AV_PASSED home=false verified=true");
+        return true;
+    }
+    let scans = || OPEN_SCANS.load(Ordering::Relaxed);
+    let create = |path: &str, data: &[u8]| {
+        vfs::open_file(path, true, true, false, 0o644, true)
+            .ok()
+            .filter(|writer| vfs::write(*writer, data, false) == Ok(data.len()))
+    };
+    let opens = |path: &str| match vfs::open_file(path, false, false, false, 0, false) {
+        Ok(reader) => vfs::close(reader).is_ok(),
+        Err(_) => false,
+    };
+    let harmless = [b'a'; EICAR_LEN];
+    let outcome = (|| {
+        let _ = vfs::close(create(CLEAN, &harmless)?);
+        let start = scans();
+        let once = opens(CLEAN) && opens(CLEAN) && opens(CLEAN) && scans() == start + 1;
+        // Same path, same size, and the writer has not closed it yet.
+        let writer = vfs::open_file(CLEAN, false, false, false, 0o644, true).ok()?;
+        let rewritten = vfs::write_at(writer, 0, &eicar()) == Ok(EICAR_LEN) && !opens(CLEAN);
+        let cleaned = vfs::write_at(writer, 0, &harmless) == Ok(EICAR_LEN)
+            && vfs::close(writer).is_ok()
+            && opens(CLEAN);
+        // Malware moved onto a path that was fine a moment ago.
+        let writer = create(OTHER, &eicar())?;
+        let replaced = vfs::rename(OTHER, CLEAN).is_ok() && !opens(CLEAN);
+        let closed = vfs::truncate(writer, 0).is_ok() && vfs::close(writer).is_ok();
+        let _ = vfs::remove(CLEAN, false);
+        let _ = vfs::close(create(CLEAN, &harmless)?);
+        let passed = opens(CLEAN);
+        let before = scans();
+        import_bytes(b"");
+        let signatures = opens(CLEAN) && scans() == before + 1;
+        Some((
+            once,
+            rewritten && cleaned,
+            replaced && closed,
+            passed && signatures,
+        ))
+    })();
+    let _ = vfs::remove(CLEAN, false);
+    let _ = vfs::remove(OTHER, false);
+    let (once, rewritten, replaced, signatures) = outcome.unwrap_or_default();
+    let verified = once && rewritten && replaced && signatures;
+    crate::serial::format(format_args!(
+        "AEROS_AV_PASSED scanned_once={once} rewrite_refused={rewritten} rename_refused={replaced} new_signatures_rescan={signatures} verified={verified}\n"
+    ));
+    verified
 }
 
 /// Called regularly by the desktop: sweeps the writable folders for
@@ -1797,7 +1953,9 @@ pub fn self_test() -> bool {
     let boundary = scan_bytes(&padded).is_some();
     let clean = scan_bytes(b"#!/bin/sh\necho hello world\nls -l /\n").is_none()
         && scan_bytes(&[0u8; 300]).is_none()
-        && scan_bytes(b"").is_none();
+        && scan_bytes(b"").is_none()
+        && scan_bytes(b"diamorphine\tdaImorfin\n").is_none()
+        && scan_bytes(b"MODULE diamorphine kallsyms sys_call_table").is_some();
     let hash_only = HASHES
         .iter()
         .all(|(_, digest)| digest.iter().any(|&byte| byte != 0));

@@ -224,6 +224,103 @@ fn cleanup_row(pane: Rect) -> Rect {
     Rect::new(pane.x, pane.y + 265, SLIDER_ROW.width, SETTING_ROW.height)
 }
 
+/// Settings > About: the Linux drivers column right of the System box.
+const DRIVER_ROWS: usize = 3;
+
+fn driver_row(pane: Rect, index: usize) -> Rect {
+    Rect::new(pane.x + 250, pane.y + 18 + index as i32 * 36, 140, 32)
+}
+
+fn driver_button(row: Rect) -> Rect {
+    Rect::new(row.right() - 50, row.y + 6, 44, 20)
+}
+
+/// A driver's state in a few words (the full reason is in BOOT.LOG).
+fn driver_status(state: &crate::kmod_files::State) -> &'static str {
+    use crate::kmod_files::State;
+    match state {
+        State::Running => "Running",
+        State::AllowedNextBoot => "Restart to start",
+        State::NotAllowed => "Not allowed",
+        State::Missing(..) => "Needs more Linux",
+        State::WrongKernel => "Wrong kernel",
+        State::Unusable(_) => "Not a driver",
+        State::Failed(_) => "Didn't start",
+    }
+}
+
+fn draw_drivers(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, pane: Rect) {
+    text(
+        painter,
+        layout,
+        font,
+        Point::new(pane.x + 252, pane.y + 2),
+        "Linux drivers",
+        10,
+        INK_SOFT,
+    );
+    let drivers = crate::kmod_files::found();
+    if drivers.is_empty() {
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(pane.x + 252, pane.y + 22),
+            "Add .KO files to /data,",
+            9,
+            INK_SOFT,
+        );
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(pane.x + 252, pane.y + 35),
+            "then restart.",
+            9,
+            INK_SOFT,
+        );
+        return;
+    }
+    for (index, driver) in drivers.iter().take(DRIVER_ROWS).enumerate() {
+        let row = driver_row(pane, index);
+        painter.stroke_rounded_rect(
+            layout.rect(row),
+            layout.radii(CornerRadii::all(12)),
+            1,
+            OUTLINE,
+        );
+        let name: alloc::string::String = driver.name.chars().take(14).collect();
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(row.x + 10, row.y + 4),
+            &name,
+            10,
+            INK,
+        );
+        text(
+            painter,
+            layout,
+            font,
+            Point::new(row.x + 10, row.y + 18),
+            driver_status(&driver.state),
+            9,
+            INK_SOFT,
+        );
+        if let Some(label) = crate::kmod_files::button_label(index, &driver.state) {
+            let button = driver_button(row);
+            painter.stroke_rounded_rect(
+                layout.rect(button),
+                layout.radii(CornerRadii::all(button.height / 2)),
+                1,
+                OUTLINE,
+            );
+            centered_text(painter, layout, font, button, label, 9, INK);
+        }
+    }
+}
+
 fn cleanup_button(pane: Rect) -> Rect {
     Rect::new(
         pane.x + SLIDER_ROW.width + 12,
@@ -231,6 +328,75 @@ fn cleanup_button(pane: Rect) -> Rect {
         120,
         SETTING_ROW.height,
     )
+}
+
+/// Settings > About: the AerOS data partition, under Clean up.
+fn data_row(pane: Rect) -> Rect {
+    let above = cleanup_row(pane);
+    Rect::new(
+        above.x,
+        above.y + below(SETTING_ROW.height),
+        above.width,
+        above.height,
+    )
+}
+
+fn data_button(pane: Rect) -> Rect {
+    let above = cleanup_button(pane);
+    Rect::new(above.x, data_row(pane).y, above.width, above.height)
+}
+
+fn data_button_label(status: crate::datapart::Status) -> Option<&'static str> {
+    use crate::datapart::Status;
+    match status {
+        Status::None => None,
+        Status::Offer(_) => Some("Use for AerOS"),
+        Status::Mounted(_) => Some("Stop using"),
+        Status::Missing => Some("Forget"),
+    }
+}
+
+fn draw_data_disk(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, pane: Rect) {
+    use crate::datapart::Status;
+    let status = crate::datapart::status();
+    let Some(label) = data_button_label(status) else {
+        return;
+    };
+    let mut text = ClockBuffer56::new();
+    match status {
+        Status::Offer(candidate) => {
+            let _ = write!(text, "{}, ", candidate.label_str());
+            push_size(&mut text, candidate.bytes());
+            let _ = text.write_str(", not used yet");
+        }
+        Status::Mounted(candidate) => {
+            let _ = write!(text, "{}, ", candidate.label_str());
+            let slot = crate::datafs::MOUNT_SLOTS - 1;
+            if let Some(info) = crate::datafs::mount_info(slot) {
+                push_size(&mut text, info.free_bytes);
+                let _ = text.write_str(" free, in Files");
+            }
+        }
+        Status::Missing => {
+            let _ = text.write_str("Not found on this disk");
+        }
+        Status::None => {}
+    }
+    draw_info_box(
+        painter,
+        layout,
+        font,
+        data_row(pane),
+        &[("Data disk", text.as_str())],
+    );
+    let button = data_button(pane);
+    painter.stroke_rounded_rect(
+        layout.rect(button),
+        layout.radii(CornerRadii::all(button.height / 2)),
+        1,
+        OUTLINE,
+    );
+    centered_text(painter, layout, font, button, label, 12, INK);
 }
 
 /// The folders the cleaner empties: (path, folders inside go too).
@@ -345,6 +511,19 @@ impl DesktopState {
         }
     }
 
+    fn data_disk_press(&mut self, status: crate::datapart::Status) {
+        use crate::datapart::Status;
+        let result = match status {
+            Status::Offer(candidate) => {
+                crate::datapart::choose(&candidate).map(|()| "Ready. It is in Files as AerOS data.")
+            }
+            Status::Mounted(_) | Status::Missing => crate::datapart::stop()
+                .map(|()| "AerOS stopped using it. Its files are still on it."),
+            Status::None => return,
+        };
+        crate::notify::push(1, "Data disk", result.unwrap_or_else(|error| error));
+    }
+
     pub(super) fn clean_up_now(&mut self) {
         let (bytes, items) = clean_up_storage();
         forget_cleanable();
@@ -422,6 +601,24 @@ impl DesktopState {
             PAGE_TIME => crate::settings::set_timezone(index),
             _ => {}
         }
+    }
+
+    /// Once per main-loop turn. The microphone is only on while its test is
+    /// on screen: leaving the page, the app or the desktop turns it off.
+    pub(super) fn mic_tick(&mut self, now: u64) {
+        if !crate::acp_mic::running() {
+            return;
+        }
+        if self.screen != Screen::Desktop
+            || self.app != DesktopApp::Settings
+            || self.settings_home
+            || self.settings_page != PAGE_SOUND
+        {
+            crate::acp_mic::stop();
+            return;
+        }
+        crate::acp_mic::note_progress(now);
+        self.motion_until_ns = self.motion_until_ns.max(now + 200_000_000);
     }
 
     pub(super) fn settings_show_page(&mut self, page: u8) {
@@ -533,6 +730,14 @@ impl DesktopState {
                     self.toggle_mute_quietly();
                     return Some(DesktopAction::Redraw);
                 }
+                if crate::acp_mic::present() && mic_toggle(pane).contains(point) {
+                    if crate::acp_mic::running() {
+                        crate::acp_mic::stop();
+                    } else {
+                        crate::acp_mic::start();
+                    }
+                    return Some(DesktopAction::Redraw);
+                }
             }
             PAGE_KEYBOARD | PAGE_TIME => {
                 if page == PAGE_TIME && time_toggle(pane).contains(point) {
@@ -585,6 +790,21 @@ impl DesktopState {
                 if cleanup_button(pane).contains(point) {
                     self.clean_up_now();
                     return Some(DesktopAction::Redraw);
+                }
+                let status = crate::datapart::status();
+                if data_button_label(status).is_some() && data_button(pane).contains(point) {
+                    self.data_disk_press(status);
+                    return Some(DesktopAction::Redraw);
+                }
+                let drivers = crate::kmod_files::found();
+                for (index, driver) in drivers.iter().take(DRIVER_ROWS).enumerate() {
+                    let row = driver_row(pane, index);
+                    if crate::kmod_files::button_label(index, &driver.state).is_some()
+                        && driver_button(row).contains(point)
+                        && crate::kmod_files::press(index)
+                    {
+                        return Some(DesktopAction::Redraw);
+                    }
                 }
             }
             PAGE_ACCOUNT => {
@@ -845,6 +1065,56 @@ fn draw_info_box(
     }
 }
 
+/// The microphone's switch in Settings > Sound, and what it hears.
+const MIC_TOGGLE_Y: i32 = below(SLIDER_ROW.height) + below(SETTING_ROW.height);
+
+fn mic_toggle(pane: Rect) -> Rect {
+    Rect::new(
+        pane.x,
+        pane.y + MIC_TOGGLE_Y,
+        SLIDER_ROW.width,
+        SETTING_ROW.height,
+    )
+}
+
+fn draw_mic_test(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, pane: Rect) {
+    let running = crate::acp_mic::running();
+    draw_toggle_row(
+        painter,
+        layout,
+        font,
+        mic_toggle(pane),
+        "Test microphone",
+        running,
+    );
+    let below_toggle = pane.y + MIC_TOGGLE_Y + below(SETTING_ROW.height);
+    if !running {
+        if crate::acp_mic::failure().is_some() {
+            text(
+                painter,
+                layout,
+                font,
+                Point::new(pane.x + 12, below_toggle),
+                "It didn't start. MIC.LOG on the AerOS partition says why.",
+                9,
+                INK,
+            );
+        }
+        return;
+    }
+    let track = Rect::new(pane.x + 12, below_toggle + 4, SLIDER_ROW.width - 24, 8);
+    let round = layout.radii(CornerRadii::all(4));
+    painter.fill_rounded_rect(layout.rect(track), round, Rgba::new(255, 255, 255, 40));
+    let heard = track.width * i32::from(crate::acp_mic::level()) / 100;
+    if heard > 0 {
+        painter.fill_rounded_rect(
+            layout.rect(Rect::new(track.x, track.y, heard.max(8), track.height)),
+            round,
+            ON,
+        );
+    }
+}
+
 fn draw_slider_row(
     painter: &mut Painter<'_>,
     layout: Layout,
@@ -899,6 +1169,7 @@ fn draw_page_icon(painter: &mut Painter<'_>, layout: Layout, page: usize, row: R
         0 => Some(9),
         1 => Some(10),
         2 => Some(15),
+        3 => Some(14),
         4 => Some(16),
         5 => Some(17),
         6 => Some(18),
@@ -1023,51 +1294,7 @@ fn draw_sidebar_icon(painter: &mut Painter<'_>, layout: Layout, page: usize, ico
         6 => 18,
         7 => 19,
         8 => 20,
-        3 => {
-            // A speaker with two sound waves, at the size of the other icons.
-            let box_ = layout.rect(icon);
-            let (w, h) = (box_.width, box_.height);
-            let at = |x: i32, y: i32, width: i32, height: i32| {
-                Rect::new(
-                    box_.x + w * x / 100,
-                    box_.y + h * y / 100,
-                    (w * width / 100).max(1),
-                    (h * height / 100).max(1),
-                )
-            };
-            let accent = Rgba::opaque(47, 140, 245);
-            painter.fill_rounded_rect(at(4, 34, 26, 32), CornerRadii::all(w / 20), accent);
-            for step in 0..8 {
-                let grow = step * 4;
-                painter.fill_rounded_rect(
-                    at(26 + step * 3, 34 - grow, 4, 32 + grow * 2),
-                    CornerRadii::all(0),
-                    accent,
-                );
-            }
-            let thin = (w / 14).max(1) as u8;
-            for (index, size) in [36, 60].iter().enumerate() {
-                let ring = at(
-                    40 + index as i32 * 4 - size / 2 + 18,
-                    50 - size / 2,
-                    *size,
-                    *size,
-                );
-                let clip = painter.clip();
-                let right = Rect::new(box_.x + w * 62 / 100 + index as i32 * w / 10, box_.y, w, h);
-                if let Some(visible) = clip.intersect(right) {
-                    let _ = painter.set_clip(visible);
-                    painter.stroke_rounded_rect(
-                        ring,
-                        CornerRadii::all(ring.width / 2),
-                        thin,
-                        accent,
-                    );
-                    let _ = painter.set_clip(clip);
-                }
-            }
-            return;
-        }
+        3 => 14,
         _ => {
             let row = Rect::new(icon.x - 4, icon.y, icon.width, icon.height);
             draw_page_icon(painter, layout, page, row);
@@ -1632,6 +1859,9 @@ pub(super) fn draw_settings(
                 "Sound",
                 !state.muted,
             );
+            if crate::acp_mic::present() {
+                draw_mic_test(painter, layout, font, pane);
+            }
         }
         PAGE_KEYBOARD | PAGE_TIME => {
             if page == PAGE_TIME {
@@ -1909,6 +2139,8 @@ pub(super) fn draw_settings(
                 OUTLINE,
             );
             centered_text(painter, layout, font, button, "Clean up", 12, INK);
+            draw_data_disk(painter, layout, font, pane);
+            draw_drivers(painter, layout, font, pane);
         }
     }
     if entering < 1_000 {

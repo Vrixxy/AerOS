@@ -2,7 +2,7 @@ use super::*;
 
 // ---------------------------------------------------------------- icons
 
-fn isqrt(value: i64) -> i64 {
+pub(super) fn isqrt(value: i64) -> i64 {
     if value <= 0 {
         return 0;
     }

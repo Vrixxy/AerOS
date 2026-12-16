@@ -59,7 +59,7 @@ fn headers_are_read() {
     assert_eq!(pe.entry_rva, 0x1000);
     assert_eq!((pe.reloc_rva, pe.reloc_size), (0x2000, 0x10));
     assert_eq!(pe.section_count, 2);
-    assert_eq!(pe.sections[0], Section { rva: 0x1000, virtual_size: 0x1000, raw_size: 0x1000 });
+    assert_eq!((pe.sections[0].rva, pe.sections[0].virtual_size, pe.sections[0].raw_size), (0x1000, 0x1000, 0x1000));
     assert!(parse(b"not a pe").is_none());
     assert!(parse(&[0u8; 4096]).is_none());
 }

@@ -23,6 +23,8 @@ linux-smp = ["linux-guest"]
 linux-drivers = []
 # Shows the boot log on the screen until the desktop starts (no serial port).
 screen-log = []
+# With no account: opens the desktop, types to Aero and puts its answers on the serial line (tools/live-aero.ps1). Never in an installed kernel.
+aero-probe = []
 
 [dependencies]
 

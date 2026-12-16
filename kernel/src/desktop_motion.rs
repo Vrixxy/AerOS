@@ -31,6 +31,22 @@ pub(super) const SETTLE: Spring = Spring {
     damping: 36,
 };
 
+/// A landed drop spreading into a pane: height first and bouncy, width a
+/// beat later and a little softer, so the two wobble out of step like jelly.
+pub(super) const JELLY_TALL: Spring = Spring {
+    stiffness: 210,
+    damping: 17,
+};
+pub(super) const JELLY_WIDE: Spring = Spring {
+    stiffness: 150,
+    damping: 15,
+};
+/// A quick shiver, for a pane that takes in something new.
+pub(super) const JIGGLE: Spring = Spring {
+    stiffness: 520,
+    damping: 16,
+};
+
 const UNIT: i64 = 1_000;
 const MAX_STEPS: u64 = 3_000;
 

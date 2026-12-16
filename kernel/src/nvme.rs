@@ -15,6 +15,12 @@ const CQ_ENTRY_BYTES: usize = 16;
 const READY_TIMEOUT: usize = 20_000_000;
 const COMMAND_TIMEOUT: usize = 40_000_000;
 const MAX_TRANSFER: u32 = 128 * 1024;
+const TRANSFER_PAGES: u64 = MAX_TRANSFER as u64 / PAGE_SIZE;
+/// Commands a big read keeps the disk busy with at once.
+const BULK_COMMANDS: usize = 8;
+/// Their buffers, then a page each for the lists of those buffers' pages.
+const BULK_PAGES: u64 = BULK_COMMANDS as u64 * (TRANSFER_PAGES + 1);
+const _: () = assert!(BULK_COMMANDS < QUEUE_ENTRIES);
 
 const REG_CAP: usize = 0x00;
 const REG_CC: usize = 0x14;
@@ -90,6 +96,8 @@ struct NvmeState {
     queues: [Queue; 2],
     data: u64,
     prp_list: u64,
+    /// `BULK_PAGES` of DMA memory for big reads; 0 when it can't be used.
+    bulk: u64,
     max_bytes: u32,
     command_id: u16,
     sectors: u64,
@@ -104,6 +112,7 @@ impl NvmeState {
         queues: [Queue::EMPTY; 2],
         data: 0,
         prp_list: 0,
+        bulk: 0,
         max_bytes: PAGE_SIZE as u32,
         command_id: 0,
         sectors: 0,
@@ -158,7 +167,23 @@ fn wait_for(mut condition: impl FnMut() -> bool, limit: usize) -> bool {
 impl NvmeState {
     /// Runs one command on queue `queue_id` (0 = admin, 1 = I/O) and returns
     /// its completion status (0 = success).
-    fn submit(&mut self, queue_id: usize, mut command: [u32; 16]) -> Option<u32> {
+    fn submit(&mut self, queue_id: usize, command: [u32; 16]) -> Option<u32> {
+        let wanted = self.push(queue_id, command);
+        self.ring(queue_id);
+        // Completions are taken in order until this command's own (by its
+        // id): a late answer to one that timed out earlier is passed over,
+        // never mistaken for this one.
+        for _ in 0..QUEUE_ENTRIES {
+            let (id, status) = self.next_completion(queue_id)?;
+            if id == wanted {
+                return Some(status);
+            }
+        }
+        None
+    }
+
+    /// Puts a command in the queue and returns its id; `ring` starts it.
+    fn push(&mut self, queue_id: usize, mut command: [u32; 16]) -> u16 {
         self.command_id = self.command_id.wrapping_add(1);
         command[0] = (command[0] & 0xffff) | (self.command_id as u32) << 16;
         let queue = &mut self.queues[queue_id];
@@ -168,45 +193,82 @@ impl NvmeState {
             unsafe { core::ptr::write_volatile((slot + index * 4) as *mut u32, *word) };
         }
         queue.tail = (queue.tail + 1) % QUEUE_ENTRIES;
+        self.command_id
+    }
+
+    /// Tells the controller about the commands pushed so far.
+    fn ring(&self, queue_id: usize) {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        let base = self.base;
         let doorbell = DOORBELLS + 2 * queue_id * self.stride;
         // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
-        unsafe { write32(base, doorbell, queue.tail as u32) };
-        let completion_doorbell = DOORBELLS + (2 * queue_id + 1) * self.stride;
-        let wanted = self.command_id as u32;
-        // Completions are taken in order until this command's own (by its
-        // id): a late answer to one that timed out earlier is passed over,
-        // never mistaken for this one.
-        for _ in 0..QUEUE_ENTRIES {
-            let entry = (queue.completion + (queue.head * CQ_ENTRY_BYTES) as u64) as usize;
-            let expected = queue.phase;
-            let mut dword3 = 0;
-            let completed = wait_for(
-                || {
-                    // SAFETY: a completion entry of this queue's ring (driver-owned DMA memory).
-                    dword3 = unsafe { core::ptr::read_volatile((entry + 12) as *const u32) };
-                    (dword3 >> 16) & 1 == expected as u32
-                },
-                COMMAND_TIMEOUT,
-            );
-            if !completed {
-                return None;
+        unsafe { write32(self.base, doorbell, self.queues[queue_id].tail as u32) };
+    }
+
+    /// Waits for the next completion: the command's id and its status.
+    fn next_completion(&mut self, queue_id: usize) -> Option<(u16, u32)> {
+        let base = self.base;
+        let doorbell = DOORBELLS + (2 * queue_id + 1) * self.stride;
+        let queue = &mut self.queues[queue_id];
+        let entry = (queue.completion + (queue.head * CQ_ENTRY_BYTES) as u64) as usize;
+        let expected = queue.phase;
+        let mut dword3 = 0;
+        let completed = wait_for(
+            || {
+                // SAFETY: a completion entry of this queue's ring (driver-owned DMA memory).
+                dword3 = unsafe { core::ptr::read_volatile((entry + 12) as *const u32) };
+                (dword3 >> 16) & 1 == expected as u32
+            },
+            COMMAND_TIMEOUT,
+        );
+        if !completed {
+            return None;
+        }
+        queue.head = (queue.head + 1) % QUEUE_ENTRIES;
+        if queue.head == 0 {
+            queue.phase = !queue.phase;
+        }
+        // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
+        unsafe { write32(base, doorbell, queue.head as u32) };
+        Some((dword3 as u16, dword3 >> 17))
+    }
+
+    /// Waits for `count` commands pushed one after another from id `first`
+    /// on, which may finish in any order; false if one failed or none came.
+    fn finish_run(&mut self, first: u16, count: usize) -> bool {
+        let mut left = count;
+        let mut worked = true;
+        for _ in 0..2 * QUEUE_ENTRIES {
+            if left == 0 {
+                return worked;
             }
-            queue.head = (queue.head + 1) % QUEUE_ENTRIES;
-            if queue.head == 0 {
-                queue.phase = !queue.phase;
-            }
-            // SAFETY: a register of this controller's mapped BAR, at an NVMe-defined offset.
-            unsafe { write32(base, completion_doorbell, queue.head as u32) };
-            if dword3 & 0xffff == wanted & 0xffff {
-                return Some(dword3 >> 17);
+            let Some((id, status)) = self.next_completion(1) else {
+                // It may still write to its buffer: that is not used again.
+                self.bulk = 0;
+                return false;
+            };
+            if (id.wrapping_sub(first) as usize) < count {
+                left -= 1;
+                worked &= status == 0;
             }
         }
-        None
+        left == 0 && worked
     }
 
     fn transfer_phys(&mut self, write: bool, lba: u64, sectors: u32, phys: u64) -> bool {
+        self.transfer_command(write, lba, sectors, phys, self.prp_list)
+            .is_some_and(|command| self.submit(1, command) == Some(0))
+    }
+
+    /// The command that moves `sectors` to or from `phys`; `list` is a page
+    /// for the list of its pages. `None` when it can't be one command.
+    fn transfer_command(
+        &self,
+        write: bool,
+        lba: u64,
+        sectors: u32,
+        phys: u64,
+        list: u64,
+    ) -> Option<[u32; 16]> {
         let bytes = sectors as u64 * self.sector_bytes as u64;
         if !self.ready
             || sectors == 0
@@ -216,7 +278,7 @@ impl NvmeState {
                 .checked_add(sectors as u64)
                 .is_none_or(|end| end > self.sectors)
         {
-            return false;
+            return None;
         }
         let first_page = phys & !(PAGE_SIZE - 1);
         let pages = ((phys - first_page) + bytes).div_ceil(PAGE_SIZE);
@@ -225,11 +287,11 @@ impl NvmeState {
             2 => first_page + PAGE_SIZE,
             _ => {
                 for index in 1..pages {
-                    let entry = (self.prp_list + (index - 1) * 8) as usize as *mut u64;
-                    // SAFETY: the driver's PRP list page; `index` < `pages` <= 33 (transfers are capped at 128 KiB).
+                    let entry = (list + (index - 1) * 8) as usize as *mut u64;
+                    // SAFETY: one of the driver's PRP list pages; `index` < `pages` <= 33 (transfers are capped at 128 KiB).
                     unsafe { core::ptr::write_volatile(entry, first_page + index * PAGE_SIZE) };
                 }
-                self.prp_list
+                list
             }
         };
         let mut command = [0u32; 16];
@@ -242,7 +304,7 @@ impl NvmeState {
         command[10] = lba as u32;
         command[11] = (lba >> 32) as u32;
         command[12] = sectors - 1;
-        self.submit(1, command) == Some(0)
+        Some(command)
     }
 
     fn transfer(&mut self, write: bool, lba: u64, sectors: u32, buffer: &mut [u8]) -> bool {
@@ -303,6 +365,59 @@ pub fn read_phys(lba: u64, sectors: u32, phys: u64) -> bool {
     NVME.lock().transfer_phys(false, lba, sectors, phys)
 }
 
+/// Reads a run of 512-byte sectors of any length into `buffer` with as few
+/// commands as the controller allows, several at once.
+pub fn read_bulk(lba: u64, buffer: &mut [u8]) -> bool {
+    let mut state = NVME.lock();
+    let step = (state.max_bytes.min(MAX_TRANSFER) as usize) & !0xfff;
+    if state.sector_bytes != 512
+        || state.bulk == 0
+        || step == 0
+        || !buffer.len().is_multiple_of(512)
+    {
+        return false;
+    }
+    let bulk = state.bulk;
+    let place = |index: usize| bulk + index as u64 * u64::from(MAX_TRANSFER);
+    let lists = place(BULK_COMMANDS);
+    let mut at = lba;
+    for run in buffer.chunks_mut(step * BULK_COMMANDS) {
+        let mut commands = [[0u32; 16]; BULK_COMMANDS];
+        let mut count = 0;
+        for (index, part) in run.chunks(step).enumerate() {
+            let sectors = (part.len() / 512) as u32;
+            let list = lists + index as u64 * PAGE_SIZE;
+            let Some(command) = state.transfer_command(false, at, sectors, place(index), list)
+            else {
+                return false;
+            };
+            commands[index] = command;
+            count += 1;
+            at += u64::from(sectors);
+        }
+        let first = state.command_id.wrapping_add(1);
+        for command in commands.iter().take(count) {
+            state.push(1, *command);
+        }
+        state.ring(1);
+        if !state.finish_run(first, count) {
+            return false;
+        }
+        for (index, part) in run.chunks_mut(step).enumerate() {
+            // SAFETY: the driver's bulk DMA memory holds `MAX_TRANSFER` bytes
+            // per command and `part` is at most `step` of them.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    place(index) as usize as *const u8,
+                    part.as_mut_ptr(),
+                    part.len(),
+                );
+            }
+        }
+    }
+    true
+}
+
 pub fn write_phys(lba: u64, sectors: u32, phys: u64) -> bool {
     NVME.lock().transfer_phys(true, lba, sectors, phys)
 }
@@ -321,6 +436,30 @@ pub fn write(lba: u64, sectors: u32, buffer: &[u8]) -> bool {
     }
     copy[..bytes].copy_from_slice(&buffer[..bytes]);
     NVME.lock().transfer(true, lba, sectors, &mut copy)
+}
+
+/// Whether one big read gives the same bytes as reads of a page each, with
+/// `pattern` put at a sector past the first command's reach. Only for the
+/// test image.
+fn bulk_matches(bytes: usize, pattern: &[u8]) -> bool {
+    const COUNT: usize = 2 * BULK_COMMANDS * MAX_TRANSFER as usize / 512 + 301;
+    if bytes != 512 || sectors() < COUNT as u64 {
+        return true;
+    }
+    let Some(mut whole) = crate::memory::PageBuffer::new(COUNT * 512) else {
+        return false;
+    };
+    let last = COUNT as u64 - 1;
+    if !write(last, 1, &pattern[..512]) || !read_bulk(0, whole.as_mut_slice()) {
+        return false;
+    }
+    let mut sector = [0u8; 512];
+    whole
+        .as_slice()
+        .chunks(512)
+        .zip(0u64..)
+        .all(|(part, lba)| read(lba, 1, &mut sector) && part == sector)
+        && whole.as_slice().ends_with(&pattern[..512])
 }
 
 pub fn sectors() -> u64 {
@@ -427,12 +566,18 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
     if !wait_for(|| unsafe { read32(base, REG_CSTS) } & 1 == 0, READY_TIMEOUT) {
         return report;
     }
-    let Some(dma) = frames.allocate_dma(7, 1) else {
+    let Some(dma) = frames.allocate_dma(7 + BULK_PAGES, 1) else {
         return report;
     };
     let memory = dma.address();
-    // SAFETY: the 7-page DMA block just allocated for this controller.
-    unsafe { core::ptr::write_bytes(memory as usize as *mut u8, 0, 7 * PAGE_SIZE as usize) };
+    // SAFETY: the DMA block just allocated for this controller.
+    unsafe {
+        core::ptr::write_bytes(
+            memory as usize as *mut u8,
+            0,
+            ((7 + BULK_PAGES) * PAGE_SIZE) as usize,
+        )
+    };
     let mut state = NvmeState::EMPTY;
     state.base = base;
     state.stride = stride;
@@ -449,6 +594,7 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
     state.data = memory + 4 * PAGE_SIZE;
     let identify_page = memory + 5 * PAGE_SIZE;
     state.prp_list = memory + 6 * PAGE_SIZE;
+    state.bulk = memory + 7 * PAGE_SIZE;
     // SAFETY: registers of this controller's mapped BAR, at NVMe-defined offsets.
     unsafe {
         let entries = QUEUE_ENTRIES as u32 - 1;
@@ -560,7 +706,8 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> NvmeReport
         && report.sectors > 2
         && write(2, 1, &pattern[..bytes])
         && read(2, 1, &mut readback[..bytes])
-        && readback[..bytes] == pattern[..bytes];
+        && readback[..bytes] == pattern[..bytes]
+        && bulk_matches(bytes, &pattern);
     report.verified = report.identify && report.io_queue && report.read && report.write_probe;
     report
 }

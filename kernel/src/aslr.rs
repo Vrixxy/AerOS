@@ -24,7 +24,11 @@ pub struct Section {
     pub rva: usize,
     pub virtual_size: usize,
     pub raw_size: usize,
+    pub name: [u8; 8],
+    pub characteristics: u32,
 }
+
+const DISCARDABLE: u32 = 0x0200_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pe {
@@ -85,6 +89,8 @@ pub fn parse(headers: &[u8]) -> Option<Pe> {
             virtual_size: le32(headers, entry + 8)?,
             rva: le32(headers, entry + 12)?,
             raw_size: le32(headers, entry + 16)?,
+            name: headers.get(entry..entry + 8)?.try_into().ok()?,
+            characteristics: le32(headers, entry + 36)? as u32,
         };
     }
     Some(Pe {
@@ -96,6 +102,34 @@ pub fn parse(headers: &[u8]) -> Option<Pe> {
         sections,
         section_count,
     })
+}
+
+impl Pe {
+    /// The section called `name` (the 8-byte, zero-padded header field).
+    pub fn section(&self, name: &[u8]) -> Option<&Section> {
+        self.sections
+            .get(..self.section_count)?
+            .iter()
+            .find(|section| section.name.split(|&b| b == 0).next() == Some(name))
+    }
+
+    /// Whether shim can start this image from AerOS's own boot entry: it has
+    /// an SBAT section, and the relocation table is not discardable (shim's
+    /// loader leaves discardable sections out, and the kernel's own
+    /// relocation reads the table from memory).
+    pub fn shim_ready(&self, sbat: &[u8]) -> bool {
+        let has_sbat = self
+            .section(b".sbat")
+            .is_some_and(|section| section.virtual_size >= 7)
+            && sbat.starts_with(b"sbat,1,");
+        let reloc_kept = self.reloc_size > 0
+            && self.sections[..self.section_count].iter().any(|section| {
+                section.rva <= self.reloc_rva
+                    && self.reloc_rva < section.rva.saturating_add(section.virtual_size)
+                    && section.characteristics & DISCARDABLE == 0
+            });
+        has_sbat && reloc_kept
+    }
 }
 
 /// A slot start chosen uniformly among every `ALIGNMENT`-aligned position at

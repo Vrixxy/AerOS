@@ -73,7 +73,7 @@ pub struct Report {
     pub bound: u32,
     poll: Option<extern "sysv64" fn()>,
     backlight: Option<extern "sysv64" fn(u32) -> i32>,
-    wait_vblank: Option<extern "sysv64" fn() -> i32>,
+    vblank: Option<extern "sysv64" fn(i32) -> i64>,
     gpu_glass_buffers: Option<extern "sysv64" fn(*mut *mut u32, *mut *mut u32) -> u32>,
     gpu_glass: Option<extern "sysv64" fn(*const GlassArgs) -> i32>,
     gpu_frame: Option<extern "sysv64" fn(u32, *mut *mut u32, *mut u64) -> i32>,
@@ -412,33 +412,53 @@ pub fn gpu_glass(args: &GlassArgs) -> bool {
 
 static POLL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static BACKLIGHT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static WAIT_VBLANK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static VBLANK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static VBLANK_MISSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// Waits for the taken-over screen's next vblank, so a frame copied in from
 /// the top stays ahead of the scanout. Gives up after repeated timeouts.
-pub fn wait_vblank() -> bool {
-    let address = WAIT_VBLANK.load(core::sync::atomic::Ordering::Acquire);
-    if address == 0 || VBLANK_MISSES.load(Relaxed) >= 5 {
+/// `meanwhile` runs between looks at the screen, outside the module.
+pub fn wait_vblank(mut meanwhile: impl FnMut()) -> bool {
+    const TIMEOUT_NS: u64 = 20_000_000;
+    let (address, poll) = (
+        VBLANK.load(core::sync::atomic::Ordering::Acquire),
+        POLL.load(core::sync::atomic::Ordering::Acquire),
+    );
+    if address == 0 || poll == 0 || VBLANK_MISSES.load(Relaxed) >= 5 {
         return false;
     }
-    // SAFETY: the module's `aeros_display_wait_vblank`, set by `initialize`.
-    let wait: extern "sysv64" fn() -> i32 = unsafe { core::mem::transmute(address) };
-    match locked(|| wait()) {
-        0 => {
-            VBLANK_MISSES.store(0, Relaxed);
-            true
-        }
-        -19 => false,
-        _ => {
-            if VBLANK_MISSES.fetch_add(1, Relaxed) == 4 {
-                log_line(format_args!(
-                    "display: vblank waits time out, presenting unsynced"
-                ));
-            }
-            false
-        }
+    // SAFETY: the module's `aeros_display_vblank`, set by `initialize`.
+    let vblank: extern "sysv64" fn(i32) -> i64 = unsafe { core::mem::transmute(address) };
+    // SAFETY: the module's `aeros_linux_poll`, set by `initialize`.
+    let poll: extern "sysv64" fn() = unsafe { core::mem::transmute(poll) };
+    let first = locked(|| vblank(1));
+    if first < 0 {
+        return false;
     }
+    let started = crate::time::monotonic_nanoseconds();
+    let came = loop {
+        // The counter moves when the module handles its interrupt.
+        let count = locked(|| {
+            poll();
+            vblank(0)
+        });
+        if count != first {
+            break true;
+        }
+        if crate::time::monotonic_nanoseconds().saturating_sub(started) > TIMEOUT_NS {
+            break false;
+        }
+        meanwhile();
+    };
+    locked(|| vblank(-1));
+    if came {
+        VBLANK_MISSES.store(0, Relaxed);
+    } else if VBLANK_MISSES.fetch_add(1, Relaxed) == 4 {
+        log_line(format_args!(
+            "display: vblank waits time out, presenting unsynced"
+        ));
+    }
+    came
 }
 
 /// Sets a Linux display driver's panel backlight; false when none has one.
@@ -1201,9 +1221,9 @@ pub fn initialize(
         BACKLIGHT.store(backlight as usize, core::sync::atomic::Ordering::Release);
     }
     if result == 0
-        && let Some(wait) = report.wait_vblank
+        && let Some(vblank) = report.vblank
     {
-        WAIT_VBLANK.store(wait as usize, core::sync::atomic::Ordering::Release);
+        VBLANK.store(vblank as usize, core::sync::atomic::Ordering::Release);
     }
     if result == 0
         && let (Some(buffers), Some(run)) = (report.gpu_glass_buffers, report.gpu_glass)

@@ -8,14 +8,19 @@ pub struct Partition {
     pub sectors: u64,
     pub kind: u8,
     pub bootable: bool,
+    /// GPT partition type and unique partition GUID (zero on MBR disks).
+    pub type_guid: [u8; 16],
+    pub unique_guid: [u8; 16],
 }
 
 impl Partition {
-    const EMPTY: Self = Self {
+    pub const EMPTY: Self = Self {
         first_lba: 0,
         sectors: 0,
         kind: 0,
         bootable: false,
+        type_guid: [0; 16],
+        unique_guid: [0; 16],
     };
 
     pub fn end_lba(&self) -> u64 {
@@ -104,6 +109,7 @@ pub fn inspect(disk_sectors: u64) -> PartitionReport {
                     sectors,
                     kind,
                     bootable: status == 0x80,
+                    ..Partition::EMPTY
                 },
             )
         {
@@ -115,12 +121,22 @@ pub fn inspect(disk_sectors: u64) -> PartitionReport {
 }
 
 fn inspect_gpt(disk_sectors: u64) -> PartitionReport {
+    inspect_gpt_with(disk_sectors, crate::blockdev::read_sector)
+}
+
+/// Reads and checks the GPT of a disk of `disk_sectors` sectors through
+/// `read` (header and entry CRCs, entries inside the usable area, no
+/// overlaps).
+pub fn inspect_gpt_with(
+    disk_sectors: u64,
+    mut read: impl FnMut(u64, &mut [u8; 512]) -> bool,
+) -> PartitionReport {
     let mut report = PartitionReport {
         gpt: true,
         ..PartitionReport::EMPTY
     };
     let mut header = [0u8; 512];
-    if !crate::blockdev::read_sector(1, &mut header) || header[..8] != *b"EFI PART" {
+    if !read(1, &mut header) || header[..8] != *b"EFI PART" {
         return report;
     }
     let header_size = read_u32(&header, 12) as usize;
@@ -161,7 +177,7 @@ fn inspect_gpt(disk_sectors: u64) -> PartitionReport {
     let mut remaining = total_bytes as usize;
     let mut entry_sector = [0u8; 512];
     for sector_index in 0..sectors {
-        if !crate::blockdev::read_sector(entry_lba + sector_index as u64, &mut entry_sector) {
+        if !read(entry_lba + sector_index as u64, &mut entry_sector) {
             return report;
         }
         let count = remaining.min(512);
@@ -175,9 +191,7 @@ fn inspect_gpt(disk_sectors: u64) -> PartitionReport {
         let byte_offset = index as u64 * entry_size as u64;
         let lba = entry_lba + byte_offset / 512;
         let within = (byte_offset % 512) as usize;
-        if within + entry_size as usize > 512
-            || !crate::blockdev::read_sector(lba, &mut entry_sector)
-        {
+        if within + entry_size as usize > 512 || !read(lba, &mut entry_sector) {
             return report;
         }
         let entry = &entry_sector[within..within + entry_size as usize];
@@ -189,6 +203,10 @@ fn inspect_gpt(disk_sectors: u64) -> PartitionReport {
         if first_lba < first_usable || last_lba > last_usable || first_lba > last_lba {
             return report;
         }
+        let mut type_guid = [0u8; 16];
+        type_guid.copy_from_slice(&entry[..16]);
+        let mut unique_guid = [0u8; 16];
+        unique_guid.copy_from_slice(&entry[16..32]);
         let kind = if is_efi_system_guid(&entry[..16]) {
             0xef
         } else if is_swap_guid(&entry[..16]) {
@@ -203,6 +221,8 @@ fn inspect_gpt(disk_sectors: u64) -> PartitionReport {
                 sectors: last_lba - first_lba + 1,
                 kind,
                 bootable: false,
+                type_guid,
+                unique_guid,
             },
         ) {
             return report;

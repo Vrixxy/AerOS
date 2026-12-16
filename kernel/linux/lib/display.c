@@ -67,21 +67,20 @@ static const struct drm_client_funcs client_funcs = {
 	.owner = NULL,
 };
 
-/* Waits for the scanned-out CRTC's next vblank (at most 20 ms), so AerOS can
- * copy a frame in from the top while the panel is between refreshes. */
-int aeros_display_wait_vblank(void)
+/* The screen's frame counter. AerOS waits for it to move by itself, so the
+ * kernel is free for programs meanwhile: 1 starts counting, 0 only reads,
+ * -1 lets go. Negative when no screen is lit. */
+long long aeros_display_vblank(int hold)
 {
 	struct drm_crtc *crtc = scanout_crtc;
-	u64 last;
-	long left;
+	u64 count;
 
-	if (!crtc || drm_crtc_vblank_get(crtc))
+	if (!crtc || (hold > 0 && drm_crtc_vblank_get(crtc)))
 		return -ENODEV;
-	last = drm_crtc_vblank_count(crtc);
-	left = wait_event_timeout(crtc->dev->vblank[drm_crtc_index(crtc)].queue,
-				  drm_crtc_vblank_count(crtc) != last, msecs_to_jiffies(20));
-	drm_crtc_vblank_put(crtc);
-	return left ? 0 : -ETIMEDOUT;
+	count = drm_crtc_vblank_count(crtc);
+	if (hold < 0)
+		drm_crtc_vblank_put(crtc);
+	return count & 0x7fffffffffffffffULL;
 }
 
 /* The pointer on the cursor plane, a size x size premultiplied ARGB image.

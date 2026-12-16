@@ -66,7 +66,7 @@ struct aeros_linux_report {
 	unsigned int bound;
 	void (*poll)(void);
 	int (*backlight)(unsigned int percent);
-	int (*wait_vblank)(void);
+	long long (*vblank)(int hold);
 	unsigned int (*gpu_glass_buffers)(unsigned int **source, unsigned int **result);
 	int (*gpu_glass)(const void *job);
 	int (*gpu_frame)(unsigned int pixels, unsigned int **cpu, unsigned long long *gpu);

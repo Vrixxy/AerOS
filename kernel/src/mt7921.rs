@@ -110,6 +110,10 @@ const GLO_ENABLE_BITS: u32 = (3 << 4)
 const GLO_DISABLE_BITS: u32 =
     GLO_TX_DMA_EN | GLO_RX_DMA_EN | (1 << 15) | (1 << 21) | (1 << 27) | (1 << 28);
 
+const MDP_DCR0: u32 = 0x820c_d000;
+const MDP_DCR0_DAMSDU_EN: u32 = 1 << 15;
+const MDP_DCR0_RX_HDR_TRANS_EN: u32 = 1 << 19;
+
 const DMA_DONE: u32 = 1 << 31;
 const LAST_SEC0: u32 = 1 << 30;
 
@@ -119,22 +123,28 @@ const TX_FWDL_RING: u32 = 16;
 const TX_MCU_RING: u32 = 17;
 const TX_DATA_COUNT: u32 = 64;
 const TX_MCU_COUNT: u32 = 32;
-const RX_COUNTS: [u32; 3] = [16, 64, 32];
+/// The data ring (2) holds 256 so a full 64-frame A-MPDU burst, several in a
+/// row, waits in the card instead of being dropped.
+const RX_COUNTS: [u32; 3] = [16, 256, 32];
 const RX_RINGS: [u32; 3] = [0, 2, 4];
-const DMA_PAGES: u64 = 2 + 56 + 16 + 32;
+const DMA_PAGES: u64 = 2 + 152 + 16 + 32;
 
 const VIF_WCID: u8 = 19;
-/// LDPC, 20/40 MHz, SM power save off, short GI 20/40, TX STBC, one RX STBC stream.
-const OUR_HT_CAP: u16 = 0x01ef;
-/// 3895-byte MPDUs, 80 MHz, RX LDPC, short GI 80, TX STBC, one RX STBC stream, 1 MiB A-MPDU.
-const OUR_VHT_CAP: u32 = 0x0380_01b0;
+/// 20/40 MHz, SM power save off, short GI 20/40, TX STBC, one RX STBC
+/// stream. No LDPC: the receive path isn't set up for it, and frames sent
+/// that way were going missing.
+const OUR_HT_CAP: u16 = 0x01ee;
+/// 3895-byte MPDUs, 80 MHz, short GI 80, TX STBC, one RX STBC stream,
+/// 1 MiB A-MPDU (no RX LDPC, as above).
+const OUR_VHT_CAP: u32 = 0x0380_01a0;
 const AP_WCID: u8 = 1;
 
 const MCU_SEQ_OFFSET: usize = 29;
 const RXD_HEADER: usize = 36;
 
 const LOG_BYTES: usize = 16 * 1024;
-const QUEUE: usize = 16;
+/// Received frames waiting for AerOS or the guest; holds several bursts.
+const QUEUE: usize = 256;
 const FRAME_MAX: usize = 1600;
 pub const MAX_NETWORKS: usize = 32;
 
@@ -158,6 +168,7 @@ const EXT_MAC_INIT_CTRL: Cmd = Cmd::Ext(0x46);
 const EXT_SET_RX_PATH: Cmd = Cmd::Ext(0x4e);
 const CE_START_HW_SCAN: Cmd = Cmd::Ce(0x03);
 const CE_SET_CHAN_DOMAIN: Cmd = Cmd::Ce(0x0f);
+const CE_SET_PS_PROFILE: Cmd = Cmd::Ce(0x05);
 const CE_GET_NIC_CAPAB: Cmd = Cmd::Ce(0x8a);
 const UNI_DEV_INFO: Cmd = Cmd::Uni(0x01);
 const UNI_BSS_INFO: Cmd = Cmd::Uni(0x02);
@@ -290,6 +301,11 @@ struct Wifi {
     tx_fwdl: Ring,
     tx_mcu: Ring,
     rx: [Ring; 3],
+    /// Per RX ring: inside a frame spread over several buffers, which is
+    /// skipped up to and including its last buffer.
+    rx_skipping: [bool; 3],
+    /// Last sequence number seen from the access point, per TID.
+    rx_sequence: [u16; 8],
     seq: u8,
     link: Link,
     message: &'static str,
@@ -338,6 +354,8 @@ impl Wifi {
         tx_fwdl: Ring::EMPTY,
         tx_mcu: Ring::EMPTY,
         rx: [Ring::EMPTY; 3],
+        rx_skipping: [false; 3],
+        rx_sequence: [u16::MAX; 8],
         seq: 0,
         link: Link::Absent,
         message: "",
@@ -376,6 +394,67 @@ impl Wifi {
 }
 
 static WIFI: TicketLock<Wifi> = TicketLock::new(Wifi::EMPTY);
+/// Data frames from the access point seen with sequence numbers, those it
+/// marked as resent, and sequence numbers that never arrived.
+static RX_COUNTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RX_RESENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RX_GAPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// (frames counted, resent by the access point, missing).
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn rx_air_stats() -> (u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        RX_COUNTED.load(Relaxed),
+        RX_RESENT.load(Relaxed),
+        RX_GAPS.load(Relaxed),
+    )
+}
+
+/// Frames spread over several RX buffers (too big for one), dropped.
+static RX_SPLIT_DROPPED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Received frames dropped because the queue was full.
+static RX_QUEUE_DROPS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn rx_queue_drops() -> u64 {
+    RX_QUEUE_DROPS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sends that found their TX slot still in use, the time spent waiting for
+/// it, and the waits that gave up after 50 ms.
+static TX_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TX_WAIT_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TX_WAIT_TIMEOUTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Frames the access point never acknowledged, and extra attempts made.
+static TX_FAILED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TX_RETRIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// (frames not acknowledged, extra attempts, oversized frames dropped).
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn tx_outcomes() -> (u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        TX_FAILED.load(Relaxed),
+        TX_RETRIES.load(Relaxed),
+        RX_SPLIT_DROPPED.load(Relaxed),
+    )
+}
+
+/// (waits, wait_us, timeouts, data frames received, TX-done reports) for
+/// the "guest net" log line.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn traffic_stats() -> (u64, u64, u64, u32, u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        TX_WAITS.load(Relaxed),
+        TX_WAIT_US.load(Relaxed),
+        TX_WAIT_TIMEOUTS.load(Relaxed),
+        RX_KINDS[2].load(Relaxed),
+        RX_KINDS[6].load(Relaxed),
+    )
+}
 static PRESENT: AtomicBool = AtomicBool::new(false);
 static CONNECTED: AtomicBool = AtomicBool::new(false);
 
@@ -770,7 +849,13 @@ impl Wifi {
                 }
                 let len = (((ctrl >> 16) & 0x3fff) as usize).min(BUFFER as usize);
                 let address = ring.buffers + ring.head as u64 * BUFFER;
-                if ctrl & LAST_SEC0 != 0 && len >= 8 {
+                let last = ctrl & LAST_SEC0 != 0;
+                let skip = self.rx_skipping[which];
+                if !last && !skip {
+                    RX_SPLIT_DROPPED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+                self.rx_skipping[which] = !last;
+                if last && !skip && len >= 8 {
                     // SAFETY: the device finished writing this RX buffer.
                     let data = unsafe { core::slice::from_raw_parts(address as *const u8, len) };
                     if let Some(got) = self.dispatch(data, want, out) {
@@ -861,6 +946,13 @@ impl Wifi {
                 if token < self.tx_busy.len() {
                     self.tx_busy[token] = false;
                 }
+                // Status (bits 13-14, non-zero = not acknowledged) and
+                // transmit count (bits 0-12) of this frame.
+                use core::sync::atomic::Ordering::Relaxed;
+                if (info >> 13) & 3 != 0 {
+                    TX_FAILED.fetch_add(1, Relaxed);
+                }
+                TX_RETRIES.fetch_add(u64::from((info & 0x1fff).saturating_sub(1)), Relaxed);
             }
             index += 1;
         }
@@ -885,6 +977,16 @@ impl Wifi {
         let mut at = 24;
         let mut rcpi = 0u32;
         if rxd1 & (1 << 14) != 0 {
+            // Group 4: the frame's control field, then sequence control and
+            // QoS control (dword 2). Counts the access point's resends and
+            // the frames that never arrived (gaps in its sequence numbers).
+            if data.len() >= 40 {
+                let control = le32(data, 24) as u16;
+                let sequence = le32(data, 32);
+                if (control >> 2) & 3 == 2 && control & 0x0200 != 0 {
+                    self.count_sequence(control, sequence);
+                }
+            }
             at += 16;
         }
         if rxd1 & (1 << 11) != 0 {
@@ -994,6 +1096,26 @@ impl Wifi {
         }
     }
 
+    fn count_sequence(&mut self, control: u16, sequence: u32) {
+        use core::sync::atomic::Ordering::Relaxed;
+        RX_COUNTED.fetch_add(1, Relaxed);
+        if control & 0x0800 != 0 {
+            RX_RESENT.fetch_add(1, Relaxed);
+        }
+        let number = ((sequence & 0xffff) >> 4) as u16;
+        let tid = ((sequence >> 16) & 0x7) as usize;
+        let last = self.rx_sequence[tid];
+        if last != u16::MAX {
+            let step = number.wrapping_sub(last) & 0xfff;
+            // Forward by less than half the space: frames in between never
+            // arrived. (0 is a repeat; a big step is reordering.)
+            if step > 1 && step < 2048 {
+                RX_GAPS.fetch_add(u64::from(step - 1), Relaxed);
+            }
+        }
+        self.rx_sequence[tid] = number;
+    }
+
     fn deliver(
         &mut self,
         destination: &[u8],
@@ -1025,6 +1147,7 @@ impl Wifi {
         if self.queue_count == QUEUE {
             self.queue_head = (self.queue_head + 1) % QUEUE;
             self.queue_count -= 1;
+            RX_QUEUE_DROPS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
         let slot = (self.queue_head + self.queue_count) % QUEUE;
         let frame = &mut self.queue[slot];
@@ -1308,6 +1431,7 @@ impl Wifi {
         self.tx_mcu = tx_mcu;
         self.tx_fwdl = tx_fwdl;
         self.rx = rx;
+        self.rx_skipping = [false; 3];
         self.dma_enable();
         note!("DMA rings at {:#x}", base);
 
@@ -1352,6 +1476,12 @@ impl Wifi {
             return false;
         }
         note!("firmware running");
+        // As Linux's mt7921_mac_init: the receive path splits A-MSDU
+        // bundles into single frames and hands them over as Ethernet
+        // frames. Without it a bundle arrives as one frame too big for a
+        // 2 KiB buffer and every packet in it was lost.
+        self.set(MDP_DCR0, MDP_DCR0_DAMSDU_EN | MDP_DCR0_RX_HDR_TRANS_EN);
+        note!("rx de-amsdu dcr0={:#x}", self.read(MDP_DCR0));
         self.capabilities() && self.start_radio()
     }
 
@@ -1680,9 +1810,18 @@ impl Wifi {
         }
         let slot = self.tx_data.head;
         let end = now_ms() + 50;
-        while self.tx_busy[slot as usize] && now_ms() < end {
-            let mut nothing = [0u8; 0];
-            let _ = self.service(0, &mut nothing);
+        if self.tx_busy[slot as usize] {
+            let started = crate::time::monotonic_nanoseconds();
+            while self.tx_busy[slot as usize] && now_ms() < end {
+                let mut nothing = [0u8; 0];
+                let _ = self.service(0, &mut nothing);
+            }
+            let waited = crate::time::monotonic_nanoseconds().saturating_sub(started) / 1000;
+            TX_WAITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            TX_WAIT_US.fetch_add(waited, core::sync::atomic::Ordering::Relaxed);
+            if self.tx_busy[slot as usize] {
+                TX_WAIT_TIMEOUTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            }
         }
         let base = self.tx_data.buffers + slot as u64 * BUFFER;
         // SAFETY: this slot's 2 KiB DMA buffer.
@@ -1821,6 +1960,7 @@ impl Wifi {
         self.eapol_len = 0;
         self.supplicant = None;
         self.addba = None;
+        self.rx_sequence = [u16::MAX; 8];
         self.qos = network.wmm;
         self.ht = network.wmm && network.ht_cap != 0;
         self.vht = self.ht && network.band_5g() && network.vht_cap != 0;
@@ -2025,6 +2165,10 @@ impl Wifi {
             network.dtim,
             watched
         );
+        // Stay awake (BSS 0, state 0): an access point holds frames for a
+        // card in power save, which made every reply wait.
+        let awake = self.mcu_send(CE_SET_PS_PROFILE, &[0, 0]).is_some();
+        note!("power save off sent={}", awake);
         if let Some(pmk) = pmk {
             let mut snonce = [0u8; 32];
             if !crate::random::fill(&mut snonce) {

@@ -25,7 +25,7 @@ enum Hit {
 
 /// System actions Spotlight can run: the label (off, on) and the words that
 /// find it.
-const ACTIONS: [(&str, &str, &str); 18] = [
+const ACTIONS: [(&str, &str, &str); 19] = [
     ("Lock screen", "Lock screen", "lock"),
     ("Restart", "Restart", "restart reboot"),
     (
@@ -92,6 +92,11 @@ const ACTIONS: [(&str, &str, &str); 18] = [
         "Turn off live wallpaper",
         "live wallpaper animated moving silk motion background lag slow",
     ),
+    (
+        "Ask Aero",
+        "Ask Aero",
+        "aero assistant voice ask siri ai help talk",
+    ),
 ];
 
 /// Focus modes: 0 off, 1 Work (notifications held), 2 Sleep (held, dimmed,
@@ -100,12 +105,44 @@ static FOCUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0
 static FOCUS_BEFORE: crate::sync::TicketLock<(bool, bool, u8)> =
     crate::sync::TicketLock::new((false, false, 100));
 
-fn focus() -> u8 {
+pub(super) fn focus() -> u8 {
     FOCUS.load(Ordering::Relaxed)
 }
 
 impl DesktopState {
-    fn set_focus(&mut self, mode: u8) {
+    /// Opens AerOS's browser on a web search for `query`.
+    pub(super) fn search_web(&mut self, query: &str) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut url = [0u8; MAX_URL];
+        let mut len = 0;
+        let mut add = |bytes: &[u8]| {
+            let place = url.get_mut(len..len + bytes.len())?;
+            place.copy_from_slice(bytes);
+            len += bytes.len();
+            Some(())
+        };
+        let _ = add(b"https://lite.duckduckgo.com/lite/?q=");
+        for &byte in query.as_bytes() {
+            let added = match byte {
+                b' ' => add(b"+"),
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => add(&[byte]),
+                _ => add(&[b'%', HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]]),
+            };
+            if added.is_none() {
+                break;
+            }
+        }
+        if let (Some(to), Some(from)) = (self.url_input.get_mut(..len), url.get(..len)) {
+            to.copy_from_slice(from);
+            self.url_len = len;
+        }
+        self.set_overlay(Overlay::None);
+        self.set_app(DesktopApp::Browser);
+        self.url_active = false;
+        self.start_load();
+    }
+
+    pub(super) fn set_focus(&mut self, mode: u8) {
         let before = FOCUS.swap(mode, Ordering::Relaxed);
         if before == mode {
             return;
@@ -539,31 +576,9 @@ impl DesktopState {
                 }
             }
             Hit::Web => {
-                let mut url = [0u8; MAX_URL];
-                let prefix = b"https://lite.duckduckgo.com/lite/?q=";
-                url[..prefix.len()].copy_from_slice(prefix);
-                let mut len = prefix.len();
-                for &byte in &self.search_input[..self.search_len] {
-                    let encoded: &[u8] = match byte {
-                        b' ' => b"+",
-                        b'&' => b"%26",
-                        b'#' => b"%23",
-                        b'+' => b"%2B",
-                        b'?' => b"%3F",
-                        _ => core::slice::from_ref(&byte),
-                    };
-                    if len + encoded.len() > MAX_URL {
-                        break;
-                    }
-                    url[len..len + encoded.len()].copy_from_slice(encoded);
-                    len += encoded.len();
-                }
-                self.url_input[..len].copy_from_slice(&url[..len]);
-                self.url_len = len;
-                self.set_overlay(Overlay::None);
-                self.set_app(DesktopApp::Browser);
-                self.url_active = false;
-                self.start_load();
+                let typed = self.search_input;
+                let typed = typed.get(..self.search_len).unwrap_or(&[]);
+                self.search_web(core::str::from_utf8(typed).unwrap_or(""));
             }
             Hit::Action(index) => match index {
                 0 => {
@@ -605,6 +620,7 @@ impl DesktopState {
                         },
                     );
                 }
+                18 => self.open_aero(),
                 _ => self.show_linux_apps(),
             },
         }
