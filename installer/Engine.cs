@@ -51,6 +51,9 @@ namespace AerOSSetup
         public int DiskNumber;
         public long Size;
         public string Version;
+        /// AerOS has started on this PC at least once.
+        public bool Started;
+        public string Root => @"\\?\Volume" + PartitionGuid + "\\";
     }
 
     static class Engine
@@ -187,7 +190,7 @@ namespace AerOSSetup
             return key?.GetValue("UEFISecureBootEnabled") is int value ? value != 0 : (bool?)null;
         }
 
-        static bool? ReadBitLocker()
+        public static bool? ReadBitLocker()
         {
             try
             {
@@ -216,6 +219,7 @@ namespace AerOSSetup
                 DiskNumber = key.GetValue("DiskNumber") is int disk ? disk : -1,
                 Size = key.GetValue("Size") is long size ? size : 0,
                 Version = key.GetValue("Version") as string,
+                Started = key.GetValue("Started") is int started && started != 0,
             };
         }
 
@@ -244,12 +248,15 @@ namespace AerOSSetup
 
         // ---- Install ----------------------------------------------------
 
-        public static void Install(SystemInfo info, long wanted, Action<int, string> progress)
+        /// The number that approves AerOS's key on the blue screen, when this
+        /// PC checks signatures at start (Secure Boot).
+        public static string TrustPin;
+
+        public static void Install(SystemInfo info, long wanted, Release release, Action<int, string> progress)
         {
-            // Before any disk changes: the files must be the ones signed.
-            if (!DryRun)
-                Payload.Verify((done, total, name) => progress(1, name));
-            Log("install " + wanted + " bytes, disk " + info.DiskNumber + " partition " + info.PartitionNumber);
+            // Everything is here and checked before the disk changes.
+            using var files = DryRun ? null : release.Download((done, text) => progress(done * 30 / 100, text));
+            Log("install " + release?.Version + ", " + wanted + " bytes, disk " + info.DiskNumber + " partition " + info.PartitionNumber);
             long newWindowsSize = (info.PartitionSize - wanted) / MiB * MiB;
             long aerosSize = info.PartitionSize - newWindowsSize;
             long aerosOffset = info.PartitionOffset + newWindowsSize;
@@ -257,66 +264,77 @@ namespace AerOSSetup
             bool shrunk = false;
             try
             {
-                progress(2, "Making room on drive C:");
+                progress(31, "Making room on drive C:");
                 PowerShell("Resize-Partition -DiskNumber " + info.DiskNumber + " -PartitionNumber " + info.PartitionNumber + " -Size " + newWindowsSize);
                 shrunk = true;
 
-                progress(12, "Creating the AerOS partition");
+                progress(36, "Creating the AerOS partition");
                 var fields = Fields(PowerShell(
                     "$p = New-Partition -DiskNumber " + info.DiskNumber + " -Offset " + aerosOffset + " -Size " + aerosSize + " -GptType '" + BasicDataGuid + "'; " +
                     "$p | Add-PartitionAccessPath -AssignDriveLetter; $p = Get-Partition -DiskNumber " + info.DiskNumber + " -PartitionNumber $p.PartitionNumber; " +
                     "Format-Volume -Partition $p -FileSystem FAT32 -NewFileSystemLabel AEROS -Confirm:$false -Force | Out-Null; " +
-                    "'guid=' + $p.Guid; 'letter=' + $p.DriveLetter"));
+                    "'guid=' + $p.Guid; 'letter=' + $p.DriveLetter; 'offset=' + $p.Offset; 'size=' + $p.Size; " +
+                    "'sector=' + (Get-Disk -Number " + info.DiskNumber + ").LogicalSectorSize"));
                 partitionGuid = DryRun ? "{partition}" : fields["guid"];
                 letter = DryRun ? "A" : fields["letter"];
-                if (string.IsNullOrEmpty(letter))
+                if (string.IsNullOrEmpty(letter) || letter[0] == 0)
                     throw new SetupException("Windows didn't give the new partition a drive letter.");
 
-                progress(18, "Copying AerOS");
+                progress(40, "Copying AerOS");
                 if (DryRun)
-                    Plan.Add("extract the AerOS files to " + letter + ":\\");
+                    Plan.Add("copy the AerOS files to " + letter + ":\\");
                 else
-                    Payload.Extract(letter + ":\\", (done, total, name) =>
-                        progress(18 + (int)(56 * done / Math.Max(1, total)), "Copying AerOS (" + Gb(done) + " of " + Gb(total) + ")"));
+                    Payload.Extract(files, letter + ":\\", (done, total, name) =>
+                        progress(40 + (int)(45 * done / Math.Max(1, total)), "Copying AerOS (" + Gb(done) + " of " + Gb(total) + ")"));
 
-                progress(75, "Making room for your files");
+                progress(86, "Making room for your files");
                 if (DryRun)
                     Plan.Add("create " + letter + ":\\HOME, AerOS's home folder");
                 else
                     CreateHome(letter + ":\\");
 
-                progress(80, "Adding AerOS to the boot menu");
-                string copied = BcdEdit("/copy {bootmgr} /d \"AerOS\"");
-                bootEntry = DryRun ? "{new-entry}" : Regex.Match(copied, @"\{[0-9a-fA-F-]{36}\}").Value;
-                if (string.IsNullOrEmpty(bootEntry))
-                    throw new SetupException("bcdedit didn't report the new boot entry.");
-                BcdEdit("/set " + bootEntry + " device partition=" + letter + ":");
-                BcdEdit("/set " + bootEntry + " path \\EFI\\BOOT\\BOOTX64.EFI");
-                BcdEdit("/set {fwbootmgr} displayorder " + bootEntry + " /addlast");
-
-                progress(88, "Hiding the AerOS partition from File Explorer");
+                progress(90, "Hiding the AerOS partition from File Explorer");
                 PowerShell("$p = Get-Partition | Where-Object Guid -eq '" + partitionGuid + "'; " +
                     "$p | Remove-PartitionAccessPath -AccessPath '" + letter + ":\\'; $p | Set-Partition -NoDefaultDriveLetter $true");
 
-                progress(92, "Adding AerOS to the Start menu");
+                progress(93, "Adding AerOS to this PC's boot list");
+                if (DryRun)
+                    Plan.Add("add \\EFI\\BOOT\\shimx64.efi on the new partition to the boot list, after Windows");
+                else
+                {
+                    bootEntry = Firmware.Add(info.DiskNumber, Guid.Parse(partitionGuid), uint.Parse(fields["sector"]),
+                        ulong.Parse(fields["offset"]), ulong.Parse(fields["size"]));
+                }
+
+                progress(96, "Adding AerOS to the Start menu");
                 InstallTools(new InstallRecord
                 {
                     BootEntry = bootEntry,
                     PartitionGuid = partitionGuid,
                     DiskNumber = info.DiskNumber,
                     Size = aerosSize,
-                    Version = Program.Version,
+                    Version = release?.Version ?? Program.Version,
                 });
+                if (info.SecureBoot == true)
+                    TrustPin = DryRun ? "12345678" : Firmware.AskForTrust();
+                files?.Dispose();
+                if (!DryRun)
+                    Release.Forget();
                 progress(100, "AerOS is installed");
             }
             catch (Exception error)
             {
                 Log("install failed: " + error);
                 progress(-1, "Undoing the changes");
+                try { RemoveTools(); } catch (Exception undo) { Log("undo tools: " + undo); }
                 try
                 {
-                    if (bootEntry != null && !DryRun)
-                        BcdEdit("/delete " + bootEntry + " /cleanup");
+                    if (bootEntry != null)
+                        Firmware.Remove(bootEntry);
+                }
+                catch (Exception undo) { Log("undo boot list: " + undo); }
+                try
+                {
                     if (partitionGuid != null)
                         PowerShell("Get-Partition | Where-Object Guid -eq '" + partitionGuid + "' | Remove-Partition -Confirm:$false");
                     else if (shrunk)
@@ -327,6 +345,7 @@ namespace AerOSSetup
                 catch (Exception undo)
                 {
                     Log("undo failed: " + undo);
+                    throw new SetupException(error.Message + " Setup couldn't undo everything: check drive C: in Disk Management.");
                 }
                 throw;
             }
@@ -337,7 +356,8 @@ namespace AerOSSetup
         static void CreateHome(string root)
         {
             long free = new DriveInfo(root).AvailableFreeSpace;
-            long size = Math.Min(free - 64 * MiB, 4 * GiB - MiB) / MiB * MiB;
+            // Room stays free for AerOS's updates, which need a second copy of it.
+            long size = Math.Min(free - 512 * MiB, 4 * GiB - MiB) / MiB * MiB;
             if (size < 64 * MiB)
             {
                 Log("no room for HOME (" + free + " bytes free)");
@@ -368,20 +388,7 @@ namespace AerOSSetup
                 return;
             }
             Directory.CreateDirectory(InstallDir);
-            using (var input = File.OpenRead(Payload.ExePath))
-            using (var output = File.Create(exe))
-            {
-                long left = Payload.ProgramLength();
-                var buffer = new byte[1 << 16];
-                while (left > 0)
-                {
-                    int read = input.Read(buffer, 0, (int)Math.Min(buffer.Length, left));
-                    if (read <= 0)
-                        break;
-                    output.Write(buffer, 0, read);
-                    left -= read;
-                }
-            }
+            File.Copy(Program.ExePath, exe, true);
             using (var key = Registry.LocalMachine.CreateSubKey(RegistryKey))
             {
                 key.SetValue("BootEntry", record.BootEntry);
@@ -389,6 +396,7 @@ namespace AerOSSetup
                 key.SetValue("DiskNumber", record.DiskNumber, RegistryValueKind.DWord);
                 key.SetValue("Size", record.Size, RegistryValueKind.QWord);
                 key.SetValue("Version", record.Version);
+                key.SetValue("Started", 0, RegistryValueKind.DWord);
             }
             using (var key = Registry.LocalMachine.CreateSubKey(UninstallKey))
             {
@@ -407,6 +415,31 @@ namespace AerOSSetup
             Shortcut(Path.Combine(desktop, "AerOS.lnk"), exe, "--restart", "Restart into AerOS");
             Shortcut(Path.Combine(programs, "AerOS.lnk"), exe, "--restart", "Restart into AerOS");
             Shortcut(Path.Combine(programs, "Uninstall AerOS.lnk"), exe, "--uninstall", "Remove AerOS from this PC");
+            // Runs `--settle` at every Windows start until AerOS has started once.
+            PowerShell("$a = New-ScheduledTaskAction -Execute '\"" + exe.Replace("'", "''") + "\"' -Argument '--settle'; " +
+                "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries; " +
+                "Register-ScheduledTask -TaskName '" + TaskName + "' -Action $a -Settings $s -Trigger (New-ScheduledTaskTrigger -AtStartup) -User SYSTEM -RunLevel Highest -Force | Out-Null");
+        }
+
+        const string TaskName = "AerOS start menu";
+
+        static void RemoveTask()
+        {
+            try { PowerShell("Unregister-ScheduledTask -TaskName '" + TaskName + "' -Confirm:$false -ErrorAction SilentlyContinue"); }
+            catch (SetupException error) { Log("task: " + error.Message); }
+        }
+
+        static void RemoveTools()
+        {
+            if (DryRun)
+                return;
+            RemoveTask();
+            string programs = Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms);
+            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
+            foreach (var link in new[] { Path.Combine(desktop, "AerOS.lnk"), Path.Combine(programs, "AerOS.lnk"), Path.Combine(programs, "Uninstall AerOS.lnk") })
+                try { File.Delete(link); } catch { }
+            Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, false);
+            Registry.LocalMachine.DeleteSubKeyTree(RegistryKey, false);
         }
 
         static void Shortcut(string path, string target, string arguments, string description)
@@ -424,18 +457,66 @@ namespace AerOSSetup
 
         // ---- Restart and uninstall ------------------------------------------
 
-        /// Boots AerOS once at the next restart (Windows stays the default).
+        /// The PC checks signatures and the user hasn't approved AerOS's key yet
+        /// (as far as can be told: AerOS has never started).
+        public static bool NeedsTrust(InstallRecord record) =>
+            record != null && !record.Started && record.BootEntry.StartsWith("Boot") && ReadSecureBoot() == true;
+
+        /// Restarts straight into AerOS, once. Until AerOS has started, the PC
+        /// also goes back to it after the blue approval screen; `Settle` undoes
+        /// that if the approval was missed. Not with BitLocker: starting Windows
+        /// through the menu makes it ask for the recovery key.
         public static void RestartIntoAerOS(InstallRecord record)
         {
-            BcdEdit("/set {fwbootmgr} bootsequence " + record.BootEntry);
+            if (record.BootEntry.StartsWith("{"))
+                BcdEdit("/set {fwbootmgr} bootsequence " + record.BootEntry);
+            else
+            {
+                var next = Encoding.ASCII.GetBytes("# GRUB Environment Block\nnext=aeros\n".PadRight(1024, '#'));
+                File.WriteAllBytes(record.Root + @"EFI\ubuntu\menu\next.env", next);
+                if (NeedsTrust(record) && ReadBitLocker() != true)
+                    Firmware.Place(record.BootEntry, first: true);
+                if (!Firmware.IsFirst(record.BootEntry))
+                    Firmware.StartOnce(record.BootEntry);
+            }
             Run(Path.Combine(Environment.SystemDirectory, "shutdown.exe"), "/r /t 0");
+        }
+
+        /// At Windows's start: once AerOS has started (it leaves BOOTMENU.CFG),
+        /// its start menu goes first in the boot list. Before that Windows does,
+        /// so a PC AerOS can't start on always starts Windows.
+        public static void Settle()
+        {
+            var record = ReadRecord();
+            if (record == null || !record.BootEntry.StartsWith("Boot"))
+            {
+                RemoveTask();
+                return;
+            }
+            bool started = File.Exists(record.Root + "BOOTMENU.CFG");
+            Firmware.Place(record.BootEntry, first: started && ReadBitLocker() != true);
+            Log("settle started=" + started);
+            if (!started)
+                return;
+            using (var key = Registry.LocalMachine.OpenSubKey(RegistryKey, true))
+                key.SetValue("Started", 1, RegistryValueKind.DWord);
+            RemoveTask();
         }
 
         public static void Uninstall(InstallRecord record, Action<int, string> progress)
         {
             Log("uninstall " + record.BootEntry + " " + record.PartitionGuid);
             progress(5, "Removing AerOS from the boot menu");
-            try { BcdEdit("/delete " + record.BootEntry + " /cleanup"); }
+            try
+            {
+                if (record.BootEntry.StartsWith("{"))
+                    BcdEdit("/delete " + record.BootEntry + " /cleanup");
+                else
+                {
+                    Firmware.Remove(record.BootEntry);
+                    Firmware.ForgetTrustRequest();
+                }
+            }
             catch (SetupException error) { Log("boot entry already gone? " + error.Message); }
 
             progress(30, "Deleting the AerOS partition");
@@ -454,12 +535,7 @@ namespace AerOSSetup
             progress(85, "Removing shortcuts");
             if (!DryRun)
             {
-                string programs = Environment.GetFolderPath(Environment.SpecialFolder.CommonPrograms);
-                string desktop = Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory);
-                foreach (var link in new[] { Path.Combine(desktop, "AerOS.lnk"), Path.Combine(programs, "AerOS.lnk"), Path.Combine(programs, "Uninstall AerOS.lnk") })
-                    try { File.Delete(link); } catch { }
-                Registry.LocalMachine.DeleteSubKeyTree(UninstallKey, false);
-                Registry.LocalMachine.DeleteSubKeyTree(RegistryKey, false);
+                RemoveTools();
                 // The running AerOS.exe can't delete itself: a short-lived cmd does.
                 Process.Start(new ProcessStartInfo("cmd.exe",
                     "/c ping -n 3 127.0.0.1 >nul & rmdir /s /q \"" + InstallDir + "\"")
@@ -489,15 +565,14 @@ namespace AerOSSetup
         }
 
         /// Erases the stick and writes AerOS to it so any UEFI PC can start it.
-        public static void MakeUsb(UsbDrive drive, Action<int, string> progress)
+        public static void MakeUsb(UsbDrive drive, Release release, Action<int, string> progress)
         {
             Log("usb disk " + drive.Number + " " + drive.Name + " " + drive.Size);
-            if (!DryRun)
-                Payload.Verify((done, total, name) => progress(1, name));
+            using var files = DryRun ? null : release.Download((done, text) => progress(done * 30 / 100, text));
             // Disk numbers are reused: the disk erased must still be the stick
             // the user picked (same size and name), not one plugged in since.
             string expectedName = drive.Name.Replace("'", "''");
-            progress(3, "Erasing " + drive.Name);
+            progress(31, "Erasing " + drive.Name);
             long size = Math.Min(drive.Size - 4 * MiB, 32 * GiB) / MiB * MiB;
             var fields = Fields(PowerShell(
                 "$d = Get-Disk -Number " + drive.Number + "; if ($d.BusType -ne 'USB' -or $d.IsSystem -or $d.IsBoot) { throw 'not a USB stick' }; " +
@@ -511,18 +586,21 @@ namespace AerOSSetup
             if (string.IsNullOrEmpty(letter))
                 throw new SetupException("Windows didn't give the USB stick a drive letter.");
 
-            progress(12, "Copying AerOS");
+            progress(36, "Copying AerOS");
             if (DryRun)
                 Plan.Add("extract the AerOS files to " + letter + ":\\");
             else
-                Payload.Extract(letter + ":\\", (done, total, name) =>
-                    progress(12 + (int)(78 * done / Math.Max(1, total)), "Copying AerOS (" + Gb(done) + " of " + Gb(total) + ")"));
+                Payload.Extract(files, letter + ":\\", (done, total, name) =>
+                    progress(36 + (int)(55 * done / Math.Max(1, total)), "Copying AerOS (" + Gb(done) + " of " + Gb(total) + ")"));
 
             progress(92, "Making room for your files");
             if (DryRun)
                 Plan.Add("create " + letter + ":\\HOME");
             else
                 CreateHome(letter + ":\\");
+            files?.Dispose();
+            if (!DryRun)
+                Release.Forget();
             progress(100, "Your AerOS USB stick is ready");
         }
     }

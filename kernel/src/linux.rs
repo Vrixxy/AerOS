@@ -861,13 +861,16 @@ extern "sysv64" fn firmware(name: *const u8, size: *mut usize) -> *const u8 {
 
 /// Bit 0: amdgpu may drive the GPU (an `AMDGPU.ON` file on the boot
 /// partition); bit 1: and its display core may take the screen over
-/// (`AMDGPU.DC` as well).
+/// (`AMDGPU.DC` as well); bit 2: the display self-test may take it when no GPU
+/// did, onto a screen nobody sees (boot-test builds only).
 extern "sysv64" fn options() -> u64 {
     let mut files = [crate::fat::FatFileEntry::EMPTY; 64];
     let count = crate::fat::list_root_files(&mut files);
     let has = |name: &[u8; 11]| files[..count].iter().any(|file| &file.name == name);
     let on = has(b"AMDGPU  ON ");
-    u64::from(on) | (u64::from(on && has(b"AMDGPU  DC ")) << 1)
+    u64::from(on)
+        | (u64::from(on && has(b"AMDGPU  DC ")) << 1)
+        | (u64::from(cfg!(feature = "boot-test")) << 2)
 }
 
 /// Linux's `vmap`: scattered pages at one address in a kernel window.

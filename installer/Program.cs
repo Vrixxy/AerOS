@@ -8,7 +8,7 @@ namespace AerOSSetup
 {
     static class Program
     {
-        public const string Version = "0.1.0";
+        public const string Version = "0.2.0";
 
         [STAThread]
         static int Main(string[] args)
@@ -17,6 +17,12 @@ namespace AerOSSetup
             Application.SetCompatibleTextRenderingDefault(false);
             try
             {
+                Release.Source = args.SkipWhile(a => a != "--from").Skip(1).FirstOrDefault();
+                if (args.Contains("--settle"))
+                {
+                    Engine.Settle();
+                    return 0;
+                }
                 if (args.Length >= 2 && args[0] == "--plan")
                     return WritePlan(args[1], args.Skip(2).ToArray());
                 if (args.Length >= 3 && args[0] == "--silent")
@@ -35,7 +41,7 @@ namespace AerOSSetup
                 if (restart)
                     return Restart();
                 var mode = uninstall ? SetupForm.Mode.Uninstall
-                    : Payload.Present ? SetupForm.Mode.Install
+                    : Engine.ReadRecord() == null ? SetupForm.Mode.Install
                     : SetupForm.Mode.Tools;
                 Application.Run(new SetupForm(mode));
                 return 0;
@@ -53,7 +59,7 @@ namespace AerOSSetup
         {
             try
             {
-                Process.Start(new ProcessStartInfo(Payload.ExePath, string.Join(" ", args)) { UseShellExecute = true, Verb = "runas" });
+                Process.Start(new ProcessStartInfo(ExePath, string.Join(" ", args.Select(a => a.Contains(" ") ? "\"" + a + "\"" : a))) { UseShellExecute = true, Verb = "runas" });
                 return 0;
             }
             catch (System.ComponentModel.Win32Exception)
@@ -64,6 +70,8 @@ namespace AerOSSetup
             }
         }
 
+        public static string ExePath => System.Reflection.Assembly.GetExecutingAssembly().Location;
+
         static int Restart()
         {
             var record = Engine.ReadRecord();
@@ -72,7 +80,12 @@ namespace AerOSSetup
                 MessageBox.Show("AerOS isn't installed on this PC.", "AerOS", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return 1;
             }
-            if (MessageBox.Show("Your PC will restart into AerOS. Save your work first.\n\nThe next time you restart from AerOS, the PC goes back to Windows.",
+            if (Engine.NeedsTrust(record))
+            {
+                Application.Run(new SetupForm(SetupForm.Mode.Approve));
+                return 0;
+            }
+            if (MessageBox.Show("Your PC will restart into AerOS. Save your work first.",
                     "Restart into AerOS", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
                 return 0;
             Engine.RestartIntoAerOS(record);
@@ -123,9 +136,13 @@ namespace AerOSSetup
                     output.WriteLine("RESULT=blocked");
                     return 4;
                 }
-                Engine.Install(info, wanted, Report);
+                var release = Release.Fetch();
+                output.WriteLine("release=" + release.Number + " version=" + release.Version);
+                Engine.Install(info, wanted, release, Report);
                 var installed = Engine.ReadRecord();
                 output.WriteLine("boot_entry=" + installed?.BootEntry + " partition=" + installed?.PartitionGuid);
+                if (Engine.TrustPin != null)
+                    output.WriteLine("pin=" + Engine.TrustPin);
                 output.WriteLine("RESULT=installed");
                 if (reboot && installed != null)
                     Engine.RestartIntoAerOS(installed);
@@ -154,14 +171,14 @@ namespace AerOSSetup
             output.WriteLine("gpt=" + info.Gpt + " disk=" + info.DiskNumber + " (" + info.DiskName + ", " + info.BusType + ")");
             output.WriteLine("c_partition=" + info.PartitionNumber + " offset=" + info.PartitionOffset + " size=" + info.PartitionSize + " shrink_min=" + info.ShrinkMinimum);
             output.WriteLine("free=" + Engine.Gb(info.FreeBytes) + " max_aeros=" + Engine.Gb(info.MaxAerOSBytes));
-            output.WriteLine("payload=" + (Payload.Present ? Engine.Gb(Payload.UnpackedBytes()) : "none"));
+            output.WriteLine("download=" + (Release.Source ?? "github"));
             output.WriteLine("installed=" + (info.Installed?.BootEntry ?? "no"));
             output.WriteLine("problem=" + info.Problem);
             foreach (var blocker in Engine.Blockers(info, wanted))
                 output.WriteLine("BLOCKER: " + blocker);
             try
             {
-                Engine.Install(info, wanted, (percent, text) => output.WriteLine("[" + percent + "%] " + text));
+                Engine.Install(info, wanted, null, (percent, text) => output.WriteLine("[" + percent + "%] " + text));
             }
             catch (Exception error)
             {

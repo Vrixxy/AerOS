@@ -15,7 +15,7 @@ namespace AerOSSetup
     /// 96-dpi coordinates scaled to the monitor.
     sealed class SetupForm : Form
     {
-        public enum Mode { Install, Uninstall, Tools }
+        public enum Mode { Install, Uninstall, Tools, Approve }
 
         const int W = 666, H = 627, Margin_ = 34, Radius = 36;
         static readonly Color Blue = Color.FromArgb(52, 120, 246);
@@ -37,6 +37,8 @@ namespace AerOSSetup
         bool usb, recoveryKey;
         List<UsbDrive> drives;
         UsbDrive drive;
+        Release release;
+        string releaseProblem;
         int percent;
         string stepText = "";
 
@@ -48,7 +50,7 @@ namespace AerOSSetup
             StartPosition = FormStartPosition.Manual;
             ShowInTaskbar = true;
             KeyPreview = true;
-            try { Icon = Icon.ExtractAssociatedIcon(Payload.ExePath); } catch { }
+            try { Icon = Icon.ExtractAssociatedIcon(Program.ExePath); } catch { }
             var installed = new InstalledFontCollection().Families.Select(f => f.Name).ToList();
             family = new[] { "Segoe UI Variable Display", "Segoe UI" }.FirstOrDefault(installed.Contains) ?? FontFamily.GenericSansSerif.Name;
 
@@ -63,6 +65,7 @@ namespace AerOSSetup
             {
                 case Mode.Install: Preview(preview); break;
                 case Mode.Uninstall: ConfirmUninstall(); break;
+                case Mode.Approve: Approve(); break;
                 default: ToolsPage(); break;
             }
         }
@@ -493,6 +496,7 @@ namespace AerOSSetup
                 case "work": Work("Installing AerOS", () => { Report(42, "Copying AerOS (0.8 GB of 1.9 GB)"); System.Threading.Thread.Sleep(600000); }, Choose); break;
                 case "done":
                     info = new SystemInfo { SecureBoot = true };
+                    Engine.TrustPin = "12345678";
                     Finished();
                     break;
                 default: Choose(); break;
@@ -524,6 +528,19 @@ namespace AerOSSetup
             delay.Start();
         }
 
+        async Task FindRelease()
+        {
+            if (release != null)
+                return;
+            try { release = await Task.Run(Release.Fetch); }
+            catch (SetupException error) { releaseProblem = error.Message; }
+            catch (Exception error)
+            {
+                Engine.Log("release: " + error);
+                releaseProblem = "Setup couldn't read the AerOS download. Try again later.";
+            }
+        }
+
         async void Checks()
         {
             Show(g =>
@@ -533,12 +550,16 @@ namespace AerOSSetup
                 Check(g, 310, "Starts with UEFI", null);
                 Check(g, 356, "Disk :", null);
                 Check(g, 402, "Free space on C:", null);
+                Check(g, 448, "Newest AerOS", null);
             }, spinner: true);
             info ??= await Task.Run(Engine.Inspect);
+            await FindRelease();
             long minimum = MinimumBytes();
             if (wanted < minimum)
                 wanted = minimum;
             var blockers = Engine.Blockers(info, minimum);
+            if (release == null)
+                blockers.Add(releaseProblem);
             bool warnings = info.SecureBoot == true || info.BitLocker == true;
             Show(g =>
             {
@@ -547,10 +568,11 @@ namespace AerOSSetup
                 Check(g, 310, "Starts with UEFI", info.Uefi);
                 Check(g, 356, "Disk : " + (string.IsNullOrEmpty(info.DiskName) ? "unknown" : info.DiskName), info.Gpt && info.Problem == null);
                 Check(g, 402, "Free space on C: " + Engine.Gb(info.FreeBytes), info.Problem == null && info.MaxAerOSBytes >= minimum);
+                Check(g, 448, "Newest AerOS" + (release == null ? "" : " : " + release.Version + " (" + release.FileSize / Engine.MiB + " MB download)"), release != null);
                 if (blockers.Count > 0)
                 {
                     using var red = new SolidBrush(Color.FromArgb(255, 170, 160));
-                    Paragraph(g, string.Join("\n", blockers), 452, 14, red);
+                    Paragraph(g, string.Join("\n", blockers), 486, 14, red);
                     Buttons(g, "Close", Close, true, "Back", Choose);
                 }
                 else
@@ -563,7 +585,7 @@ namespace AerOSSetup
             Heading(g, "Warnings");
             float top = 204;
             if (info.SecureBoot == true)
-                top = Paragraph(g, "Secure Boot is on. You'll turn it off once after the setup. We'll show you how.", top) + 28;
+                top = Paragraph(g, "Secure Boot is on, and stays on. Your PC asks you once to approve AerOS. We'll show you how.", top) + 28;
             if (info.BitLocker == true)
             {
                 top = Paragraph(g, "BitLocker is on. Have your recovery key ready (aka.ms/myrecoverykey).", top) + 30;
@@ -583,7 +605,7 @@ namespace AerOSSetup
 
         long MinimumBytes()
         {
-            long payload = Payload.Present ? Payload.UnpackedBytes() : 2 * Engine.GiB;
+            long payload = release?.UnpackedBytes ?? 5 * Engine.GiB;
             return (payload + Engine.GiB + Engine.GiB - 1) / Engine.GiB * Engine.GiB;
         }
 
@@ -636,38 +658,69 @@ namespace AerOSSetup
             Show(g =>
             {
                 Heading(g, "Ready to install");
-                float top = Paragraph(g, "Setup shrinks drive C: by " + Engine.Gb(wanted) + " and adds AerOS to the boot menu. Windows and your files stay as they are.", 204);
-                Paragraph(g, "Close your other apps first. Setup can't be paused once it starts.", top + 24, 16, Soft);
-                Buttons(g, "Install", () => Work("Installing AerOS", () => Engine.Install(info, wanted, Report), Finished), true, "Back", SizePage);
+                float top = Paragraph(g, "Setup shrinks drive C: by " + Engine.Gb(wanted) + " and adds a start menu where you choose Windows or AerOS. Windows and your files stay as they are.", 204);
+                top = Paragraph(g, "Close your other apps first. Setup can't be paused once it starts.", top + 24, 16, Soft);
+                using (var font = F(14, hover == "license" ? FontStyle.Underline : FontStyle.Regular))
+                {
+                    const string text = "By installing you accept the AerOS license. Read it";
+                    float at = top + 24;
+                    Hit(new RectangleF(Left_ - 6, at - 6, g.MeasureString(text, font).Width + 12, 34), "license", () =>
+                        System.Diagnostics.Process.Start("https://github.com/Vrixxy/AerOS/blob/main/LICENSE"));
+                    g.DrawString(text, font, hover == "license" ? Brushes.White : Soft, Left_, at);
+                }
+                Buttons(g, "Install", () => Work("Installing AerOS", () => Engine.Install(info, wanted, release, Report), Finished), true, "Back", SizePage);
             });
         }
 
-        void Finished() => Show(g =>
+        void Finished()
         {
-            Heading(g, "AerOS is installed");
-            if (info.SecureBoot == true)
-            {
-                float top = Paragraph(g, "One more step: turn off Secure Boot. AerOS isn't signed by Microsoft yet, so your PC won't start it until you do. You only do this once:", 190, 15);
-                string[] steps =
-                {
-                    "Restart and keep pressing F2 as the PC starts (other brands: F10, Del or Esc).",
-                    "Open Advanced Mode (F7), then Security, then Secure Boot.",
-                    "Set Secure Boot Control to Disabled. Press F10 to save and restart.",
-                };
-                top += 14;
-                for (int i = 0; i < steps.Length; i++)
-                {
-                    using (var badge = new SolidBrush(Color.FromArgb(46, 255, 255, 255)))
-                        g.FillEllipse(badge, Left_, top, 24, 24);
-                    using (var font = F(13))
-                    using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                        g.DrawString((i + 1).ToString(), font, Brushes.White, new RectangleF(Left_, top, 24, 24), format);
-                    top = Paragraph(g, steps[i], top + 2, 15, null, Left_ + 38, W - Left_ * 2 - 38) + 12;
-                }
-                Paragraph(g, "Windows keeps working with Secure Boot off.", top, 14, Soft);
-            }
+            if (Engine.TrustPin != null)
+                ApprovePage("AerOS is installed");
             else
-                Paragraph(g, "Windows still starts by default. To use AerOS, open \"AerOS\" from the Start menu or the desktop and your PC restarts into it.", 204);
+                Show(g =>
+                {
+                    Heading(g, "AerOS is installed");
+                    Paragraph(g, "Restart to open AerOS. After that, your PC shows a menu each time it starts, and goes to Windows if you don't choose.", 204);
+                    Buttons(g, "Restart into AerOS", Restart, true, "Close", Close);
+                });
+        }
+
+        /// AerOS hasn't started yet: a new number for the approval screen.
+        void Approve()
+        {
+            info = new SystemInfo { BitLocker = Engine.ReadBitLocker() };
+            try { Engine.TrustPin = Firmware.AskForTrust(); }
+            catch (Exception error) { Message("Something went wrong", error.Message); return; }
+            ApprovePage("Approve AerOS");
+        }
+
+        void ApprovePage(string heading) => Show(g =>
+        {
+            Heading(g, heading);
+            float top = Paragraph(g, "One more step. After the restart a blue screen appears, so your PC knows you trust AerOS. Write this number down or take a photo:", 168, 15) + 10;
+            using (var font = F(30))
+            using (var format = new StringFormat { Alignment = StringAlignment.Center })
+                g.DrawString(Engine.TrustPin.Insert(4, " "), font, Brushes.White, new RectangleF(Left_, top, W - Left_ * 2, 46), format);
+            top += 58;
+            string[] steps =
+            {
+                "Press any key within 10 seconds when the blue screen appears.",
+                "Choose \"Enroll MOK\", then \"Continue\", then \"Yes\".",
+                "Type the number (without the space; nothing shows as you type) and press Enter.",
+                info?.BitLocker == true
+                    ? "Choose \"Reboot\". Back in Windows, open AerOS from the desktop."
+                    : "Choose \"Reboot\". AerOS starts.",
+            };
+            for (int i = 0; i < steps.Length; i++)
+            {
+                using (var badge = new SolidBrush(Color.FromArgb(46, 255, 255, 255)))
+                    g.FillEllipse(badge, Left_, top, 24, 24);
+                using (var font = F(13))
+                using (var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+                    g.DrawString((i + 1).ToString(), font, Brushes.White, new RectangleF(Left_, top, 24, 24), format);
+                top = Paragraph(g, steps[i], top + 2, 15, null, Left_ + 38, W - Left_ * 2 - 38) + 10;
+            }
+            Paragraph(g, "Missed it? Choose OK until Windows starts, then open AerOS from the desktop to try again.", top, 14, Soft);
             Buttons(g, "Restart into AerOS", Restart, true, "Close", Close);
         });
 
@@ -689,6 +742,12 @@ namespace AerOSSetup
             }, spinner: true);
             try { drives = await Task.Run(Engine.UsbDrives); }
             catch (Exception error) { Engine.Log("usb list: " + error); drives = new List<UsbDrive>(); }
+            await FindRelease();
+            if (release == null)
+            {
+                Message("Can't get AerOS right now", releaseProblem);
+                return;
+            }
             long minimum = MinimumBytes();
             Show(g =>
             {
@@ -717,14 +776,14 @@ namespace AerOSSetup
         {
             Heading(g, "Erase " + drive.Name + "?");
             Paragraph(g, "Everything on this USB stick (" + Engine.Gb(drive.Size) + ") is deleted and replaced with AerOS. This can't be undone.", 204);
-            Buttons(g, "Erase and write", () => Work("Making your AerOS USB", () => Engine.MakeUsb(drive, Report), UsbDone), true, "Back", UsbPick);
+            Buttons(g, "Erase and write", () => Work("Making your AerOS USB", () => Engine.MakeUsb(drive, release, Report), UsbDone), true, "Back", UsbPick);
         });
 
         void UsbDone() => Show(g =>
         {
             Heading(g, "Your USB stick is ready");
             float top = Paragraph(g, "To start AerOS from it: plug it into a PC, restart, and pick the USB stick in the boot menu (usually F8, F12 or Esc as the PC starts).", 204);
-            Paragraph(g, "Turn Secure Boot off first. AerOS isn't signed by Microsoft yet.", top + 24, 16, Soft);
+            Paragraph(g, "A USB stick only starts with Secure Boot off. Installing AerOS next to Windows works with it on.", top + 24, 16, Soft);
             Buttons(g, "Done", Close);
         });
 
@@ -758,9 +817,9 @@ namespace AerOSSetup
             Show(g =>
             {
                 Heading(g, "AerOS");
-                Paragraph(g, "Your PC restarts into AerOS. Restarting from AerOS brings you back to Windows.", 204);
+                Paragraph(g, "Your PC restarts into AerOS. You can also choose AerOS in the menu when your PC starts.", 204);
                 Option(g, 300, "remove", "Remove AerOS", "Delete AerOS and give its space back to C:", RemoveIcon, false, ConfirmUninstall);
-                Buttons(g, "Restart into AerOS", Restart, true, "Close", Close);
+                Buttons(g, "Restart into AerOS", Engine.NeedsTrust(record) ? Approve : (Action)Restart, true, "Close", Close);
             });
         }
 

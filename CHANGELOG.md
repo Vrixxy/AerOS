@@ -4,6 +4,27 @@ All notable changes to AerOS. Versions are not tagged yet; everything below is u
 
 ## Unreleased
 
+### Installer (December 2026)
+
+- **AerOS Setup is a small program that downloads the newest AerOS.** It was one 497 MB file that went out of date with every change. Now it is 0.1 MB, asks GitHub for the newest release, and only uses files on a list signed with AerOS's key (`installer/Release.cs`). It downloads and checks everything before it touches the disk, goes on where a dropped connection stopped, and refuses changed files and versions older than it allows. `tools/build-release.ps1` makes and signs the files of a release.
+- **Secure Boot can stay on.** Setup used to tell people to switch it off. Now it shows a number, and the PC asks once, on a blue screen, to approve AerOS with it. Until it is approved, Secure Boot refuses AerOS. Missing that screen isn't a problem: choose OK until Windows starts, and opening AerOS from the desktop gives a new number.
+- **AerOS no longer stays black on PCs without a supported Radeon.** At start AerOS tests its display code on a pretend screen, and on PCs where no Radeon driver took over it then went on drawing there. That test now only takes the screen in boot-test builds. Only visible on installed systems, which switch the Radeon driver on.
+- The start menu fits 13 common screen sizes (it was drawn for 2880x1800 only, so its blue bar was in the wrong place elsewhere); other screens get a plain menu.
+- Setup installs the start menu. It only goes first once AerOS has really started on that PC; until then, and always on PCs with BitLocker, Windows starts as before.
+- "Restart into AerOS" in Windows goes straight to AerOS, without stopping at the menu.
+- A new installation keeps 512 MB free next to your files, so later updates have room.
+- If Setup can't undo everything after an error, it now says so.
+
+### License (December 2026)
+
+- Version 2 of the AerOS license: private people, schools, universities, non-profit research and charities use AerOS for free, and may earn money from videos and reviews about it. Companies and governments ask first; the press may install it for a review, within set limits. Selling, donations, AI training and permission are spelled out.
+- `THIRD_PARTY_NOTICES.md` lists the parts of AerOS made by others, their licenses and where their source code is. An installed AerOS has the license texts in `LICENSES`.
+
+### Start menu (December 2026)
+
+- A start menu for choosing Windows or AerOS when the computer starts (GRUB with an AerOS skin: `assets/bootmenu`, drawn by `tools/make-boot-menu.py`). Keyboard only: the arrow keys choose (`tools/patch-grub-arrows.py` makes Left and Right work too) and Enter starts; Windows starts by itself after 5 seconds.
+- The start menu shows the Silk wallpaper picked in AerOS. AerOS writes its name to `BOOTMENU.CFG` on its partition (`AEROS_START_MENU`); the valley and your own pictures show the black one.
+
 ### Data partition (December 2026)
 
 - AerOS can use a second FAT partition on its own disk for big files (Aero's model, downloads). Settings > About > Data disk offers it with one button, "Use for AerOS"; it then appears in Files as "AerOS data" (`/storage`). "Stop using" unmounts it and leaves its files alone.

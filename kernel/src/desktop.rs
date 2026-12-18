@@ -5520,6 +5520,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
     {
         state.persist_account = true;
         wallpaper::load_choice();
+        wallpaper::tell_start_menu();
         state.apply_saved_prefs();
         if state.load_account() {
             state.screen = Screen::Lock;

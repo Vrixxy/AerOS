@@ -12,6 +12,14 @@ const SILK: [&[u8]; 5] = [
     include_bytes!("../../assets/wallpapers/silk-grey.png"),
     include_bytes!("../../assets/wallpapers/silk-beige.png"),
 ];
+/// The same pictures in the start menu (tools/make-boot-menu.py).
+const SILK_NAMES: [&str; SILK.len()] = [
+    "silk-black",
+    "silk-purple",
+    "silk-blue",
+    "silk-grey",
+    "silk-beige",
+];
 pub(super) const VALLEY: usize = SILK.len();
 pub(super) const CUSTOM: usize = VALLEY + 1;
 const DEFAULT: usize = 0;
@@ -219,6 +227,19 @@ fn save_choice() {
     ));
 }
 
+/// Tells the start menu which wallpaper to show. It has no picture for the
+/// valley or the user's own, so those show the default one.
+#[cfg_attr(feature = "boot-test", allow(dead_code))]
+pub(super) fn tell_start_menu() {
+    let name = SILK_NAMES.get(current()).unwrap_or(&SILK_NAMES[DEFAULT]);
+    let mut line = crate::shell::Text::<48>::new();
+    let saved = writeln!(line, "set wallpaper={name}").is_ok()
+        && crate::fat::write_root_file(b"BOOTMENUCFG", line.as_str().as_bytes());
+    serial::format(format_args!(
+        "AEROS_START_MENU saved={saved} wallpaper={name}\n"
+    ));
+}
+
 /// The wallpaper picked last time (after the data disk is up).
 #[cfg_attr(feature = "boot-test", allow(dead_code))]
 pub(super) fn load_choice() {
@@ -249,6 +270,7 @@ pub(super) fn use_picture(path: &str) -> Result<(), &'static str> {
     HAS_CUSTOM.store(true, Ordering::Release);
     install(Some(image), CUSTOM);
     save_choice();
+    tell_start_menu();
     Ok(())
 }
 
@@ -292,6 +314,7 @@ impl DesktopState {
     fn close_backgrounds(&mut self) {
         self.bg_open = false;
         save_choice();
+        tell_start_menu();
     }
 
     fn show_background(&mut self, index: usize) {

@@ -229,7 +229,7 @@ const PLAIN_NOTES = {
   "AMD-V lets you run Linux apps. Turn on SVM in your firmware if it's off.": "You can run Linux apps too. If they don't start, a setting called SVM needs turning on in your PC's startup settings.",
   "Linux apps run best with 8 GB or more.": "Linux apps run better with 8 GB of memory or more.",
   "32 GB or more leaves room for apps and files.": "32 GB or more leaves room for your apps and files.",
-  "Turn off Secure Boot once after setup. The installer shows you how.": "You'll switch off one security setting after installing. The installer walks you through it.",
+  "Approve AerOS once on a blue screen at the first start. The installer shows you how.": "The first time, your PC asks if you trust AerOS. The installer gives you a number to type in.",
 };
 /* Compatibility checker */
 const form = $(".check-form");
@@ -262,7 +262,7 @@ if (form) {
     if (state.cpu === "amd") notes.push("AMD-V lets you run Linux apps. Turn on SVM in your firmware if it's off.");
     if (state.ram >= 4 && state.ram < 8) notes.push("Linux apps run best with 8 GB or more.");
     if (state.disk >= 16 && state.disk < 32) notes.push("32 GB or more leaves room for apps and files.");
-    notes.push("Turn off Secure Boot once after setup. The installer shows you how.");
+    notes.push("Approve AerOS once on a blue screen at the first start. The installer shows you how.");
 
     let kind = "ok";
     let titleText = "Ready to install";

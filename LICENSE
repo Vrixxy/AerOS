@@ -30,210 +30,297 @@
                                        ...  .=@@@@@@@@@@@@@%%*=:                                                      
                                               ...::::::..
 
-AerOS Non-Commercial License
-Copyright (c) 2026 Vrixxy (GitHub account: github.com/Vrixxy)
+AerOS Non-Commercial License, version 2
+Copyright (c) 2026 Vrixxy (github.com/Vrixxy)
+
+IN SHORT (the numbered sections below are what counts)
+
+  Free:            people, schools, universities, students, teachers,
+                   libraries, non-profit research and charities.
+  Ask first:       companies, governments, and anyone who wants to make
+                   money with AerOS.
+  Press:           may install it to review it, within the limits of
+                   Section 4.
+  Always:          keep this license and the credits with every copy.
+
+  To ask: AerOS.contact@protonmail.com
+
 1. DEFINITIONS
 
-"Software" means the AerOS source code, object code, documentation,
-and associated files distributed under this license, excluding the
-Third-Party Components described in Section 6.
+"AerOS" means the AerOS source code, programs, documentation, artwork and
+other files released under this license, and any part of them, except the
+Third-Party Components described in Section 10.
 
-"Commercial Use" means any use of the Software, in whole or in
-part, that is intended for, directed toward, or that in practice
-results in commercial advantage, monetary compensation, or other
-consideration of value, for you or for any third party, whether the
-benefit is direct or indirect and whether or not money changes
-hands. Commercial Use includes, without limitation:
-  (a) selling, licensing, sublicensing, leasing, or renting the
-      Software, in original or modified form;
-  (b) using the Software to provide, support, or operate a paid
-      product, subscription, or service, including a hosted,
-      remote, or network-accessible service, even if the Software
-      itself is never distributed, sold, or exposed to end users;
-  (c) incorporating the Software, in whole or in part, into a
-      product, firmware image, device, or service that is sold,
-      licensed, leased, or otherwise monetized;
-  (d) using the Software in the internal operations, research and
-      development, testing, evaluation, or infrastructure of a
-      for-profit entity, where such use provides any commercial
-      benefit to that entity, regardless of whether the Software
-      or any product built with it is ever sold or released
-      externally;
-  (e) using the Software to perform paid consulting, contracting,
-      freelance, or agency work for a client, or to fulfill any
-      paid engagement, deliverable, or statement of work;
-  (f) using the Software to create, deliver, or support paid
-      training, courses, tutorials, certifications, workshops, or
-      similar educational offerings for which any fee is charged;
-  (g) using the Software to generate, mine, farm, or otherwise
-      produce cryptocurrency, tokens, or other assets of tradeable
-      or monetary value;
-  (h) using the Software to develop, demonstrate, or support a
-      product, prototype, or pitch for the purpose of raising
-      investment, securing funding, or otherwise attracting
-      financial backing;
-  (i) monetizing the Software, a derivative of it, or content
-      relating to it through advertising, sponsorships,
-      affiliate links, paywalls, donations tied to service access,
-      or similar revenue mechanisms; or
-  (j) using the Software in connection with research or
-      development that is funded by a commercial sponsor, grant,
-      or contract where the resulting work product, findings, or
-      IP are intended for commercial exploitation.
+"Changed Version" means anything made from AerOS: a modified copy, a copy
+under another name, a product that contains part of it, and a translation
+or rewrite of its source code, also into another programming language and
+also when a program or an AI system does the rewriting.
 
-"Private Use" means personal, educational, research, or
-non-commercial hobbyist use by an individual or non-profit entity
-that does not fall within any of the categories described above.
-For the avoidance of doubt, Private Use includes: purely personal
-experimentation and learning; coursework and research at academic
-institutions that is not funded or directed toward commercial
-exploitation as described in (j); publishing or sharing your own
-unmodified or modified copies of the Software at no charge, where
-you receive no commercial benefit, direct or indirect, from doing
-so; and listing the Software or your own non-commercial work on it
-in a personal portfolio, résumé, or academic record, which is not
-by itself Commercial Use. If you are uncertain whether a particular
-use qualifies as Private Use, contact the copyright holder before
-proceeding.
+"You" means the person or organisation using AerOS.
 
-"Contributor" means the copyright holder and any individual or
-entity that has contributed code, documentation, or other material
-to the Software with the copyright holder's acceptance.
+An "Allowed User" is any of these:
+  (a) a private person acting for themselves, not for an employer or a
+      client's business;
+  (b) a school, university or college, public or private, also one that
+      charges tuition, if the authority responsible for education where it
+      is recognises it as one; a public library or museum; and their
+      students, teachers and staff while they take part in its work;
+  (c) a research institute or research group that does not work for profit,
+      also when its research is paid for by a grant or a sponsor;
+  (d) a registered charity or other non-profit organisation, unless it is
+      made up mainly of Companies or works mainly for their interests.
 
-2. GRANT OF LICENSE
+A "Company" is any business or other organisation that works for profit, of
+any size, and any organisation it controls, is controlled by, or shares
+control with. A Company's own academy, training centre, laboratory or
+foundation is part of the Company.
 
-Subject to the terms of this license, the copyright holder grants
-you a worldwide, royalty-free, non-exclusive license to use, copy,
-modify, merge, and distribute the Software, in source or binary
-form, solely for Private Use.
+A "Public Authority" is a government, ministry, administration, army,
+police force, agency or other public body, and any organisation it
+controls. Public schools, universities, libraries and museums are not
+Public Authorities for this license.
 
-You may distribute copies or modified versions of the Software to
-third parties, provided that:
-  (a) this license text is included, unmodified, with any copy or
-      substantial portion of the Software you distribute;
-  (b) you retain all copyright, patent, trademark, and attribution
-      notices present in the copy you received, and do not remove
-      or obscure any notice that this license governs the
-      Software; and
-  (c) such distribution is not itself a Commercial Use.
+Whoever is both an Allowed User and a Company or a Public Authority counts
+as a Company or a Public Authority. The only exception is a school,
+university or college under (b) that works for profit: it stays an Allowed
+User for teaching, learning and its own research, and for nothing else.
 
-3. RESTRICTIONS
+A self-employed person counts as a private person when they use AerOS on
+their own computer as described in Section 2(b).
 
-Commercial Use of the Software, or of any derivative work based on
-the Software, is expressly prohibited without a separate written
-agreement with the copyright holder granting such rights. If you
-wish to use the Software commercially, contact the copyright holder
-to negotiate a separate commercial license.
+2. WHAT ALLOWED USERS MAY DO, FREE OF CHARGE
 
-Contact the copyright holder at AerOS.contact@protonmail.com (Beware that this is the only mail account for AerOS) or through
-the GitHub account named in the copyright line.
+If you are an Allowed User, the copyright holder gives you a worldwide,
+royalty-free, non-exclusive license, within the limits of Section 3, to:
+  (a) install and use AerOS on as many of your own computers as you like;
+  (b) use it as your everyday system, including for your own work, school
+      work and paid work, as long as AerOS itself is not what is being
+      paid for and the choice to use it is your own;
+  (c) read, study, test, take apart and change it;
+  (d) teach with it and about it, in class, online or in writing;
+  (e) do research with it and about it, and publish the results, including
+      security research, benchmarks and criticism;
+  (f) share copies, original or changed, free of charge, under Section 6;
+  (g) make videos, articles, streams and reviews about it, also when you
+      earn money from them.
 
-You may not circumvent this restriction by any indirect means,
-including without limitation: routing Commercial Use through a
-shell company, affiliate, contractor, or other intermediary;
-offering the Software or a derivative "free of charge" as a loss
-leader for a paid product, service, device, or subscription; or
-bundling the Software with commercial hardware or services such
-that its use provides a commercial benefit to the distributor.
+3. WHAT NEEDS WRITTEN PERMISSION FIRST
 
-This license does not grant any right to use the name "AerOS," the
-copyright holder's name, or any associated trademarks or logos to
-endorse, market, or promote derivative works or distributions,
-except as required to comply with the attribution requirements of
-Section 2.
+Section 3 goes before Section 2. Without permission under Section 5:
 
-4. PATENT GRANT
+  (a) Companies and Public Authorities may not install, use, copy, change
+      or distribute AerOS, in their products, services or internal work,
+      whatever the purpose. They may read the published source code, report
+      mistakes and security problems in it, and ask for permission.
+      Section 4 has the only other exception.
 
-Each Contributor grants you a worldwide, royalty-free, non-exclusive
-patent license, under patent claims the Contributor owns or
-controls that are necessarily infringed by the Software as
-contributed, to make, use, and run the Software solely for Private
-Use.
+  (b) A Company or Public Authority also uses AerOS when it asks, expects,
+      pays or organises people to use it for its work, whoever those people
+      are and whoever owns the computers.
 
-This patent license terminates automatically, without notice, as
-to any party that engages in Commercial Use of the Software or
-that initiates a patent infringement claim (including a
-cross-claim or counterclaim) alleging that the Software infringes
-a patent.
+  (c) Nobody may take money or anything else of value for AerOS or a
+      Changed Version. That includes selling, renting or leasing it,
+      selling it on a USB stick or other medium, also at cost price,
+      charging for access, downloads or early versions, and charging for
+      installing it, setting it up or supporting it.
 
-5. CONTRIBUTIONS
+  (d) Nobody may ask for donations, sponsorship, subscriptions or
+      memberships for AerOS or a Changed Version, or put advertising in it.
 
-Unless you state otherwise in writing at the time of submission,
-any contribution you intentionally submit for inclusion in the
-Software is licensed to the copyright holder under a perpetual,
-worldwide, non-exclusive, royalty-free, irrevocable license to use,
-reproduce, modify, distribute, sublicense, and relicense that
-contribution under any terms, including commercial terms. You keep
-the copyright in your contribution. By submitting it you confirm
-that you have the right to grant this license and that the
-contribution does not include material you have no right to submit.
-Accepted contributions are also made available to others under this
-license.
+  (e) Nobody may sell computers or other devices with AerOS on them.
 
-6. THIRD-PARTY COMPONENTS
+  (f) Nobody may offer a product or service, paid or free, that contains
+      AerOS, comes with it or runs it for others, if it earns money in any
+      way or exists to promote something that does.
 
-This license covers only material written by the copyright holder
-and by Contributors. Software libraries, firmware, operating-system
-kernels, guest images, fonts, and other components written by others
-("Third-Party Components") remain under their own licenses, which
-are listed in the file THIRD_PARTY_NOTICES or in the components'
-own files. Nothing in this license restricts any right you have
-under those licenses, and nothing in this license grants any right
-in a Third-Party Component.
+  (g) Nobody may use AerOS to train, fine-tune or test an AI system, or put
+      it in a data set for that purpose. Allowed Users may do so for their
+      own teaching and research, if the AI system and the data set are not
+      given to a Company or a Public Authority and not offered for money.
+      Allowed Users may use AI tools to understand and change AerOS for
+      what Section 2 allows. The copyright holder reserves the rights to
+      text and data mining, also under Article 4(3) of Directive (EU)
+      2019/790.
 
-7. NO WARRANTY
+  (h) Nobody may do any of this for someone else, let someone else do it
+      through them, or set something up to get around this license.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND
-NON-INFRINGEMENT. THE COPYRIGHT HOLDER MAKES NO REPRESENTATION OR
-WARRANTY THAT THE SOFTWARE WILL BE ERROR-FREE, SECURE, OR SUITABLE
-FOR USE ON, WITH, OR AS AN OPERATING SYSTEM FOR ANY PARTICULAR
-HARDWARE, DEVICE, OR SYSTEM. USE OF THE SOFTWARE, INCLUDING AS OR
-WITHIN AN OPERATING SYSTEM KERNEL, IS ENTIRELY AT YOUR OWN RISK.
+Points (c), (d) and (f) do not stop Allowed Users from earning money with
+teaching under Section 2(d) or with publications under Section 2(g), or the
+press from earning money with a Review or Report under Section 4, as long as
+people pay for the teaching or the publication and do not get a copy of
+AerOS for it.
 
-8. LIMITATION OF LIABILITY
+A Company or Public Authority that pays for or works with research by an
+Allowed User may receive the findings: publications, measurements and
+conclusions. Findings never include AerOS, a Changed Version, or anything
+that contains part of either.
 
-TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, IN NO EVENT
-SHALL THE COPYRIGHT HOLDER OR ANY CONTRIBUTOR BE LIABLE FOR ANY
-CLAIM, DAMAGES, DATA LOSS, HARDWARE DAMAGE, LOSS OF PROFITS, OR
-OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR
-OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE
-SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+Programs written to run on AerOS that contain no part of it are not Changed
+Versions. They belong to whoever wrote them, who may also sell them.
 
-Nothing in this license excludes or limits liability for unlawful
-intent or gross negligence, or any other liability that cannot be
-excluded or limited under mandatory law (including Art. 100
-para. 1 of the Swiss Code of Obligations).
+Anyone this license does not name, and any use it does not clearly allow,
+needs permission first. If you are not sure which side of the line you are
+on, ask. Asking is free.
 
-9. GOVERNING LAW AND JURISDICTION
+4. REVIEWS AND REPORTS BY THE PRESS
 
-This license is governed by and construed in accordance with the
-substantive laws of Switzerland, excluding its conflict-of-law
-rules and excluding the United Nations Convention on Contracts for
-the International Sale of Goods (CISG). The exclusive place of
-jurisdiction for any dispute arising out of or in connection with
-this license is Zurich, Switzerland, to the extent permitted by
-mandatory law.
+A Company may install and use AerOS without asking, only to make a Review
+or a Report, if all of this is true:
 
-10. TERMINATION
+  (a) Publishing news, reviews, tests or videos for the general public is a
+      main part of the Company's business, such as a newspaper, a
+      magazine, a broadcaster or the company behind a video channel. Having a blog, a newsletter or a social media account is
+      not enough.
 
-This license terminates automatically if you engage in Commercial
-Use of the Software or otherwise breach its terms. Upon
-termination, you must cease all use and distribution of the
-Software under this license.
+  (b) It uses AerOS on at most 5 computers, counted together with every
+      organisation it is connected to as described in Section 1, and only the people making the
+      Review or Report use them, only for that work.
 
-However, if you stop the Commercial Use or cure the breach within
-30 days after you become aware of it or the copyright holder
-notifies you of it, whichever is earlier, your license is
-reinstated, unless you have breached this license before and
-been reinstated, or the breach was willful. Copies you distributed
-to others in good faith before termination are not affected as long
-as those recipients comply with this license.
+  (c) It publishes the Review or Report, or gives it up, within 90 days
+      after first installing AerOS, and then removes AerOS from those
+      computers within 14 days. It may keep its pictures, recordings and
+      notes. It may start again only for a newer release of AerOS and a
+      new Review or Report, and only if it published the last one.
 
-11. SEVERABILITY
+"Review" means a published article, video, broadcast or similar work that
+tests or judges AerOS itself.
 
-If any provision of this license is held to be unenforceable, the
-remaining provisions will remain in full force and effect, and the
-unenforceable provision will be reformed to the minimum extent
-necessary to make it enforceable.
+"Report" means a published news item, documentary, interview or comparison
+in which AerOS is named and is a real subject, not a background or a tool.
+
+Both must be open to the general public, free or for the normal price of
+the publication, and the people making it must decide themselves what it
+says. If somebody paid for it, it must say so.
+
+None of these is a Review or a Report:
+  - trying AerOS out to decide whether to use, buy, copy or compete with it;
+  - an internal test, or a study for customers, investors or partners;
+  - advertising, or a test that promotes the Company's own products or
+    those of someone who pays for it;
+  - everyday work done on AerOS, also if it is mentioned or shown;
+  - offering AerOS for download. Link to the official page instead.
+
+A Review or Report may show AerOS, use screenshots and recordings of it and
+quote short pieces of its source code. The copyright holder has no say in
+what it concludes, and criticism is welcome.
+
+Whoever relies on this section must be able to show that it applies. If it
+is not clear that something is a Review or a Report, it is not one.
+
+5. HOW PERMISSION WORKS
+
+Permission counts only if the copyright holder gives it in writing, from
+AerOS.contact@protonmail.com or in a signed agreement, and it says who may
+do what. It covers only that and can't be passed on. No answer, a comment
+or like on a website, and anything said by another person are not
+permission. Whoever claims to have permission must be able to show it.
+
+6. SHARING COPIES
+
+When you share AerOS or a Changed Version, as far as Section 2 allows it:
+  (a) include this license, unchanged, and the third-party notices;
+  (b) keep the copyright and credit notices;
+  (c) if you changed it, say so clearly, and say that it is not the
+      official AerOS;
+  (d) share it under this same license and add no further restrictions or
+      permissions.
+
+Publishing AerOS on GitHub or another website lets that website and its
+users do what its terms require, such as viewing and forking it there. It
+gives nobody more rights than that.
+
+7. NAME AND LOGO
+
+This license gives no right to the name "AerOS", its logo or the copyright
+holder's name, or to names and logos that can be confused with them, except
+to say truthfully where a copy comes from and to write or talk about AerOS.
+Do not suggest that the copyright holder made or approved your version.
+
+8. PATENTS
+
+Each contributor gives you a license under the patent claims they hold that
+AerOS, as they contributed it, necessarily uses, for everything this
+license allows you to do. It ends for anyone who claims in court that AerOS
+infringes a patent.
+
+9. CONTRIBUTIONS
+
+Unless you say otherwise in writing when you send it, anything you submit
+for inclusion in AerOS is licensed to the copyright holder under a
+perpetual, worldwide, non-exclusive, royalty-free, irrevocable license to
+use, reproduce, change, distribute, sublicense and relicense it under any
+terms, including commercial terms. You keep the copyright in it. By
+submitting it you confirm that you have the right to do so. Accepted
+contributions are also available to everyone under this license. Sending a
+contribution gives you no further rights in AerOS.
+
+10. THIRD-PARTY COMPONENTS
+
+AerOS is distributed together with software, firmware, fonts and data
+written by others ("Third-Party Components"), among them Linux, Debian's
+packages, GRUB and shim. They keep their own licenses, which are listed in
+THIRD_PARTY_NOTICES.md. Nothing in this license limits a right those
+licenses give you, also as a Company, and nothing in it gives you a right
+they don't. Those rights cover the components, not AerOS.
+
+11. NO WARRANTY
+
+AEROS IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE AND NON-INFRINGEMENT. NOBODY
+PROMISES THAT IT IS FREE OF ERRORS, SECURE, OR SUITABLE FOR ANY PARTICULAR
+COMPUTER. INSTALLING AN OPERATING SYSTEM CAN LEAD TO LOSS OF DATA: MAKE A
+BACKUP FIRST. YOU USE AEROS AT YOUR OWN RISK.
+
+12. LIMITATION OF LIABILITY
+
+TO THE MAXIMUM EXTENT PERMITTED BY LAW, THE COPYRIGHT HOLDER AND THE
+CONTRIBUTORS ARE NOT LIABLE FOR ANY CLAIM, DAMAGES, LOSS OF DATA, DAMAGE TO
+HARDWARE, LOSS OF PROFITS OR OTHER LIABILITY, WHETHER IN CONTRACT, TORT OR
+OTHERWISE, ARISING FROM AEROS OR ITS USE.
+
+Nothing in this license excludes or limits liability for unlawful intent or
+gross negligence, or any other liability that cannot be excluded or limited
+under mandatory law (including Art. 100 para. 1 of the Swiss Code of
+Obligations).
+
+13. ENDING
+
+This license ends automatically, at once, if you do something that needs
+permission under Section 3 without having it, or go beyond Section 4. It
+then comes back only if the copyright holder says so in writing.
+
+If you break it in another way, such as by leaving out a notice, it also
+ends, but it comes back if you put it right within 30 days after you notice
+it or the copyright holder tells you, whichever is earlier. That works only
+once, and not if you did it on purpose.
+
+When it ends you must stop using and sharing AerOS and delete your copies.
+Stopping does not settle what happened before: the copyright holder keeps
+every claim the law gives for it, including damages, a fair license fee and
+the profits that were made. People who got a copy from you in good faith
+keep their license as long as they follow it.
+
+14. LAW AND COURTS
+
+Swiss substantive law applies, without its conflict-of-law rules and
+without the United Nations Convention on Contracts for the International
+Sale of Goods (CISG).
+
+Claims against the copyright holder belong before the courts of Zurich,
+Switzerland. The copyright holder may bring claims there, or before the
+courts of any place where the other side lives, has its seat or assets, or
+where AerOS was used or shared against this license. Mandatory law, such as
+consumer protection where you live, stays untouched.
+
+15. READING THIS LICENSE
+
+Rights this license does not clearly give stay with the copyright holder.
+Not acting on a breach does not mean accepting it. If a part of this
+license can't be enforced, it is changed only as far as needed to make it
+enforceable, and the rest stays in force.
+
+This license applies to AerOS from the release it comes with. Copies you
+received under version 1 stay under version 1; you may choose this version
+for them instead.

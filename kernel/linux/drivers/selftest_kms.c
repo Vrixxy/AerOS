@@ -2,10 +2,11 @@
 /* Boot self-test of the unmodified KMS core: a virtual display pipeline
  * (plane -> CRTC -> encoder -> HDMI connector) probes modes from a synthetic
  * 1080p EDID, then sets and clears a mode through the atomic helpers.
- * With AMDGPU.DC on a machine whose Radeon did not take the screen, a second
+ * In boot-test builds, with AMDGPU.DC and no Radeon taking the screen, a second
  * such pipeline stays up and AerOS's display takeover runs on it, so the
  * path from a DRM client modeset to the desktop drawing into the new
- * framebuffer can be tried without the GPU. */
+ * framebuffer can be tried without the GPU. Never in a normal build: nobody
+ * can see that screen, so a PC without a Radeon would stay black. */
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <drm/drm_drv.h>
@@ -517,7 +518,7 @@ static int __init kms_selftest(void)
 	}
 	if (!error)
 		pr_info("kms selftest: pipeline torn down, framebuffer released\n");
-	if (!error && (aeros->options() & 2) && !aeros_display_taken)
+	if (!error && (aeros->options() & 6) == 6 && !aeros_display_taken)
 		take_over_test();
 	return error;
 }

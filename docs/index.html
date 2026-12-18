@@ -261,7 +261,7 @@
           <li class="step reveal">
             <span class="num">01</span>
             <h3>Download</h3>
-            <p data-plain="Download the installer and open it. Click Yes when Windows asks for permission.">Get AerOS-Setup.exe and run it. It asks for administrator rights.</p>
+            <p data-plain="Download the small installer and open it. Click Yes when Windows asks for permission. It gets the newest AerOS for you, so you need internet.">Run AerOS-Setup.exe as administrator. It downloads the newest signed AerOS (about 500 MB).</p>
           </li>
           <li class="step reveal">
             <span class="num">02</span>
@@ -276,12 +276,12 @@
           <li class="step reveal">
             <span class="num">04</span>
             <h3>Restart into AerOS</h3>
-            <p data-plain="One click starts AerOS. Next time you turn on your PC, Windows starts as usual.">One click boots AerOS once. Windows still starts by default next time.</p>
+            <p data-plain="One click starts AerOS. After that, a menu lets you choose Windows or AerOS each time your PC starts.">One click boots AerOS. From then on a start menu offers Windows or AerOS, and picks Windows if you don't.</p>
           </li>
         </ol>
         <div class="notice reveal">
           <svg class="ico" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/></svg>
-          <p data-plain="&lt;strong&gt;Heads up:&lt;/strong&gt; a security setting called Secure Boot only lets Microsoft-approved systems start. You&#x27;ll switch it off once, and the installer shows you exactly how. If your drive is locked with BitLocker, keep your recovery key handy."><strong>Secure Boot:</strong> AerOS is not signed by Microsoft. If Secure Boot is on, the installer shows you how to turn it off once. If BitLocker is on, keep your recovery key ready before you start.</p>
+          <p data-plain="&lt;strong&gt;Heads up:&lt;/strong&gt; the first time, your PC shows a blue screen that asks if you trust AerOS. The installer gives you a number to type there. You only do this once. If your drive is locked with BitLocker, keep your recovery key handy."><strong>Secure Boot</strong> stays on. At the first start your PC asks you once to approve AerOS's key, with a number the installer shows you. If BitLocker is on, have your recovery key ready.</p>
         </div>
       </div>
     </section>
@@ -353,7 +353,7 @@
           <div class="spec-row" role="row"><span role="rowheader">Processor</span><span role="cell" data-plain="An AMD or Intel processor (not Mac, not ARM)">64-bit x86 (AMD or Intel), 2 cores</span><span role="cell" data-plain="A recent AMD Ryzen laptop">AMD Ryzen with AMD-V, 4+ cores</span></div>
           <div class="spec-row" role="row"><span role="rowheader">Memory</span><span role="cell" data-plain="4 GB of memory">4 GB RAM</span><span role="cell" data-plain="8 GB of memory or more">8 GB RAM or more</span></div>
           <div class="spec-row" role="row"><span role="rowheader">Storage</span><span role="cell">16 GB free on drive C:</span><span role="cell" data-plain="32 GB free on a fast SSD">32 GB free on an NVMe SSD</span></div>
-          <div class="spec-row" role="row"><span role="rowheader">Firmware</span><span role="cell" data-plain="Most PCs sold since about 2012">UEFI with a GPT disk</span><span role="cell" data-plain="A PC where you can change startup settings">UEFI, Secure Boot switchable</span></div>
+          <div class="spec-row" role="row"><span role="rowheader">Firmware</span><span role="cell" data-plain="Most PCs sold since about 2012">UEFI with a GPT disk</span><span role="cell" data-plain="Most PCs with Windows 11">UEFI, Secure Boot on or off</span></div>
           <div class="spec-row" role="row"><span role="rowheader">Graphics</span><span role="cell" data-plain="Any screen">Any display the UEFI firmware drives</span><span role="cell" data-plain="A laptop with built-in AMD graphics">AMD Radeon Vega integrated graphics</span></div>
           <div class="spec-row" role="row"><span role="rowheader">Installer</span><span role="cell">Windows 10 or 11, 64-bit</span><span role="cell">Windows 11</span></div>
           <div class="spec-row" role="row"><span role="rowheader">Linux apps</span><span role="cell" data-plain="An AMD processor">AMD-V virtualisation enabled</span><span role="cell" data-plain="8 GB of memory and an AMD processor">8 GB RAM, AMD-V enabled</span></div>
@@ -496,8 +496,8 @@
             <p>Open Settings › Apps › Installed apps in Windows, find AerOS and choose Uninstall. It removes the boot entry and the AerOS partition, and gives the space back to drive C:.</p>
           </details>
           <details>
-            <summary>Why do I need to turn off Secure Boot?</summary>
-            <p data-plain="Secure Boot is a safety setting that only lets Microsoft-approved systems start. AerOS isn&#x27;t on Microsoft&#x27;s list, so you switch the setting off once. The installer shows you how, step by step.">Secure Boot only starts systems signed by Microsoft. AerOS is signed with its own key, so the firmware won't start it until Secure Boot is turned off. The installer shows you how, step by step.</p>
+            <summary>Does AerOS work with Secure Boot on?</summary>
+            <p data-plain="Yes. Secure Boot is a safety setting that only starts systems your PC trusts. The first time, your PC asks if you trust AerOS, and you type in a number the installer gave you. A USB stick is different: for that, it has to be off.">Yes, when installed next to Windows. AerOS starts through shim, as most Linux systems do, and you approve its key once at the first start. AerOS on a USB stick still needs Secure Boot off.</p>
           </details>
           <details>
             <summary>Can I try it without installing?</summary>
