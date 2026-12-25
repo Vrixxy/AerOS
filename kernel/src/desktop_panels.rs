@@ -33,7 +33,7 @@ pub(super) fn segment_d2(u: i32, v: i32, a: (i32, i32), b: (i32, i32)) -> i64 {
 }
 
 /// Paints a shape given as a point test in -1000..=1000 icon space, with
-/// 2x2 supersampling, into a square `half` logical pixels each way.
+/// 4x4 samples a pixel, into a square `half` logical pixels each way.
 pub(super) fn paint_shape(
     painter: &mut Painter<'_>,
     layout: Layout,
@@ -44,18 +44,26 @@ pub(super) fn paint_shape(
 ) {
     let middle = layout.point(center);
     let extent = layout.scale.logical(half).max(4);
+    let samples = |offset: i32| [1, 3, 5, 7].map(|part| (offset * 8 + part) * 1000 / (8 * extent));
     for y in middle.y - extent..middle.y + extent {
+        let down = samples(y - middle.y);
         for x in middle.x - extent..middle.x + extent {
-            let mut hits = 0u32;
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let u = ((x - middle.x) * 8 + sx * 2 + 1) * 1000 / (8 * extent);
-                    let v = ((y - middle.y) * 8 + sy * 2 + 1) * 1000 / (8 * extent);
-                    if inside(u, v) {
-                        hits += 1;
-                    }
-                }
-            }
+            let across = samples(x - middle.x);
+            let corners = [
+                inside(across[0], down[0]),
+                inside(across[3], down[0]),
+                inside(across[0], down[3]),
+                inside(across[3], down[3]),
+            ];
+            // Only where an edge passes are the samples between them needed.
+            let hits = if corners == [corners[0]; 4] {
+                u32::from(corners[0]) * 16
+            } else {
+                down.iter()
+                    .flat_map(|&v| across.iter().map(move |&u| (u, v)))
+                    .filter(|&(u, v)| inside(u, v))
+                    .count() as u32
+            };
             if hits > 0 {
                 painter.blend_pixel(x, y, ink.color(), (ink.alpha as u32 * hits / 16) as u8);
             }
@@ -64,8 +72,11 @@ pub(super) fn paint_shape(
 }
 
 fn arc_hit(dx: i32, dy: i32, radius: i32, thickness: i32) -> bool {
-    let distance = isqrt(dx as i64 * dx as i64 + dy as i64 * dy as i64) as i32;
-    (distance - radius).abs() <= thickness / 2
+    let square = |value: i32| i64::from(value) * i64::from(value);
+    let distance = square(dx) + square(dy);
+    // The same as rounding the distance down, without a root for each sample.
+    distance >= square((radius - thickness / 2).max(0))
+        && distance < square(radius + thickness / 2 + 1)
 }
 
 pub(super) fn icon_cross(
@@ -88,25 +99,14 @@ pub(super) fn icon_sun(
     half: i32,
     ink: Rgba,
 ) {
-    const DIRECTIONS: [(i32, i32); 8] = [
-        (1000, 0),
-        (707, 707),
-        (0, 1000),
-        (-707, 707),
-        (-1000, 0),
-        (-707, -707),
-        (0, -1000),
-        (707, -707),
-    ];
     paint_shape(painter, layout, center, half, ink, &|u, v| {
         if u * u + v * v <= 330 * 330 {
             return true;
         }
-        DIRECTIONS.iter().any(|&(dx, dy)| {
-            let a = (dx * 560 / 1000, dy * 560 / 1000);
-            let b = (dx * 900 / 1000, dy * 900 / 1000);
-            segment_d2(u, v, a, b) <= 70 * 70
-        })
+        // Eight rays, all the same in this eighth of the circle.
+        let (long, short) = (u.abs().max(v.abs()), u.abs().min(v.abs()));
+        segment_d2(long, short, (560, 0), (900, 0)) <= 70 * 70
+            || segment_d2(long, short, (396, 396), (636, 636)) <= 70 * 70
     });
 }
 
@@ -133,9 +133,9 @@ pub(super) fn icon_speaker(
         let (dx, dy) = (u - 160, v);
         dx > 60
             && dy.abs() <= dx
-            && ((level > 0 && arc_hit(dx, dy, 380, 110))
-                || (level > 40 && arc_hit(dx, dy, 700, 110))
-                || (level > 75 && arc_hit(dx, dy, 1020, 110)))
+            && ((level > 0 && arc_hit(dx, dy, 300, 110))
+                || (level > 40 && arc_hit(dx, dy, 540, 110))
+                || (level > 75 && arc_hit(dx, dy, 780, 110)))
     });
 }
 
@@ -147,7 +147,7 @@ pub(super) fn icon_speaker(
 /// 2 power, 3 battery saver, 4 airplane mode, 5 volume, 6 brightness.
 pub(super) const QUICK_PANEL: Rect = Rect::new(584, 38, 164, 216);
 const QUICK_WIFI: Rect = Rect::new(588, 41, 145, 48);
-const QUICK_AIRPLANE: Rect = Rect::new(644, 202, 101, 46);
+const QUICK_AIRPLANE: Rect = Rect::new(644, 202, 92, 46);
 const QUICK_SLIDERS: [Rect; 2] = [Rect::new(647, 100, 43, 97), Rect::new(693, 100, 43, 98)];
 const QUICK_COUNT: usize = 7;
 
@@ -274,9 +274,10 @@ fn draw_wifi_menu(
 }
 
 /// The menu that pops out to the left while the pointer rests on the power
-/// button, as designed: Shutdown, Restart, Sleep.
-pub(super) const POWER_MENU: Rect = Rect::new(424, 149, 144, 83);
-const POWER_ITEMS: [&str; 3] = ["Shutdown", "Restart", "Sleep"];
+/// button, as designed: Shutdown, Restart, Respring (the interface only),
+/// Sleep.
+pub(super) const POWER_MENU: Rect = Rect::new(424, 149, 144, 102);
+pub(super) const POWER_ITEMS: [&str; 4] = ["Shutdown", "Restart", "Respring", "Sleep"];
 /// Kept open by a click on the power button or the power key, not just hover.
 static POWER_PINNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static POWER_FOCUS: core::sync::atomic::AtomicUsize =
@@ -404,7 +405,7 @@ fn quick_art(
     side: i32,
     on: i32,
 ) {
-    painter.draw_rgba_scaled_alpha(
+    painter.draw_rgba_scaled_kept(
         layout.rect(Rect::new(
             center.x - side / 2,
             center.y - side / 2,
@@ -797,6 +798,7 @@ impl DesktopState {
                     self.start_power_action(match row {
                         0 => shellui::PowerAction::Shutdown,
                         1 => shellui::PowerAction::Restart,
+                        2 => shellui::PowerAction::Respring,
                         _ => shellui::PowerAction::Sleep,
                     });
                 }
@@ -846,6 +848,7 @@ impl DesktopState {
             self.start_power_action(match row {
                 0 => shellui::PowerAction::Shutdown,
                 1 => shellui::PowerAction::Restart,
+                2 => shellui::PowerAction::Respring,
                 _ => shellui::PowerAction::Sleep,
             });
             return DesktopAction::Redraw;
@@ -1161,8 +1164,8 @@ fn card(
     );
     let mut time = ClockBuffer::new();
     let _ = write!(time, "{:02}:{:02}", item.hour, item.minute);
-    let unit = layout.scale.logical(1).max(1);
-    let time_w = font.text_width(time.as_str(), layout.scale.logical(9)) / unit;
+    let time_w = font.text_width(time.as_str(), layout.scale.logical(9)) * 100
+        / layout.scale.logical(100).max(1);
     text(
         painter,
         layout,
@@ -1176,7 +1179,7 @@ fn card(
         return;
     }
     let body = item.body();
-    let max_w = (bounds.width - 52 - 16) * unit;
+    let max_w = layout.scale.logical(bounds.width - 52 - 16);
     let (end, cut) = fit_line(font, body, layout.scale.logical(10), max_w);
     let first = if cut {
         body[..end].rfind(' ').unwrap_or(end)
@@ -1194,15 +1197,15 @@ fn card(
     );
     if cut {
         let rest = body[first..].trim_start();
-        let (rest_end, rest_cut) =
-            fit_line(font, rest, layout.scale.logical(10), max_w - 14 * unit);
-        let mut line = ClockBuffer56::new();
-        let _ = write!(
-            line,
-            "{}{}",
-            &rest[..rest_end],
-            if rest_cut { "..." } else { "" }
-        );
+        let dots = font.text_width("...", layout.scale.logical(10));
+        let (rest_end, rest_cut) = fit_line(font, rest, layout.scale.logical(10), max_w);
+        let mut line: shell::Text<120> = shell::Text::new();
+        let _ = if rest_cut {
+            let end = fit_line(font, rest, layout.scale.logical(10), max_w - dots).0;
+            write!(line, "{}...", &rest[..end.min(rest_end)])
+        } else {
+            line.write_str(rest)
+        };
         text(
             painter,
             layout,
@@ -1223,6 +1226,13 @@ impl DesktopState {
     pub(super) fn notice_arrived(&mut self, now: u64) {
         self.toast_at_ns = now;
         self.motion_until_ns = self.motion_until_ns.max(now + TOAST_NS + TOAST_SLIDE_NS);
+        crate::audio::play_effect(crate::sfx::Effect::Notification);
+    }
+
+    /// It rings again and is still there, without sliding in once more.
+    pub(super) fn notice_stays(&mut self, now: u64) {
+        self.toast_at_ns = now.saturating_sub(TOAST_SLIDE_NS);
+        self.motion_until_ns = self.motion_until_ns.max(now + TOAST_NS);
         crate::audio::play_effect(crate::sfx::Effect::Notification);
     }
 
@@ -1248,7 +1258,7 @@ impl DesktopState {
             return None;
         }
         match key {
-            DesktopKey::Escape | DesktopKey::Notifications => self.toggle_notify_center(),
+            DesktopKey::Escape => self.toggle_notify_center(),
             DesktopKey::Character('d') | DesktopKey::Character('D') => {
                 crate::notify::set_do_not_disturb(!crate::notify::do_not_disturb());
             }
@@ -1427,36 +1437,73 @@ const FILES_ITEM_MENU: [&str; 6] = [
     "Cut",
     "More options",
 ];
-const FILES_SPACE_MENU: [&str; 7] = [
+const FILES_SPACE_MENU: [&str; 8] = [
     "",
     "New folder",
     "New file",
     "Paste",
     "Open in terminal",
     "",
+    "",
     "Refresh",
 ];
-const FILES_MORE_MENU: [&str; 4] = ["Rename", "Delete", "", "Copy path"];
+/// For several items of Files picked together.
+const FILES_GROUP_MENU: [&str; 6] = [
+    "Copy",
+    "Cut",
+    "New folder with items",
+    "Compress",
+    "Scan with Shield",
+    "Delete all",
+];
+const FILES_MORE_MENU: [&str; 5] = ["Rename", "Delete", "", "Compress", "Copy path"];
 /// A desktop item's menu.
-const DESK_ITEM_MENU: [&str; 3] = ["Open", "Rename", "Delete"];
+const DESK_ITEM_MENU: [&str; 5] = ["Open", "Copy", "Cut", "Rename", "Delete"];
+/// For several desktop items picked together.
+const DESK_GROUP_MENU: [&str; 4] = ["Copy", "Cut", "New folder with items", "Delete all"];
 const FILES_MENU_WIDTH: i32 = 124;
 const FILES_MENU_PITCH: i32 = 18;
 
 pub(super) fn context_rows(state: &DesktopState) -> usize {
     match state.ctx_files {
         1 => FILES_ITEM_MENU.len(),
-        2 => FILES_SPACE_MENU.len(),
+        2 => FILES_SPACE_MENU.len() + usize::from(undo::label().is_some()),
         3 => FILES_MORE_MENU.len(),
         4 => DESK_ITEM_MENU.len(),
+        8 => DESK_GROUP_MENU.len(),
+        9 => FILES_GROUP_MENU.len(),
+        5..=7 => app_menu_items(state).1,
         _ if state.ctx_app.is_some() => 2,
-        _ => CONTEXT_LABELS.len(),
+        _ => CONTEXT_LABELS.len() + desk_extras(state).count(),
     }
 }
 
+/// What the empty desktop's menu also offers when there is something to paste
+/// or to take back.
+fn desk_extras(state: &DesktopState) -> impl Iterator<Item = &'static str> + use<> {
+    let paste = (!state.files_clip.is_empty()).then_some(PASTE);
+    paste.into_iter().chain(undo::label())
+}
+
+const PASTE: &str = "Paste";
+
 fn files_menu_label(state: &DesktopState, index: usize) -> &'static str {
     match (state.ctx_files, index) {
+        (1, 0)
+            if state
+                .files_entries
+                .get(state.files_selected)
+                .is_some_and(|row| !row.is_dir && zips::is_zip(row.name_str())) =>
+        {
+            "Extract"
+        }
         (1, _) => FILES_ITEM_MENU[index],
+        (5..=7, _) => {
+            let (items, count) = app_menu_items(state);
+            items[..count].get(index).map_or("", |item| item.label())
+        }
         (4, _) => DESK_ITEM_MENU.get(index).copied().unwrap_or(""),
+        (8, _) => DESK_GROUP_MENU.get(index).copied().unwrap_or(""),
         (2, 0) if SHOW_HIDDEN.load(Ordering::Relaxed) => "Hide hidden items",
         (2, 0) => "Show hidden items",
         (2, 5) => {
@@ -1467,7 +1514,12 @@ fn files_menu_label(state: &DesktopState, index: usize) -> &'static str {
                 "Lock with password"
             }
         }
-        (2, _) => FILES_SPACE_MENU[index],
+        (2, 6) => state.files_sort.label(),
+        (2, _) => match FILES_SPACE_MENU.get(index) {
+            Some(label) => label,
+            None => undo::label().unwrap_or(""),
+        },
+        (9, _) => FILES_GROUP_MENU.get(index).copied().unwrap_or(""),
         (_, 2) => {
             let hidden = state
                 .files_entries
@@ -1511,6 +1563,156 @@ fn menu_row(state: &DesktopState, panel: Rect, index: usize) -> Rect {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppItem {
+    Close,
+    Open,
+    Pin,
+    Unpin,
+    OpenAgain,
+    Hide,
+    Show,
+    Delete,
+    DeleteSure,
+    Keep,
+}
+
+impl AppItem {
+    fn label(self) -> &'static str {
+        match self {
+            AppItem::Close => "Close App",
+            AppItem::Open => "Open",
+            AppItem::Pin => "Pin to Dock",
+            AppItem::Unpin => "Unpin from Dock",
+            AppItem::OpenAgain => "Open this app again",
+            AppItem::Hide => "Hide app",
+            AppItem::Show => "Show app",
+            AppItem::Delete => "Delete",
+            AppItem::DeleteSure => "Delete it for good",
+            AppItem::Keep => "Keep it",
+        }
+    }
+}
+
+/// The AerOS app behind a built-in launcher entry. The Browser has two
+/// windows: the one for web pages from Linux, and a plain one without Linux.
+fn builtin_app(index: usize) -> Option<DesktopApp> {
+    if index == LAUNCHER_BROWSER && web_entry().is_some() {
+        return Some(DesktopApp::Web);
+    }
+    Some(match index {
+        0 => DesktopApp::Terminal,
+        1 => DesktopApp::Files,
+        2 => DesktopApp::Browser,
+        3 => DesktopApp::Notes,
+        4 => DesktopApp::Settings,
+        5 => DesktopApp::Store,
+        6 => DesktopApp::Trash,
+        7 => DesktopApp::Linux,
+        _ => return None,
+    })
+}
+
+/// The dock icon of the app that started a Linux window, or Apps when it has
+/// none there.
+pub(super) fn dock_place(app: u32) -> Rect {
+    let mut pinned = [0; crate::settings::DOCK_MAX];
+    let count = dock_pinned(&mut pinned);
+    if app != 0 && linux_app_tag(LAUNCHER_BROWSER) == Some(app) && in_dock(LAUNCHER_BROWSER) {
+        return dock_icon_rect(dock_index_of(LAUNCHER_BROWSER).unwrap_or(0));
+    }
+    pinned[..count]
+        .iter()
+        .position(|&index| app != 0 && linux_app_tag(index) == Some(app))
+        .map_or_else(|| dock_icon_rect(0), dock_pinned_rect)
+}
+
+/// The mark the guest puts on windows of launcher entry `index`.
+fn linux_app_tag(index: usize) -> Option<u32> {
+    let app = crate::store::get().app(linux_app_of(index)?)?;
+    let command = app.exec_str().as_bytes();
+    Some(crate::svm::command_hash(
+        command.get(..127).unwrap_or(command),
+    ))
+}
+
+/// The Linux windows of launcher app `index`: those the agent tagged with
+/// the hash of the command AerOS started the app with (not their titles).
+pub(super) fn linux_windows_of(index: usize) -> [Option<u32>; 8] {
+    let mut found = [None; 8];
+    let Some(tag) = linux_app_tag(index) else {
+        return found;
+    };
+    let Some(windows) = crate::svm::linux_windows() else {
+        return found;
+    };
+    let mine = windows.windows[..windows.count]
+        .iter()
+        .filter(|window| window.app == tag);
+    for (slot, window) in found.iter_mut().zip(mine) {
+        *slot = Some(window.id);
+    }
+    found
+}
+
+fn app_running(state: &DesktopState, index: usize) -> bool {
+    match builtin_app(index) {
+        Some(app) => state.app_is_open(app),
+        None => linux_windows_of(index)[0].is_some(),
+    }
+}
+
+/// The app menu's rows for `state.ctx_app`, and how many.
+/// Launcher entry `index` has an icon in the dock (built in or pinned).
+fn in_dock(index: usize) -> bool {
+    match dock_index_of(index) {
+        Some(dock) => !dock_off(dock),
+        None => crate::settings::app_docked(launcher_name(index)),
+    }
+}
+
+fn app_menu_items(state: &DesktopState) -> ([AppItem; 5], usize) {
+    let mut items = [AppItem::Open; 5];
+    let Some(index) = state.ctx_app else {
+        return (items, 0);
+    };
+    let mut count = 0;
+    let mut add = |item| {
+        items[count] = item;
+        count += 1;
+    };
+    if state.ctx_files == 7 {
+        add(AppItem::DeleteSure);
+        add(AppItem::Keep);
+        return (items, count);
+    }
+    let running = app_running(state, index);
+    add(if running {
+        AppItem::Close
+    } else {
+        AppItem::Open
+    });
+    add(if in_dock(index) {
+        AppItem::Unpin
+    } else {
+        AppItem::Pin
+    });
+    if running {
+        add(AppItem::OpenAgain);
+    }
+    if state.ctx_files == 5 {
+        add(if launcher_hidden(index) {
+            AppItem::Show
+        } else {
+            AppItem::Hide
+        });
+        if crate::store::get().removable(index.wrapping_sub(LAUNCHER_BUILTINS.len())) {
+            add(AppItem::Delete);
+        }
+    }
+    (items, count)
+}
+
 fn context_label(state: &DesktopState, index: usize) -> &'static str {
     if state.ctx_files != 0 {
         return files_menu_label(state, index);
@@ -1519,7 +1721,12 @@ fn context_label(state: &DesktopState, index: usize) -> &'static str {
         Some(_) if index == 0 => "Open",
         Some(app) if launcher_hidden(app) => "Show app",
         Some(_) => "Hide app",
-        None => CONTEXT_LABELS[index],
+        None => CONTEXT_LABELS
+            .iter()
+            .copied()
+            .chain(desk_extras(state))
+            .nth(index)
+            .unwrap_or(""),
     }
 }
 
@@ -1527,7 +1734,7 @@ pub(super) fn context_panel(origin: Point, rows: usize) -> Rect {
     let height = 43 * rows as i32 + 17;
     Rect::new(
         (origin.x + 20).clamp(8, DESIGN_WIDTH - 147),
-        (origin.y + 3).clamp(8, 356 - height),
+        (origin.y + 3).clamp(8, DOCK_TOP - 20 - height),
         139,
         height,
     )
@@ -1557,15 +1764,17 @@ impl DesktopState {
         if !parts.grid.contains(at) {
             return false;
         }
-        let item =
-            (0..self.files_entry_count).find(|&index| files_cell(parts.grid, index).contains(at));
+        let item = self.files_item_at(at);
         self.open_context_menu(at);
         self.files_searching = false;
         self.files_path_editing = false;
         match item {
             Some(index) => {
+                if !self.files_entries[index].picked {
+                    self.files_pick_none();
+                }
                 self.files_selected = index;
-                self.ctx_files = 1;
+                self.ctx_files = if self.files_picked_count() > 1 { 9 } else { 1 };
             }
             None => self.ctx_files = 2,
         }
@@ -1575,9 +1784,10 @@ impl DesktopState {
     /// Shift+F10: the menu for the selected item, or for the folder.
     pub(super) fn open_files_menu_keyboard(&mut self) {
         let parts = files_layout(window_base_rect(DesktopApp::Files));
-        let at = if self.files_selected < self.files_entry_count {
+        let at = if self.files_selected < self.files_entries.len() {
             let cell = files_cell(parts.grid, self.files_selected);
-            Point::new(cell.x + cell.width / 2, cell.y + cell.height / 2)
+            let y = cell.y + cell.height / 2 - self.files_scroll.0;
+            Point::new(cell.x + cell.width / 2, y)
         } else {
             Point::new(parts.grid.x + 20, parts.grid.y + 20)
         };
@@ -1610,25 +1820,39 @@ impl DesktopState {
                 self.set_app(DesktopApp::Terminal);
             }
             (2, 5) => self.files_toggle_folder_lock(),
-            (2, _) => self.files_reload(),
+            (2, 6) => self.files_next_sort(),
+            (2, 7) => self.files_reload(),
+            (2, _) => self.files_undo(false),
             (4, _) => {
                 let Some(item) = super::icons::get().selected else {
                     return;
                 };
                 match index {
                     0 => self.desk_open(item),
-                    1 => self.desk_begin_rename(item),
-                    _ => self.desk_delete(item),
+                    1 | 2 => self.desk_copy(index == 2),
+                    3 => self.desk_begin_rename(item),
+                    _ => super::icons::get().delete_selected(),
                 }
             }
+            (8, 0 | 1) => self.desk_copy(index == 1),
+            (8, 2) => self.desk_gather(),
+            (8, _) => super::icons::get().delete_selected(),
+            (9, 0) => self.files_copy_selected(false),
+            (9, 1) => self.files_copy_selected(true),
+            (9, 2) => self.files_gather(),
+            (9, 3) => self.files_pack(),
+            (9, 4) => self.files_scan_selected(),
+            (9, _) => self.files_delete_selected(),
+            (5..=7, _) => self.app_menu_activate(menu, index),
             (_, 0) => self.files_begin_rename(),
             (_, 1) => self.files_delete_selected(),
             (_, 2) => self.files_toggle_hidden_selected(),
+            (_, 3) => self.files_pack(),
             (_, _) => self.files_copy_path(),
         }
     }
 
-    /// Right-click on a launcher tile: Open, and Hide or Show.
+    /// Right-click on a launcher tile: the app's menu (with Hide or Show).
     pub(super) fn open_app_menu(&mut self, at: Point) -> bool {
         let mut shown = [0; LAUNCHER_PAGE];
         let count = launcher_shown(self, &mut shown);
@@ -1637,7 +1861,95 @@ impl DesktopState {
         };
         self.open_context_menu(at);
         self.ctx_app = Some(shown[slot]);
+        self.ctx_files = 5;
         true
+    }
+
+    /// Right-click on a dock icon: the app's menu, just above the dock.
+    pub(super) fn open_dock_menu(&mut self, at: Point) -> bool {
+        let Some((index, icon)) = dock_app_at(at) else {
+            return false;
+        };
+        self.open_context_menu(at);
+        self.ctx_app = Some(index);
+        self.ctx_files = 6;
+        let height = FILES_MENU_PITCH * context_rows(self) as i32 + 22;
+        self.ctx_origin = Point::new(icon.x, dock_rect().y - height - 6);
+        true
+    }
+
+    fn app_menu_activate(&mut self, menu: u8, row: usize) {
+        let Some(index) = self.ctx_app else {
+            return;
+        };
+        // The rows as they were shown (the launcher's menu has one more).
+        self.ctx_files = menu;
+        let (items, count) = app_menu_items(self);
+        self.ctx_app = None;
+        self.ctx_files = 0;
+        let Some(&item) = items[..count].get(row) else {
+            return;
+        };
+        let name = launcher_name(index);
+        match item {
+            AppItem::Open | AppItem::OpenAgain => {
+                self.set_overlay(Overlay::None);
+                self.app_focus = index;
+                if item == AppItem::OpenAgain && linux_app_of(index).is_some() {
+                    self.start_linux_app(index);
+                } else {
+                    self.launch_entry(index);
+                }
+            }
+            AppItem::Close => match builtin_app(index) {
+                Some(app) => self.close_one_app(app),
+                None => {
+                    for id in linux_windows_of(index).into_iter().flatten() {
+                        crate::svm::linux_command(1, [id, 0, 0, 0], b"");
+                    }
+                }
+            },
+            AppItem::Pin | AppItem::Unpin => {
+                let pin = item == AppItem::Pin;
+                if !pin && dock_icon_count() <= DOCK_LEAST {
+                    crate::notify::push(1, "The dock keeps 3 apps", "Pin another app first.");
+                    return;
+                }
+                let saved = match dock_index_of(index) {
+                    Some(dock) => crate::settings::set_builtin_off_dock(DOCK_NAMES[dock], !pin),
+                    None => crate::settings::set_app_docked(name, pin),
+                };
+                if !saved {
+                    crate::notify::push(
+                        1,
+                        "The dock is full",
+                        "It holds up to 12 more apps. Unpin one first.",
+                    );
+                    return;
+                }
+                let now = crate::time::monotonic_nanoseconds();
+                self.motion_until_ns = self.motion_until_ns.max(now + DOCK_SLIDE_NS + 80_000_000);
+            }
+            AppItem::Hide | AppItem::Show => self.toggle_app_hidden(index),
+            AppItem::Delete => {
+                // Asked once more, in the same place.
+                let at = self.ctx_origin;
+                self.open_context_menu(at);
+                self.ctx_app = Some(index);
+                self.ctx_files = 7;
+            }
+            AppItem::DeleteSure => {
+                let now = crate::time::monotonic_nanoseconds();
+                if !crate::store::get().remove(index - LAUNCHER_BUILTINS.len(), now) {
+                    crate::notify::push(
+                        1,
+                        "Can't delete it now",
+                        "Wait for the install or delete that is running.",
+                    );
+                }
+            }
+            AppItem::Keep => {}
+        }
     }
 
     fn toggle_app_hidden(&mut self, index: usize) {
@@ -1689,7 +2001,12 @@ impl DesktopState {
                 self.files_reload();
                 self.notes_reload();
             }
-            _ => self.set_app(DesktopApp::Terminal),
+            3 => self.set_app(DesktopApp::Terminal),
+            _ => match desk_extras(self).nth(index - CONTEXT_LABELS.len()) {
+                Some(PASTE) => self.desk_paste(),
+                Some(_) => self.files_undo(false),
+                None => {}
+            },
         }
     }
 

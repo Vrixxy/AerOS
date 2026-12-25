@@ -125,7 +125,7 @@ pub(super) fn window_rect() -> Rect {
     let (width, height) = window_size(w, h, scale);
     Rect::new(
         (DESIGN_WIDTH - width) / 2,
-        ((DOCK_RECT.y - height) / 2).max(8),
+        ((dock_rect().y - height) / 2).max(8),
         width,
         height,
     )
@@ -436,7 +436,7 @@ impl DesktopState {
                 DesktopAction::Redraw
             }
             DesktopKey::Character(ch) => {
-                if ch.is_ascii() && self.type_name_byte(ch as u8, false) {
+                if self.type_name_char(ch, false) {
                     DesktopAction::Redraw
                 } else {
                     DesktopAction::Idle

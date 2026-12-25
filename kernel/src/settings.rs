@@ -46,6 +46,10 @@ pub struct Prefs {
     pub battery_saver: bool,
     pub adblock_off: bool,
     pub live_wallpaper: bool,
+    /// When the idle screen goes off (`desktop_idle::CHOICES`).
+    pub screen_off: u8,
+    /// How Files orders a folder (`desktop_folder::SortBy`).
+    pub files_sort: u8,
 }
 
 impl Prefs {
@@ -59,7 +63,12 @@ impl Prefs {
             | u64::from(self.battery_saver) << 4
             | u64::from(self.adblock_off) << 5
             | u64::from(self.live_wallpaper) << 6;
-        Self::PRESENT | u64::from(self.volume) | u64::from(self.brightness) << 8 | switches << 16
+        Self::PRESENT
+            | u64::from(self.volume)
+            | u64::from(self.brightness) << 8
+            | switches << 16
+            | u64::from(self.screen_off & 7) << 32
+            | u64::from(self.files_sort & 3) << 35
     }
 
     fn unpack(packed: u64) -> Option<Self> {
@@ -74,6 +83,8 @@ impl Prefs {
             battery_saver: switch(4),
             adblock_off: switch(5),
             live_wallpaper: switch(6),
+            screen_off: (packed >> 32) as u8 & 7,
+            files_sort: (packed >> 35) as u8 & 3,
         })
     }
 }
@@ -212,6 +223,16 @@ fn app_key(name: &str) -> u64 {
             (hash ^ byte.to_ascii_lowercase() as u64).wrapping_mul(0x100_0000_01b3)
         })
         .max(1)
+}
+
+/// The key an app is remembered by (dock, hidden): apps that got a new name keep
+/// the key of the old one.
+fn name_key(name: &str) -> u64 {
+    app_key(match name {
+        "AerOS Terminal" => "Terminal",
+        "AerDeb Terminal" => "Linux Terminal",
+        name => name,
+    })
 }
 
 const LOCKED_PATH: &str = "/data/LOCKED.DAT";
@@ -440,11 +461,51 @@ pub fn set_folder_locked(path: &str, locked: bool) -> bool {
     save_locks(entries)
 }
 
+type KeyList = crate::sync::TicketLock<(bool, [u64; HIDDEN_MAX])>;
+
+/// Apps the user keeps in the dock, in their order there.
+const DOCK_PATH: &str = "/data/DOCK.DAT";
+/// Past this many the dock's icons would get too small to hit.
+pub const DOCK_MAX: usize = 12;
+static DOCK: KeyList = crate::sync::TicketLock::new((false, [0; HIDDEN_MAX]));
+/// Built-in dock icons the user took off the dock.
+const DOCK_OFF_PATH: &str = "/data/DOCKOFF.DAT";
+static DOCK_OFF: KeyList = crate::sync::TicketLock::new((false, [0; HIDDEN_MAX]));
+
+pub fn builtin_off_dock(name: &str) -> bool {
+    let key = name_key(name);
+    key_list(&DOCK_OFF, DOCK_OFF_PATH).1.contains(&key)
+}
+
+/// Takes a built-in icon off the dock or puts it back; false if not saved.
+pub fn set_builtin_off_dock(name: &str, off: bool) -> bool {
+    let key = name_key(name);
+    let mut list = key_list(&DOCK_OFF, DOCK_OFF_PATH);
+    let entries = &mut list.1;
+    for slot in entries.iter_mut().filter(|slot| **slot == key) {
+        *slot = 0;
+    }
+    if off {
+        let Some(free) = entries.iter_mut().find(|slot| **slot == 0) else {
+            return false;
+        };
+        *free = key;
+    }
+    save_keys(entries, DOCK_OFF_PATH)
+}
+
 fn hidden_list() -> crate::sync::TicketGuard<'static, (bool, [u64; HIDDEN_MAX])> {
-    let mut list = HIDDEN.lock();
+    key_list(&HIDDEN, HIDDEN_PATH)
+}
+
+fn key_list(
+    lock: &'static KeyList,
+    path: &str,
+) -> crate::sync::TicketGuard<'static, (bool, [u64; HIDDEN_MAX])> {
+    let mut list = lock.lock();
     if !list.0 {
         list.0 = true;
-        if let Ok(descriptor) = vfs::open_file(HIDDEN_PATH, false, false, false, 0, false) {
+        if let Ok(descriptor) = vfs::open_file(path, false, false, false, 0, false) {
             let mut bytes = [0u8; HIDDEN_MAX * 8];
             let read = vfs::read(descriptor, &mut bytes).unwrap_or(0);
             let _ = vfs::close(descriptor);
@@ -457,7 +518,7 @@ fn hidden_list() -> crate::sync::TicketGuard<'static, (bool, [u64; HIDDEN_MAX])>
 }
 
 pub fn app_hidden(name: &str) -> bool {
-    let key = app_key(name);
+    let key = name_key(name);
     hidden_list().1.contains(&key)
 }
 
@@ -467,7 +528,7 @@ pub fn hidden_app_count() -> usize {
 
 /// Hides or shows an app; false when the list is full or could not be saved.
 pub fn set_app_hidden(name: &str, hidden: bool) -> bool {
-    let key = app_key(name);
+    let key = name_key(name);
     let mut list = hidden_list();
     let entries = &mut list.1;
     if hidden {
@@ -482,18 +543,64 @@ pub fn set_app_hidden(name: &str, hidden: bool) -> bool {
             *slot = 0;
         }
     }
+    save_keys(entries, HIDDEN_PATH)
+}
+
+fn save_keys(entries: &[u64; HIDDEN_MAX], path: &str) -> bool {
     let mut bytes = [0u8; HIDDEN_MAX * 8];
     let mut length = 0;
     for &key in entries.iter().filter(|&&key| key != 0) {
         bytes[length..length + 8].copy_from_slice(&key.to_le_bytes());
         length += 8;
     }
-    let Ok(descriptor) = vfs::open_file(HIDDEN_PATH, true, false, true, 0o644, true) else {
+    let Ok(descriptor) = vfs::open_file(path, true, false, true, 0o644, true) else {
         return false;
     };
     let written = vfs::write(descriptor, &bytes[..length], false) == Ok(length);
     let _ = vfs::close(descriptor);
     written
+}
+
+/// The name keys of the apps kept in the dock, in order; how many.
+pub fn dock_apps(out: &mut [u64; DOCK_MAX]) -> usize {
+    let list = key_list(&DOCK, DOCK_PATH);
+    let mut count = 0;
+    for &key in list.1.iter().filter(|&&key| key != 0).take(DOCK_MAX) {
+        out[count] = key;
+        count += 1;
+    }
+    count
+}
+
+pub fn app_docked(name: &str) -> bool {
+    let key = name_key(name);
+    key_list(&DOCK, DOCK_PATH).1.contains(&key)
+}
+
+/// Adds an app to the end of the dock or takes it off; false when the dock
+/// is full or the change could not be saved.
+pub fn set_app_docked(name: &str, docked: bool) -> bool {
+    let key = name_key(name);
+    let mut list = key_list(&DOCK, DOCK_PATH);
+    let entries = &mut list.1;
+    let mut kept: [u64; HIDDEN_MAX] = [0; HIDDEN_MAX];
+    let mut count = 0;
+    for &entry in entries.iter().filter(|&&entry| entry != 0 && entry != key) {
+        kept[count] = entry;
+        count += 1;
+    }
+    if docked {
+        if count >= DOCK_MAX {
+            return false;
+        }
+        kept[count] = key;
+    }
+    *entries = kept;
+    save_keys(entries, DOCK_PATH)
+}
+
+pub fn app_name_key(name: &str) -> u64 {
+    name_key(name)
 }
 
 #[cfg(feature = "boot-test")]
@@ -508,6 +615,8 @@ pub fn self_test() -> bool {
         battery_saver: true,
         adblock_off: false,
         live_wallpaper: true,
+        screen_off: 5,
+        files_sort: 2,
     };
     let round_trip = Prefs::unpack(sample.pack()) == Some(sample);
     let absent = Prefs::unpack(0).is_none();

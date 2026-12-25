@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 $root = Split-Path -Parent $PSScriptRoot
 $store = Get-Content -Raw -LiteralPath (Join-Path $root "kernel\src\store.rs")
-$ids = [regex]::Matches($store, 'flatpak:\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+$ids = [regex]::Matches($store, '(?m)^\s+id:\s*"([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
 $cache = Join-Path $root "build\store-icons"
 $output = Join-Path $root "assets\store-icons.bin"
 $size = 64

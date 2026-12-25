@@ -11,6 +11,7 @@
 #include <linux/dma-fence-array.h>
 #include <linux/dma-fence-chain.h>
 #include <linux/dma-resv.h>
+#include <aeros/ops.h>
 
 static DEFINE_SPINLOCK(fence_lock);
 static u64 context;
@@ -136,4 +137,4 @@ static int __init fence_selftest(void)
 	return 0;
 }
 
-module_init(fence_selftest);
+selftest_init(fence_selftest);

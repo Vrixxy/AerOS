@@ -5,6 +5,7 @@ pub mod fpu;
 pub mod gdt;
 pub mod interrupts;
 pub mod paging;
+pub mod pixels;
 pub mod sha;
 pub mod syscall_entry;
 pub mod user;

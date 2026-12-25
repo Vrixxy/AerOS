@@ -82,6 +82,8 @@ pub struct Fs {
     data_start: u32,
     clusters: u32,
     free_hint: u32,
+    /// FAT32's note of its free space, until it is marked unknown (0).
+    info_sector: u32,
     /// Where the last directory-chain walk stopped: (directory, hops from
     /// its first cluster, cluster reached). Sequential listing resumes from
     /// here instead of re-walking the chain for every entry.
@@ -220,6 +222,8 @@ pub struct FsckReport {
     pub size_mismatches: u32,
     pub orphan_clusters: u32,
     pub chains_cut: u32,
+    /// Folders whose ".." leads somewhere else than to their parent.
+    pub wrong_parents: u32,
 }
 
 impl FsckReport {
@@ -402,27 +406,16 @@ impl Fs {
     }
 
     fn write_run(&mut self, relative: u32, data: &[u8]) -> Result<(), FsError> {
-        let mut done = 0usize;
-        let total = data.len() / SECTOR;
-        while done < total {
-            let count = (total - done).min(8);
-            let lba = self.absolute(relative + done as u32);
-            if !crate::block::write(
-                self.disk,
-                lba,
-                count,
-                &data[done * SECTOR..(done + count) * SECTOR],
-            ) {
-                return Err(FsError::Io);
+        let first = self.absolute(relative);
+        let count = data.len() / SECTOR;
+        // What was kept of these sectors is old now, also if this fails.
+        for lba in &mut self.cache_lba {
+            if (first..first + count as u64).contains(lba) {
+                *lba = u64::MAX;
             }
-            // Keep the cache coherent with what was just written.
-            for index in 0..count {
-                let cached = (lba as usize + index) % CACHE_SLOTS;
-                if self.cache_lba[cached] == lba + index as u64 {
-                    self.cache_lba[cached] = u64::MAX;
-                }
-            }
-            done += count;
+        }
+        if !crate::block::write(self.disk, first, count, data) {
+            return Err(FsError::Io);
         }
         Ok(())
     }
@@ -464,8 +457,52 @@ impl Fs {
         })
     }
 
+    /// `fat_get` for a walk that changes nothing: `seen` keeps the walk's
+    /// last FAT sector, so clusters in a row cost one read per sector.
+    fn fat_walk(
+        &mut self,
+        cluster: u32,
+        seen: &mut Option<(u32, [u8; SECTOR])>,
+    ) -> Result<u32, FsError> {
+        if cluster < 2 || cluster >= self.clusters + 2 || self.fat_pending.is_some() {
+            return self.fat_get(cluster);
+        }
+        let wide = self.fat_type == FatType::Fat32;
+        let offset = cluster * if wide { 4 } else { 2 };
+        let index = offset / SECTOR as u32;
+        if seen.is_none_or(|(held, _)| held != index) {
+            let mut sector = [0u8; SECTOR];
+            self.read_sector(self.reserved + index, &mut sector)?;
+            *seen = Some((index, sector));
+        }
+        let Some((_, sector)) = seen else {
+            return Err(FsError::Corrupt);
+        };
+        let at = (offset % SECTOR as u32) as usize;
+        Ok(if wide {
+            le32(sector, at) & 0x0fff_ffff
+        } else {
+            le16(sector, at)
+        })
+    }
+
+    /// Before the first change: the disk's note of its free space becomes
+    /// "unknown", so other systems count instead of trusting an old number.
+    fn forget_free_space(&mut self) {
+        let number = core::mem::take(&mut self.info_sector);
+        let mut info = [0u8; SECTOR];
+        if number != 0
+            && self.read_sector(number, &mut info).is_ok()
+            && le32(&info, 488) != u32::MAX
+        {
+            put32(&mut info, 488, u32::MAX);
+            let _ = self.write_sector(number, &info);
+        }
+    }
+
     fn fat_set(&mut self, cluster: u32, value: u32) -> Result<(), FsError> {
         self.dir_cursor = None;
+        self.forget_free_space();
         // Growing a chain moves nothing in it; freeing a cluster ends one.
         if value < 2 {
             self.forget_anchors();
@@ -557,6 +594,31 @@ impl Fs {
             return Err(FsError::Corrupt);
         }
         Ok(Some(value))
+    }
+
+    /// Where `node`'s data lies on the disk: (first sector, sectors) runs in
+    /// the file's order. `TooLarge` when it takes more of them than `out` holds.
+    pub fn runs(&mut self, node: &Node, out: &mut [(u64, u64)]) -> Result<usize, FsError> {
+        let mut left = u64::from(node.size).div_ceil(SECTOR as u64);
+        let mut cluster = node.first_cluster;
+        let mut count = 0;
+        while left > 0 {
+            let lba = self.start + u64::from(self.cluster_lba(cluster)?);
+            let sectors = left.min(u64::from(self.sectors_per_cluster));
+            let last = out.get_mut(..count).and_then(|runs| runs.last_mut());
+            match last {
+                Some(run) if run.0 + run.1 == lba => run.1 += sectors,
+                _ => {
+                    *out.get_mut(count).ok_or(FsError::TooLarge)? = (lba, sectors);
+                    count += 1;
+                }
+            }
+            left -= sectors;
+            if left > 0 {
+                cluster = self.next_cluster(cluster)?.ok_or(FsError::Corrupt)?;
+            }
+        }
+        Ok(count)
     }
 
     pub fn free_hint(&self) -> u32 {
@@ -1121,12 +1183,7 @@ impl Fs {
         put16(&mut dot, 26, cluster & 0xffff);
         let mut dotdot = dot;
         dotdot[..11].copy_from_slice(b"..         ");
-        // ".." names the parent; 0 means the root directory.
-        let parent = if dir == self.root_cluster && self.fat_type == FatType::Fat32 {
-            0
-        } else {
-            dir
-        };
+        let parent = self.parent_mark(dir);
         put16(&mut dotdot, 20, parent >> 16);
         put16(&mut dotdot, 26, parent & 0xffff);
         self.write_entry(cluster, 0, &dot)?;
@@ -1373,7 +1430,18 @@ impl Fs {
             let base = self.cluster_lba(cluster)? + sector_in_cluster;
             let first_offset = within % SECTOR;
             if first_offset == 0 && span >= SECTOR {
-                let bytes = span / SECTOR * SECTOR;
+                let mut bytes = span / SECTOR * SECTOR;
+                // Clusters that lie side by side are written as one run.
+                let mut last = cluster;
+                while (within + bytes).is_multiple_of(cluster_bytes as usize) {
+                    let more = (data.len() - done - bytes).min(cluster_bytes as usize);
+                    let next = chain + ((within + bytes) / cluster_bytes as usize) as u32;
+                    if more < SECTOR || self.cluster_at(node, next, true) != Ok(Some(last + 1)) {
+                        break;
+                    }
+                    last += 1;
+                    bytes += more / SECTOR * SECTOR;
+                }
                 self.write_run(base, &data[done..done + bytes])?;
                 done += bytes;
             } else {
@@ -1421,6 +1489,16 @@ impl Fs {
     /// chain is lowered to fit, and clusters no entry owns are freed.
     /// Clusters shared between two entries are only reported.
     pub fn fsck(&mut self, repair: bool) -> Result<FsckReport, FsError> {
+        self.check(repair, repair)
+    }
+
+    /// Repairs damage, but leaves space no file claims alone: it may be what
+    /// is left of a folder that can't be read.
+    pub fn mend(&mut self) -> Result<FsckReport, FsError> {
+        self.check(true, false)
+    }
+
+    fn check(&mut self, repair: bool, free_lost: bool) -> Result<FsckReport, FsError> {
         let mut map = FSCK_MAP.lock();
         if self.clusters as usize + 2 > FSCK_MAP_BYTES * 8 {
             return Err(FsError::Unsupported);
@@ -1436,13 +1514,19 @@ impl Fs {
         } else {
             0
         };
-        self.fsck_directory(root, &mut map[..], &mut report, repair, 0)?;
+        // Every folder, however deep: what isn't reached looks unused below.
+        let mut folders = alloc::vec![root];
+        while let Some(folder) = folders.pop() {
+            self.fsck_directory(folder, &mut map[..], &mut report, repair, &mut folders)?;
+        }
+        let mut seen = None;
         for cluster in 2..self.clusters + 2 {
             let (byte, bit) = (cluster as usize / 8, cluster % 8);
-            if map[byte] & (1 << bit) == 0 && self.fat_get(cluster)? != 0 {
+            if map[byte] & (1 << bit) == 0 && self.fat_walk(cluster, &mut seen)? != 0 {
                 report.orphan_clusters += 1;
-                if repair {
+                if free_lost {
                     self.fat_set(cluster, 0)?;
+                    seen = None;
                 }
             }
         }
@@ -1456,6 +1540,7 @@ impl Fs {
     /// Returns how many good clusters it has and how it ended.
     fn fsck_chain(&mut self, first: u32, map: &mut [u8]) -> Result<(u32, ChainEnd), FsError> {
         let (mut cluster, mut length) = (first, 0u32);
+        let mut seen = None;
         loop {
             if cluster < 2 || cluster >= self.clusters + 2 {
                 return Ok((length, ChainEnd::Broken));
@@ -1464,7 +1549,7 @@ impl Fs {
             if map[byte] & (1 << bit) != 0 {
                 return Ok((length, ChainEnd::Shared));
             }
-            let value = self.fat_get(cluster)?;
+            let value = self.fat_walk(cluster, &mut seen)?;
             if value == 0 {
                 return Ok((length, ChainEnd::Broken));
             }
@@ -1509,7 +1594,7 @@ impl Fs {
         map: &mut [u8],
         report: &mut FsckReport,
         repair: bool,
-        depth: u32,
+        folders: &mut alloc::vec::Vec<u32>,
     ) -> Result<(), FsError> {
         let mut cursor = 0u32;
         while let Some(listed) = self.list_next(dir, &mut cursor)? {
@@ -1555,9 +1640,52 @@ impl Fs {
                     self.update_entry(&node)?;
                 }
             }
-            if is_directory && node.first_cluster >= 2 && depth < 8 {
-                self.fsck_directory(node.first_cluster, map, report, repair, depth + 1)?;
+            if is_directory && good > 0 {
+                self.fsck_parent(node.first_cluster, dir, report, repair)?;
+                folders.try_reserve(1).map_err(|_| FsError::Unsupported)?;
+                folders.push(node.first_cluster);
             }
+        }
+        Ok(())
+    }
+
+    /// For tests: makes the ".." of `folder` lead to `wrong`.
+    #[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+    pub fn misdirect(&mut self, folder: u32, wrong: u32) -> Result<(), FsError> {
+        let mut entry = self.read_entry(folder, 1)?.ok_or(FsError::NotFound)?;
+        put16(&mut entry, 20, wrong >> 16);
+        put16(&mut entry, 26, wrong & 0xffff);
+        self.write_entry(folder, 1, &entry)
+    }
+
+    /// What ".." says in a folder of `dir`: 0 means the root.
+    fn parent_mark(&self, dir: u32) -> u32 {
+        if self.fat_type == FatType::Fat32 && dir == self.root_cluster {
+            0
+        } else {
+            dir
+        }
+    }
+
+    fn fsck_parent(
+        &mut self,
+        folder: u32,
+        dir: u32,
+        report: &mut FsckReport,
+        repair: bool,
+    ) -> Result<(), FsError> {
+        let parent = self.parent_mark(dir);
+        let Some(mut entry) = self.read_entry(folder, 1)? else {
+            return Ok(());
+        };
+        if entry[..11] != *b"..         " || (le16(&entry, 20) << 16 | le16(&entry, 26)) == parent {
+            return Ok(());
+        }
+        report.wrong_parents += 1;
+        if repair {
+            put16(&mut entry, 20, parent >> 16);
+            put16(&mut entry, 26, parent & 0xffff);
+            self.write_entry(folder, 1, &entry)?;
         }
         Ok(())
     }
@@ -1733,11 +1861,7 @@ impl Fs {
             self.delete_entries(node)?;
         }
         if node.is_directory() && new_dir != node.dir && node.first_cluster >= 2 {
-            let parent = if self.fat_type == FatType::Fat32 && new_dir == self.root_cluster {
-                0
-            } else {
-                new_dir
-            };
+            let parent = self.parent_mark(new_dir);
             if let Some(mut dotdot) = self.read_entry(node.first_cluster, 1)? {
                 put16(&mut dotdot, 20, parent >> 16);
                 put16(&mut dotdot, 26, parent & 0xffff);
@@ -1881,6 +2005,7 @@ impl Fs {
             data_start,
             clusters,
             free_hint: 2,
+            info_sector: 0,
             dir_cursor: None,
             fat_batch: false,
             fat_pending: None,
@@ -1904,6 +2029,7 @@ impl Fs {
             && le32(&info, 0) == 0x4161_5252
             && le32(&info, 484) == 0x6141_7272
         {
+            fs.get().info_sector = info_sector as u32;
             let next = le32(&info, 492);
             if (2..clusters + 2).contains(&next) {
                 fs.get().free_hint = next;

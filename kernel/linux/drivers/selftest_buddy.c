@@ -7,6 +7,7 @@
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <drm/drm_buddy.h>
+#include <aeros/ops.h>
 
 #define SPACE (256ull << 20)
 #define CHUNK (4ull << 10)
@@ -178,4 +179,4 @@ static int __init buddy_selftest(void)
 	return 0;
 }
 
-module_init(buddy_selftest);
+selftest_init(buddy_selftest);

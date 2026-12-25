@@ -169,6 +169,33 @@ pub fn run() -> FuzzReport {
         iterations += 1;
     }
 
+    // ZIP files: the list of contents, and the data of what it names.
+    let zip_seed = include_bytes!("../../assets/test/foreign.zip");
+    if let Some(mut stream) = crate::inflate::Stream::new() {
+        for _ in 0..6_000 {
+            let length = mutate(&mut rng, zip_seed, &mut scratch[..]);
+            let bytes = &scratch[..length];
+            let _ = crate::zip::far_list(bytes);
+            stream.restart();
+            while let Ok(piece) = stream.step(bytes, true) {
+                if piece.done || piece.data.is_empty() {
+                    break;
+                }
+            }
+            iterations += 1;
+            let Ok(crate::zip::Found::List(list)) = crate::zip::find_list(bytes, 0) else {
+                continue;
+            };
+            let names = usize::try_from(list.at).ok().and_then(|at| bytes.get(at..));
+            for entry in crate::zip::entries(names.unwrap_or(&[]), &list).unwrap_or_default() {
+                let header = usize::try_from(entry.at)
+                    .ok()
+                    .and_then(|at| bytes.get(at..));
+                let _ = crate::zip::data_at(header.unwrap_or(&[]), entry.at);
+            }
+        }
+    }
+
     // Aero's commands: letters and spaces mostly, so words come out.
     for _ in 0..20_000 {
         let length = rng.below(120);
@@ -462,6 +489,13 @@ pub fn run() -> FuzzReport {
         cache_round_trip && cache_survived
     ));
     iterations += 2_000;
+    let offers = fuzz_linux_offer(&mut rng, 2_000) && fuzz_linux_space(&mut rng, 4_000);
+    crate::serial::format(format_args!("AEROS_LINUX_OFFER_FUZZ verified={offers}\n"));
+    let ends = fuzz_linux_app_end(&mut rng, 2_000);
+    crate::serial::format(format_args!("AEROS_LINUX_APP_END_FUZZ verified={ends}\n"));
+    let songs = fuzz_linux_song(&mut rng, 2_000);
+    crate::serial::format(format_args!("AEROS_LINUX_SONG_FUZZ verified={songs}\n"));
+    iterations += 4_000;
     let aml_started = crate::time::monotonic_nanoseconds();
     let (aml_tables, aml_methods) = fuzz_aml(&mut rng, &mut scratch[..], 300);
     let (aml_nesting, aml_stack) = crate::acpi_ns::nesting_self_test(&mut scratch[..]);
@@ -610,18 +644,27 @@ impl crate::tls::client::Transport for ReplayServer<'_> {
 }
 
 /// A server's first flight: a ServerHello (TLS 1.3, AES-128-GCM, an x25519
-/// share, echoing the session id a client with all-0x5a randomness sends),
+/// share or an X25519MLKEM768 one, echoing the session id a client with all-0x5a randomness sends),
 /// a ChangeCipherSpec and an encrypted record that can't be opened.
-fn tls_server_flight() -> alloc::vec::Vec<u8> {
+fn tls_server_flight(quantum_safe: bool) -> alloc::vec::Vec<u8> {
     let mut hello = alloc::vec::Vec::new();
     hello.extend_from_slice(&[0x03, 0x03]);
     hello.extend_from_slice(&[0x42; 32]);
     hello.push(32);
     hello.extend_from_slice(&[0x5a; 32]);
     hello.extend_from_slice(&[0x13, 0x01, 0x00]);
-    let mut extensions = alloc::vec![0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33, 0x00, 0x24];
-    extensions.extend_from_slice(&[0x00, 0x1d, 0x00, 0x20, 9]);
-    extensions.extend_from_slice(&[0; 31]);
+    let mut share = alloc::vec::Vec::new();
+    if quantum_safe {
+        share.resize(crate::tls::mlkem::CIPHERTEXT_LEN, 0x6b);
+    }
+    share.push(9);
+    share.extend_from_slice(&[0; 31]);
+    let group: u16 = if quantum_safe { 0x11ec } else { 0x001d };
+    let mut extensions = alloc::vec![0x00, 0x2b, 0x00, 0x02, 0x03, 0x04, 0x00, 0x33];
+    extensions.extend_from_slice(&(share.len() as u16 + 4).to_be_bytes());
+    extensions.extend_from_slice(&group.to_be_bytes());
+    extensions.extend_from_slice(&(share.len() as u16).to_be_bytes());
+    extensions.extend_from_slice(&share);
     hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
     hello.extend_from_slice(&extensions);
     let mut message = alloc::vec![2, 0, (hello.len() >> 8) as u8, hello.len() as u8];
@@ -641,7 +684,6 @@ fn tls_server_flight() -> alloc::vec::Vec<u8> {
 /// record layer, the handshake reassembly and the ServerHello checks).
 fn fuzz_tls_server(rng: &mut Rng, scratch: &mut [u8], rounds: u32) -> (u32, bool) {
     use crate::tls::client::{Config, Error};
-    let flight = tls_server_flight();
     let config = Config {
         host: "example.com",
         now: 1_800_000_000,
@@ -649,22 +691,28 @@ fn fuzz_tls_server(rng: &mut Rng, scratch: &mut [u8], rounds: u32) -> (u32, bool
         random: |bytes| bytes.fill(0x5a),
     };
     let mut session = TLS_SESSION.lock();
-    let mut server = ReplayServer {
-        bytes: &flight,
-        at: 0,
-        step: 7,
-    };
-    let reached = session.connect(&mut server, &config).err() == Some(Error::Decrypt);
-    let mut handshakes = 1;
-    for _ in 0..rounds {
-        let length = mutate(rng, &flight, scratch);
+    let mut handshakes = 0;
+    let mut reached = true;
+    for quantum_safe in [false, true] {
+        let flight = tls_server_flight(quantum_safe);
         let mut server = ReplayServer {
-            bytes: &scratch[..length],
+            bytes: &flight,
             at: 0,
-            step: 1 + rng.below(64),
+            step: 7,
         };
-        let _ = session.connect(&mut server, &config);
+        reached &= session.connect(&mut server, &config).err() == Some(Error::Decrypt)
+            && session.quantum_safe() == quantum_safe;
         handshakes += 1;
+        for _ in 0..rounds / 2 {
+            let length = mutate(rng, &flight, scratch);
+            let mut server = ReplayServer {
+                bytes: &scratch[..length],
+                at: 0,
+                step: 1 + rng.below(64),
+            };
+            let _ = session.connect(&mut server, &config);
+            handshakes += 1;
+        }
     }
     (handshakes, reached)
 }
@@ -979,6 +1027,107 @@ fn read_small(path: &str, out: &mut [u8]) -> Option<usize> {
     let read = crate::vfs::read(descriptor, out).ok();
     let _ = crate::vfs::close(descriptor);
     read
+}
+
+/// First sectors of the files that give Linux more room.
+fn fuzz_linux_space(rng: &mut Rng, rounds: u32) -> bool {
+    let mut header = [0u8; 512];
+    (0..rounds).all(|round| {
+        for byte in header.iter_mut() {
+            *byte = rng.next() as u8;
+        }
+        // Half of them get past the first checks.
+        if round % 2 == 0 {
+            header[..8].copy_from_slice(b"AERLNX01");
+            header[8..24].fill(7);
+            header[24..28].copy_from_slice(&2u32.to_le_bytes());
+            header[32..40].copy_from_slice(&4096u64.to_le_bytes());
+            header[56..58].copy_from_slice(&[0x53, 0xef]);
+        }
+        crate::linuxspace::fuzz(&header)
+    })
+}
+
+/// The guest's offers (`svm::LinuxOffer`): a good one reads right, and any
+/// bytes give plain text and numbers in range.
+fn fuzz_linux_offer(rng: &mut Rng, rounds: u32) -> bool {
+    use crate::svm::LinuxOffer;
+    let mut record = [0u8; LinuxOffer::BYTES];
+    for (slot, word) in record.chunks_exact_mut(4).zip([7u32, 1, 144, 40, 2, 1]) {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    record[24..37].copy_from_slice(b"Google Chrome");
+    record[72..78].copy_from_slice(b"a.deb\x07");
+    let good = LinuxOffer::decode(&record);
+    let mut verified = good.number == 7
+        && good.kind == 1
+        && good.megabytes == 144
+        && good.percent == 40
+        && good.ended == 2
+        && good.good
+        && good.name_str() == "Google Chrome"
+        && good.file_str() == "a.deb"
+        && good.result_str().is_empty();
+    for _ in 0..rounds {
+        for byte in record.iter_mut() {
+            *byte = rng.next() as u8;
+        }
+        let offer = LinuxOffer::decode(&record);
+        verified &= offer.percent <= 100
+            && offer.megabytes <= 99_999
+            && [offer.name_str(), offer.file_str(), offer.result_str()]
+                .iter()
+                .all(|text| text.bytes().all(|byte| (0x20..0x7f).contains(&byte)));
+    }
+    verified
+}
+
+/// How the guest says an app ended: the real lines are understood, broken
+/// ones never crash it.
+fn fuzz_linux_app_end(rng: &mut Rng, rounds: u32) -> bool {
+    use crate::svm::app_end_of;
+    let good = b"AEROS_LINUX_APP_END app=aeros-run code=1 after_s=3";
+    let known = app_end_of(good) == Some((true, 3))
+        && app_end_of(b"AEROS_LINUX_APP_END app=vlc code=0 after_s=90") == Some((false, 90))
+        && app_end_of(b"AEROS_LINUX_APP_END app=gimp signal=11 after_s=2") == Some((true, 2))
+        && app_end_of(b"AEROS_LINUX_APP_END app=x code=1").is_none()
+        && app_end_of(b"x AEROS_LINUX_APP_END app=x code=1 after_s=1").is_none();
+    for _ in 0..rounds {
+        let mut line = *good;
+        for _ in 0..1 + rng.below(6) {
+            line[rng.below(good.len())] = rng.next() as u8;
+        }
+        let _ = app_end_of(&line[..rng.below(good.len() + 1)]);
+    }
+    known
+}
+
+/// The guest's songs (`svm::LinuxSong`), in the same way.
+fn fuzz_linux_song(rng: &mut Rng, rounds: u32) -> bool {
+    use crate::svm::LinuxSong;
+    let mut record = [0u8; LinuxSong::BYTES];
+    for (slot, word) in record.chunks_exact_mut(4).zip([1u32, 9, 1]) {
+        slot.copy_from_slice(&word.to_le_bytes());
+    }
+    record[24..32].copy_from_slice(b"Low Tide");
+    record[120..126].copy_from_slice(b"Name\x1bx");
+    let good = LinuxSong::decode(&record);
+    let mut verified = good.state == LinuxSong::PLAYING
+        && good.number == 9
+        && good.cover
+        && good.title_str() == "Low Tide"
+        && good.artist_str() == "Name";
+    for _ in 0..rounds {
+        for byte in record.iter_mut() {
+            *byte = rng.next() as u8;
+        }
+        let song = LinuxSong::decode(&record);
+        verified &= song.state <= LinuxSong::PAUSED
+            && [song.title_str(), song.artist_str()]
+                .iter()
+                .all(|text| text.bytes().all(|byte| (0x20..0x7f).contains(&byte)));
+    }
+    verified
 }
 
 /// The saved Linux app list comes from disk (and from the guest before

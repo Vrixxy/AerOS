@@ -9,6 +9,7 @@ pub mod client;
 pub mod der;
 pub mod ecdsa;
 pub mod hash;
+pub mod mlkem;
 pub mod roots;
 pub mod rsa;
 #[cfg(feature = "boot-test")]

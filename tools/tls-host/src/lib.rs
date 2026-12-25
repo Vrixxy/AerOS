@@ -13,6 +13,27 @@ pub mod random {
     }
 }
 
+/// SHA-256 goes the plain way here; the kernel compares both ways at boot.
+pub mod arch {
+    pub mod sha {
+        pub fn available() -> bool {
+            false
+        }
+        pub fn keeps_registers(_: &[u32; 64]) -> bool {
+            true
+        }
+        pub fn compress(_: &mut [u32; 8], _: &[u8], _: &[u32; 64]) -> bool {
+            false
+        }
+    }
+}
+
+pub mod serial {
+    pub fn format(line: core::fmt::Arguments<'_>) {
+        print!("{line}");
+    }
+}
+
 #[path = "../../../kernel/src/auth.rs"]
 pub mod auth;
 #[path = "../../../kernel/src/ed25519.rs"]

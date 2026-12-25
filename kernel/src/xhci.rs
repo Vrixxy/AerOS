@@ -350,6 +350,9 @@ struct XhciState {
     dcbaa: u64,
     input_context: u64,
     device_memory: u64,
+    /// `STORAGE_BULK` sectors of DMA memory for the USB disk's big transfers;
+    /// 0 when there is none.
+    bulk: u64,
     devices: [Device; MAX_DEVICES],
     ports: u32,
     max_slots: u32,
@@ -372,6 +375,7 @@ impl XhciState {
         dcbaa: 0,
         input_context: 0,
         device_memory: 0,
+        bulk: 0,
         devices: [Device::EMPTY; MAX_DEVICES],
         ports: 0,
         max_slots: 0,
@@ -1029,6 +1033,11 @@ fn initialize_controller(
     }
     state.command = Ring::at(command_ring);
     state.event_base = event_ring;
+    // A transfer block must not cross a 64 KiB line, so it begins on one.
+    let bulk_pages = (STORAGE_BULK * 512) as u64 / PAGE_SIZE;
+    state.bulk = frames
+        .allocate_dma(bulk_pages, bulk_pages)
+        .map_or(0, |bulk| bulk.address());
     state.dcbaa = dcbaa;
     state.input_context = input_context;
     state.device_memory = device_memory;
@@ -2310,13 +2319,25 @@ fn handle_hub_change(state: &mut XhciState, hub_slot: u8, bitmap: u16) {
 /// SCSI over bulk-only transport: sends `cdb`, moves `length` bytes through
 /// the device's data page and checks the status wrapper.
 fn scsi(state: &mut XhciState, device: usize, cdb: &[u8], length: u32, input: bool) -> bool {
-    let (in_dci, out_dci, scratch, data) = {
+    let data = state.devices[device].data;
+    scsi_with(state, device, cdb, data, length, input)
+}
+
+/// `scsi` with the DMA memory at `data` for its bytes.
+fn scsi_with(
+    state: &mut XhciState,
+    device: usize,
+    cdb: &[u8],
+    data: u64,
+    length: u32,
+    input: bool,
+) -> bool {
+    let (in_dci, out_dci, scratch) = {
         let device = &state.devices[device];
         (
             device.storage.in_dci,
             device.storage.out_dci,
             device.scratch,
-            device.data,
         )
     };
     let tag = state.devices[device].storage.tag.wrapping_add(1);
@@ -2458,8 +2479,12 @@ fn bot_recover(state: &mut XhciState, device: usize) {
     }
 }
 
+/// The most sectors one command moves: 64 KiB, which one transfer block can
+/// hold and every stick takes.
+pub const STORAGE_BULK: usize = 128;
+
 fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> bool {
-    if sectors == 0 || sectors > 8 {
+    if sectors == 0 || sectors > STORAGE_BULK {
         return false;
     }
     let Some(controller) = disk_controller() else {
@@ -2475,7 +2500,13 @@ fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> b
     if past_end || lba > u32::MAX as u64 {
         return false;
     }
-    let data = state.devices[index].data;
+    let data = match sectors {
+        0..=8 => state.devices[index].data,
+        _ => state.bulk,
+    };
+    if data == 0 {
+        return false;
+    }
     let bytes = sectors * 512;
     let mut cdb = [0u8; 10];
     cdb[0] = if write { 0x2a } else { 0x28 };
@@ -2483,12 +2514,13 @@ fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> b
     cdb[7..9].copy_from_slice(&(sectors as u16).to_be_bytes());
     if write {
         // SAFETY: the caller's buffer holds `bytes` (checked by
-        // `storage_write`); the device's data page holds 8 sectors.
+        // `storage_write`); the device's data page holds 8 sectors and the
+        // bulk memory `STORAGE_BULK`.
         unsafe { core::ptr::copy_nonoverlapping(buffer, data as usize as *mut u8, bytes) };
     }
     let mut done = false;
     for _attempt in 0..3 {
-        if scsi(&mut state, index, &cdb, bytes as u32, !write) {
+        if scsi_with(&mut state, index, &cdb, data, bytes as u32, !write) {
             done = true;
             break;
         }
@@ -2504,16 +2536,16 @@ fn storage_transfer(lba: u64, sectors: usize, buffer: *mut u8, write: bool) -> b
     true
 }
 
-/// Reads `sectors` (1..=8) 512-byte sectors from the USB disk.
+/// Reads `sectors` (1..=`STORAGE_BULK`) 512-byte sectors from the USB disk.
 pub fn storage_read(lba: u64, sectors: usize, destination: &mut [u8]) -> bool {
-    sectors <= 8
+    sectors <= STORAGE_BULK
         && destination.len() >= sectors * 512
         && storage_transfer(lba, sectors, destination.as_mut_ptr(), false)
 }
 
-/// Writes `sectors` (1..=8) 512-byte sectors to the USB disk.
+/// Writes `sectors` (1..=`STORAGE_BULK`) 512-byte sectors to the USB disk.
 pub fn storage_write(lba: u64, sectors: usize, source: &[u8]) -> bool {
-    sectors <= 8
+    sectors <= STORAGE_BULK
         && source.len() >= sectors * 512
         && storage_transfer(lba, sectors, source.as_ptr() as *mut u8, true)
 }

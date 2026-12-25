@@ -1,3 +1,6 @@
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -16,20 +19,36 @@ use crate::vfs;
 
 #[path = "desktop_aero.rs"]
 mod aero;
-#[path = "desktop_copy.rs"]
-mod copy;
+#[path = "desktop_clash.rs"]
+mod clash;
+#[path = "desktop_drag.rs"]
+mod drag;
 #[path = "desktop_files.rs"]
 mod files_ui;
 #[path = "desktop_flow.rs"]
 mod flow;
+#[path = "desktop_folder.rs"]
+mod folder;
+#[path = "desktop_guestinput.rs"]
+pub(crate) mod guestinput;
 #[path = "desktop_icons.rs"]
 mod icons;
+#[path = "desktop_idle.rs"]
+mod idle;
+#[path = "desktop_index.rs"]
+mod index;
+#[path = "desktop_jobs.rs"]
+mod jobs;
 #[path = "desktop_linuxsh.rs"]
 mod linuxsh;
+#[path = "desktop_media.rs"]
+mod media;
 #[path = "desktop_menu.rs"]
 mod menu;
 #[path = "desktop_motion.rs"]
 mod motion;
+#[path = "desktop_open.rs"]
+mod opener;
 #[path = "desktop_panels.rs"]
 mod panels;
 #[path = "desktop_permission.rs"]
@@ -38,18 +57,45 @@ mod permission;
 mod photos;
 #[path = "desktop_search.rs"]
 mod search;
+#[path = "desktop_secret.rs"]
+mod secret;
 #[path = "desktop_settings.rs"]
 mod settings_ui;
 #[path = "desktop_shell.rs"]
 mod shellui;
+#[path = "desktop_snap.rs"]
+mod snap;
+#[path = "desktop_snip.rs"]
+mod snip;
 #[path = "desktop_switcher.rs"]
 mod switcher;
+#[path = "desktop_tasks.rs"]
+mod tasks;
+#[path = "desktop_timers.rs"]
+mod timers;
+#[path = "desktop_trash.rs"]
+mod trash;
+#[path = "desktop_typing.rs"]
+mod typing;
+#[path = "desktop_undo.rs"]
+mod undo;
+#[path = "desktop_units.rs"]
+mod units;
 #[path = "desktop_usbwrite.rs"]
 mod usbwrite;
 #[path = "desktop_vt.rs"]
 mod vt;
 #[path = "desktop_wallpaper.rs"]
 mod wallpaper;
+#[path = "desktop_webpages.rs"]
+mod webpages;
+#[path = "desktop_web.rs"]
+mod webui;
+#[path = "desktop_zip.rs"]
+mod zips;
+
+use folder::{DirEntryRow, FileName, ListScroll, MOST_ITEMS, SortBy, list_directory};
+use trash::move_to_trash;
 
 /// The Terminal's screen emulator on its own (`desktop_vt.rs`).
 #[cfg(feature = "boot-test")]
@@ -74,6 +120,29 @@ const DESKTOP_ICON_SIZE: usize = 64;
 fn desktop_icon(index: usize) -> &'static [u8] {
     let bytes = DESKTOP_ICON_SIZE * DESKTOP_ICON_SIZE * 4;
     &DESKTOP_ICONS[index * bytes..(index + 1) * bytes]
+}
+
+/// Full-bleed app icons (tools\make-app-icons.py), one 160x160 RGBA tile per
+/// `draw_icon` kind 0..=9; a blank tile keeps the white tile and atlas art.
+const APP_ICONS: &[u8] = include_bytes!("../../assets/app-icons.bin");
+const APP_ICON_SIZE: usize = 160;
+
+/// The full-bleed icon for `kind`, if it has one.
+fn app_icon(kind: usize) -> Option<&'static [u8]> {
+    let bytes = APP_ICON_SIZE * APP_ICON_SIZE * 4;
+    let tile = APP_ICONS.get(kind * bytes..(kind + 1) * bytes)?;
+    tile.iter()
+        .skip(3)
+        .step_by(4)
+        .any(|&alpha| alpha != 0)
+        .then_some(tile)
+}
+
+/// The white tile under app art, unless the app's icon is full-bleed.
+fn draw_tile_for(painter: &mut Painter<'_>, layout: Layout, kind: Option<usize>, tile: Rect) {
+    if kind.and_then(app_icon).is_none() {
+        draw_app_tile(painter, layout, tile);
+    }
 }
 
 /// A tile whose art has not been added yet (fully transparent).
@@ -106,7 +175,11 @@ const BROWSER_FAVORITES: [(&str, &str); 6] = [
     ("Example", "https://example.com"),
 ];
 const DOCK_HOLD_NS: u64 = 90_000_000;
-const MOTION_TICK_HZ: u32 = 240;
+const MOTION_TICK_HZ: u32 = if cfg!(feature = "serial-stamps") {
+    1000
+} else {
+    240
+};
 /// How many TSC cycles the Linux guest runs per desktop loop iteration.
 const LINUX_SLICE_TSC: u64 = 6_000_000;
 
@@ -129,7 +202,6 @@ fn linux_pan() -> (i32, i32) {
 const OVERLAY_TRANSITION_NS: u64 = 340_000_000;
 /// Long enough for any spring motion to come to rest.
 const MOTION_SETTLE_NS: u64 = 1_200_000_000;
-const OVERLAY_SLIDE_PX: i32 = 350;
 const APP_ICON_FALL_NS: u64 = 140_000_000;
 const APP_ICON_FALL_STAGGER_NS: u64 = 8_000_000;
 const APP_ICON_FALL_PX: i32 = 22;
@@ -189,24 +261,13 @@ static TERMINAL_OLDER: crate::sync::TicketLock<TerminalHistory> =
         next: 0,
         count: 0,
     });
-const FILES_MAX_ENTRIES: usize = 12;
 const FILES_GRID_COLUMNS: i32 = 5;
 const FILES_GRID_ROWS: i32 = 3;
 const FILES_RECENT: usize = 4;
-const NOTES_MAX_ENTRIES: usize = 7;
-const TRASH_MAX_ENTRIES: usize = 6;
-const NAME_INPUT_MAX: usize = 32;
+/// Notes that fit in the list without scrolling.
+const NOTES_ROWS: i32 = 7;
+const NAME_INPUT_MAX: usize = vfs::MAX_NAME;
 const NOTE_MAX_BYTES: usize = 16_384;
-/// Where Trash and Notes live: on the real home volume when there is one
-/// (long names, any size, kept between runs), else in the small /data area.
-fn trash_directory() -> &'static str {
-    if crate::datafs::route("/home").is_some() {
-        "/home/Trash"
-    } else {
-        "/data/.trash"
-    }
-}
-
 /// Where restored items go when the folder they came from is gone.
 fn home_directory() -> &'static str {
     if crate::datafs::route("/home").is_some() {
@@ -216,16 +277,8 @@ fn home_directory() -> &'static str {
     }
 }
 
-const TRASH_ORIGINS_BYTES: usize = 4096;
-
-fn trash_origins_path() -> shell::Text<256> {
-    let mut path: shell::Text<256> = shell::Text::new();
-    let _ = shell::normalize_path(trash_directory(), ".origins", &mut path);
-    path
-}
-
 /// `name` on the first try, then `stem (2).ext`, `stem (3).ext` and so on.
-fn numbered_name(name: &str, attempt: u32, out: &mut shell::Text<64>) -> bool {
+fn numbered_name(name: &str, attempt: u32, out: &mut FileName) -> bool {
     out.clear();
     if attempt <= 1 {
         return out.push_str_checked(name);
@@ -239,12 +292,8 @@ fn numbered_name(name: &str, attempt: u32, out: &mut shell::Text<64>) -> bool {
 
 /// Moves `source` to a free name made from `name` in `directory`; returns
 /// the name it got.
-fn move_unique(
-    source: &str,
-    directory: &str,
-    name: &str,
-) -> Result<shell::Text<64>, vfs::VfsError> {
-    let mut candidate: shell::Text<64> = shell::Text::new();
+fn move_unique(source: &str, directory: &str, name: &str) -> Result<FileName, vfs::VfsError> {
+    let mut candidate = FileName::new();
     let mut target: shell::Text<256> = shell::Text::new();
     for attempt in 1..100 {
         if !numbered_name(name, attempt, &mut candidate) {
@@ -254,83 +303,15 @@ fn move_unique(
         shell::normalize_path(directory, candidate.as_str(), &mut target)
             .map_err(|_| vfs::VfsError::NameTooLong)?;
         match vfs::rename_noreplace(source, target.as_str()) {
-            Ok(()) => return Ok(candidate),
+            Ok(()) => {
+                undo::moved(source, target.as_str());
+                return Ok(candidate);
+            }
             Err(vfs::VfsError::Exists) => {}
             Err(failure) => return Err(failure),
         }
     }
     Err(vfs::VfsError::Exists)
-}
-
-/// The folder an item in Trash was deleted from (one `name<TAB>path` line
-/// per item in the hidden `.origins` file).
-fn trash_origin(name: &str) -> Option<shell::Text<256>> {
-    let mut buffer = [0u8; TRASH_ORIGINS_BYTES];
-    let length = shell::read_file(trash_origins_path().as_str(), &mut buffer).ok()?;
-    let text = core::str::from_utf8(&buffer[..length]).ok()?;
-    let path = text
-        .lines()
-        .find_map(|line| line.strip_prefix(name)?.strip_prefix('\t'))?;
-    let mut origin: shell::Text<256> = shell::Text::new();
-    origin.push_str_checked(path).then_some(origin)
-}
-
-/// Records (or with `None` forgets) where an item in Trash came from; the
-/// oldest records go first when the file is full.
-fn set_trash_origin(name: &str, origin: Option<&str>) {
-    let path = trash_origins_path();
-    let mut old = [0u8; TRASH_ORIGINS_BYTES];
-    let length = shell::read_file(path.as_str(), &mut old).unwrap_or(0);
-    let text = core::str::from_utf8(&old[..length]).unwrap_or("");
-    let mut fresh = [0u8; TRASH_ORIGINS_BYTES];
-    let mut used = 0;
-    let mut line: shell::Text<320> = shell::Text::new();
-    if let Some(origin) = origin
-        && writeln!(line, "{name}\t{origin}").is_ok()
-    {
-        fresh[..line.as_str().len()].copy_from_slice(line.as_str().as_bytes());
-        used = line.as_str().len();
-    }
-    // Newest first, so trimming the end drops the oldest.
-    for kept in text.lines() {
-        let same = kept
-            .strip_prefix(name)
-            .is_some_and(|rest| rest.starts_with('\t'));
-        if same || kept.is_empty() || used + kept.len() + 1 > fresh.len() {
-            continue;
-        }
-        fresh[used..used + kept.len()].copy_from_slice(kept.as_bytes());
-        fresh[used + kept.len()] = b'\n';
-        used += kept.len() + 1;
-    }
-    if let Ok(descriptor) = vfs::open_file(path.as_str(), true, false, true, 0o600, true) {
-        let _ = vfs::write(descriptor, &fresh[..used], false);
-        let _ = vfs::close(descriptor);
-    }
-}
-
-/// Moves a file or folder into Trash (under a numbered name when Trash
-/// already holds one of that name) and remembers where it was.
-fn move_to_trash(path: &str, name: &str) -> Result<(), vfs::VfsError> {
-    let _ = vfs::create_directory(trash_directory(), 0o777);
-    let given = move_unique(path, trash_directory(), name)?;
-    set_trash_origin(given.as_str(), Some(path));
-    TRASH_STATE.store(2, core::sync::atomic::Ordering::Relaxed);
-    Ok(())
-}
-
-/// Whether the Trash holds anything (0 = not looked yet, 1 = empty, 2 = full),
-/// for the dock icon.
-static TRASH_STATE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-
-fn trash_has_items() -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
-    if TRASH_STATE.load(Relaxed) == 0 {
-        let mut probe = [DirEntryRow::EMPTY; 1];
-        let (count, overflow) = list_directory(trash_directory(), &mut probe);
-        TRASH_STATE.store(if count > 0 || overflow { 2 } else { 1 }, Relaxed);
-    }
-    TRASH_STATE.load(Relaxed) == 2
 }
 
 fn notes_directory() -> &'static str {
@@ -380,10 +361,16 @@ fn utf8_backspace(bytes: &[u8]) -> usize {
 fn ease_out_milli(progress_milli: u32) -> u32 {
     motion::spring_curve(progress_milli, 1_000).clamp(0, 1_000) as u32
 }
-/// The dock as designed: a rounded bar with nine square slots and a capsule
+/// The dock: a slim rounded bar with nine square slots and a capsule
 /// holding the time and the date (logical units).
-const DOCK_RECT: Rect = Rect::new(27, 364, 697, 58);
-const DOCK_ICON_SIZE: i32 = 39;
+const DOCK_FULL: Rect = Rect::new(90, DOCK_TOP, 572, 46);
+/// Windows, menus and desktop items keep above it.
+const DOCK_TOP: i32 = 402;
+/// All the dock draws in: its shadow below, labels and hopping icons above.
+const DOCK_REGION: Rect = Rect::new(8, DOCK_TOP - 26, 736, 108);
+/// The desktop's own items and menus answer down to here.
+const DESK_BOTTOM: i32 = DOCK_TOP - 26;
+const DOCK_ICON_SIZE: i32 = 32;
 /// Between frames programs may use the kernel this long at least and at most
 /// (when they are waiting for it).
 /// Between two looks at the screen's frame counter.
@@ -393,15 +380,11 @@ const SHARE_MIN_NS: u64 = 1_000_000;
 const SHARE_MAX_NS: u64 = 8_000_000;
 /// Nobody in the kernel for this long: the next frame starts early.
 const SHARE_QUIET_NS: u64 = 1_000_000;
-const DOCK_ICON_X: i32 = 43;
-const DOCK_ICON_Y: i32 = 374;
-const DOCK_PITCH: i32 = 51;
-const DOCK_CLOCK: Rect = Rect::new(503, 371, 212, 44);
+const DOCK_ICON_X: i32 = 102;
+const DOCK_ICON_Y: i32 = DOCK_TOP + 7;
+const DOCK_PITCH: i32 = 42;
+const DOCK_CLOCK_FULL: Rect = Rect::new(480, DOCK_TOP + 6, 176, 34);
 
-/// The app launcher as designed: a search pill over pages of six by three
-/// app tiles, with a dot per page, on frosted glass above the dock (logical
-/// units).
-const LAUNCHER_PANEL: Rect = Rect::new(0, 0, DESIGN_WIDTH, DESIGN_HEIGHT);
 const LAUNCHER_COLUMNS: usize = 6;
 const LAUNCHER_PAGE: usize = LAUNCHER_COLUMNS * 3;
 const LAUNCHER_SEARCH: Rect = Rect::new(247, 31, 250, 40);
@@ -434,7 +417,33 @@ fn launcher_hidden(index: usize) -> bool {
 }
 
 fn launcher_visible() -> impl Iterator<Item = usize> {
-    (0..launcher_len()).filter(|&index| !launcher_hidden(index))
+    let twin = web_entry();
+    // The Trash lives in the dock; the grid has it only when it was taken off.
+    let trash = crate::settings::builtin_off_dock(DOCK_NAMES[DOCK_TRASH]);
+    (0..launcher_len()).filter(move |&index| {
+        !launcher_hidden(index) && Some(index) != twin && (trash || index != LAUNCHER_TRASH)
+    })
+}
+
+const LAUNCHER_BROWSER: usize = 2;
+const LAUNCHER_TRASH: usize = 6;
+
+/// The launcher entry of AerOS's browser in the Linux guest
+/// (tools/aeros-web.c). The built-in Browser tile stands for it, so it has no
+/// tile of its own.
+fn web_entry() -> Option<usize> {
+    let (index, _) = crate::store::get().installed_as(crate::store::WEB_APP)?;
+    Some(LAUNCHER_BUILTINS.len() + index)
+}
+
+/// The Linux app behind launcher entry `index`: its place in the store's list.
+fn linux_app_of(index: usize) -> Option<usize> {
+    let entry = if index == LAUNCHER_BROWSER {
+        web_entry()?
+    } else {
+        index
+    };
+    entry.checked_sub(LAUNCHER_BUILTINS.len())
 }
 
 fn launcher_visible_len() -> usize {
@@ -481,12 +490,13 @@ fn launcher_shown(state: &DesktopState, out: &mut [usize; LAUNCHER_PAGE]) -> usi
             count += 1;
         }
     } else {
-        for index in 0..launcher_len() {
+        let twin = web_entry();
+        for index in (0..launcher_len()).filter(|&index| Some(index) != twin) {
             let name = launcher_name(index);
             let found = if launcher_hidden(index) {
                 !decoy() && name.eq_ignore_ascii_case(query)
             } else {
-                ascii_contains(name, query)
+                contains_text(name, query)
             };
             if count < LAUNCHER_PAGE && found {
                 out[count] = index;
@@ -497,13 +507,13 @@ fn launcher_shown(state: &DesktopState, out: &mut [usize; LAUNCHER_PAGE]) -> usi
     count
 }
 
-fn ascii_contains(haystack: &str, needle: &str) -> bool {
-    let (hay, needle) = (haystack.as_bytes(), needle.as_bytes());
-    needle.is_empty()
-        || (hay.len() >= needle.len()
-            && hay
-                .windows(needle.len())
-                .any(|window| window.eq_ignore_ascii_case(needle)))
+/// Whether `needle` is somewhere in `haystack`, big or small letters alike.
+fn contains_text(haystack: &str, needle: &str) -> bool {
+    let small = |text: &'_ str| -> alloc::vec::Vec<char> {
+        text.chars().flat_map(char::to_lowercase).collect()
+    };
+    let (hay, needle) = (small(haystack), small(needle));
+    needle.is_empty() || hay.windows(needle.len()).any(|part| part == needle)
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -512,24 +522,229 @@ fn text_hash(text: &str) -> u64 {
     })
 }
 
+/// Built-in dock icon `index`, or an empty rectangle off screen when the
+/// user took it off the dock. Apps the user keeps there sit before the
+/// Trash; the dock narrows with fewer icons and its icons shrink past nine.
 fn dock_icon_rect(index: usize) -> Rect {
+    if dock_off(index) {
+        return Rect::new(-200, -200, 0, 0);
+    }
+    let now = crate::time::monotonic_nanoseconds();
+    let slot = if index + 1 == DOCK_BUTTONS.len() {
+        dock_slots_milli(now).saturating_sub(1000)
+    } else {
+        (0..index).filter(|&before| !dock_off(before)).count() as u32 * 1000
+    };
+    dock_slot_rect(slot, now)
+}
+
+/// The dock's launcher entry for each built-in icon (Apps has none).
+const DOCK_LAUNCHER: [usize; 9] = [usize::MAX, 0, 4, 1, 2, 3, 5, 7, 6];
+/// Fewest icons the dock keeps.
+const DOCK_LEAST: usize = 3;
+
+/// The built-in icon `index` was taken off the dock (never Apps).
+fn dock_off(index: usize) -> bool {
+    index != 0
+        && DOCK_NAMES
+            .get(index)
+            .is_some_and(|name| crate::settings::builtin_off_dock(name))
+}
+
+/// The built-in dock icon of launcher entry `launcher`.
+fn dock_index_of(launcher: usize) -> Option<usize> {
+    DOCK_LAUNCHER.iter().position(|&entry| entry == launcher)
+}
+
+/// Built-in icons before the Trash still on the dock.
+fn dock_front_count() -> usize {
+    (0..DOCK_BUTTONS.len() - 1)
+        .filter(|&index| !dock_off(index))
+        .count()
+}
+
+/// Every icon the dock shows now.
+fn dock_icon_count() -> usize {
+    let mut pinned = [0; crate::settings::DOCK_MAX];
+    dock_front_count() + usize::from(!dock_off(DOCK_BUTTONS.len() - 1)) + dock_pinned(&mut pinned)
+}
+
+/// The dock's glass, centred, one icon narrower for each icon fewer than
+/// nine (following the slide).
+fn dock_rect() -> Rect {
+    let slots = dock_slots_milli(crate::time::monotonic_nanoseconds());
+    let missing = i64::from(9000u32.saturating_sub(slots));
+    let width = DOCK_FULL.width - (missing * i64::from(DOCK_PITCH) / 1000) as i32;
     Rect::new(
-        DOCK_ICON_X + index as i32 * DOCK_PITCH,
-        DOCK_ICON_Y,
-        DOCK_ICON_SIZE,
-        DOCK_ICON_SIZE,
+        (DESIGN_WIDTH - width) / 2,
+        DOCK_FULL.y,
+        width,
+        DOCK_FULL.height,
     )
+}
+
+/// The time and date capsule, at the dock's right end.
+fn dock_clock() -> Rect {
+    let dock = dock_rect();
+    Rect::new(
+        dock.right() - (DOCK_FULL.right() - DOCK_CLOCK_FULL.x),
+        DOCK_CLOCK_FULL.y,
+        DOCK_CLOCK_FULL.width,
+        DOCK_CLOCK_FULL.height,
+    )
+}
+
+/// How long the icons take to slide to their new places when an app is
+/// pinned or unpinned.
+const DOCK_SLIDE_NS: u64 = 260_000_000;
+/// Room for icons between the first one's left edge and the clock.
+const DOCK_SPAN: i64 = 368;
+/// Icons in the dock (x1000) the slide starts from and goes to, and when.
+static DOCK_SLIDE: crate::sync::TicketLock<(u32, u32, u64)> =
+    crate::sync::TicketLock::new((9000, 9000, 0));
+
+fn dock_slots_milli(now: u64) -> u32 {
+    let (from, to, at) = *DOCK_SLIDE.lock();
+    if at == 0 {
+        return to;
+    }
+    let eased = ease_out_milli(progress_of(now, at, DOCK_SLIDE_NS)) as i64;
+    (from as i64 + (to as i64 - from as i64) * eased / 1000) as u32
+}
+
+/// Starts the slide when the number of icons changed.
+fn dock_retarget(slots: usize, now: u64) {
+    let target = (slots as u32).saturating_mul(1000);
+    let current = dock_slots_milli(now);
+    let mut slide = DOCK_SLIDE.lock();
+    if slide.1 != target {
+        *slide = (current, target, now);
+    }
+}
+
+/// Icon place `slot` (x1000, fractions while sliding) at the dock's
+/// current size: full size up to nine icons, then smaller to fit.
+fn dock_slot_rect(slot: u32, now: u64) -> Rect {
+    let slots = i64::from(dock_slots_milli(now).max(1000));
+    let icon = i64::from(DOCK_ICON_SIZE) * 1000;
+    let size =
+        (DOCK_SPAN * 1000 * icon / ((slots - 1000) * i64::from(DOCK_PITCH) + icon)).min(icon);
+    let pitch = size * i64::from(DOCK_PITCH) / i64::from(DOCK_ICON_SIZE);
+    let x =
+        dock_rect().x + (DOCK_ICON_X - DOCK_FULL.x) + (i64::from(slot) * pitch / 1_000_000) as i32;
+    let side = (size / 1000) as i32;
+    Rect::new(x, DOCK_ICON_Y + (DOCK_ICON_SIZE - side) / 2, side, side)
+}
+
+/// The apps kept in the dock that are still installed (launcher indices).
+fn dock_pinned(out: &mut [usize; crate::settings::DOCK_MAX]) -> usize {
+    let mut keys = [0u64; crate::settings::DOCK_MAX];
+    let wanted = crate::settings::dock_apps(&mut keys);
+    let mut count = 0;
+    for &key in &keys[..wanted] {
+        if let Some(index) = (LAUNCHER_BUILTINS.len()..launcher_len())
+            .find(|&index| crate::settings::app_name_key(launcher_name(index)) == key)
+        {
+            out[count] = index;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn dock_pinned_rect(slot: usize) -> Rect {
+    let now = crate::time::monotonic_nanoseconds();
+    dock_slot_rect((dock_front_count() + slot) as u32 * 1000, now)
+}
+
+/// The app under `point` in the dock (launcher index) and its icon.
+/// Ctrl is held (a click then adds to a selection).
+static CTRL_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static SHIFT_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+const DOCK_TRASH: usize = 8;
+/// Places in the dock: the built-in icons, then the apps the user keeps there.
+const DOCK_PLACES: usize = DOCK_BUTTONS.len() + crate::settings::DOCK_MAX;
+
+fn dock_place_rect(place: usize) -> Rect {
+    match place.checked_sub(DOCK_BUTTONS.len()) {
+        Some(slot) => dock_pinned_rect(slot),
+        None => dock_icon_rect(place),
+    }
+}
+
+/// How many icons stand to the left of `place` on the screen.
+fn dock_order(place: usize) -> usize {
+    match place.checked_sub(DOCK_BUTTONS.len()) {
+        Some(slot) => dock_front_count() + slot,
+        None if place == DOCK_TRASH => (DOCK_SLIDE.lock().1 / 1000).saturating_sub(1) as usize,
+        None => (0..place).filter(|&before| !dock_off(before)).count(),
+    }
+}
+
+/// The place the pointer is over (a little above it counts too), with
+/// `pinned` apps kept in the dock.
+fn dock_place_at(point: Point, pinned: usize) -> Option<usize> {
+    (0..DOCK_BUTTONS.len() + pinned).find(|&place| {
+        let icon = dock_place_rect(place);
+        Rect::new(icon.x, DOCK_ICON_Y - 10, icon.width, DOCK_ICON_SIZE + 12).contains(point)
+    })
+}
+
+fn dock_place_name(place: usize) -> &'static str {
+    let Some(slot) = place.checked_sub(DOCK_BUTTONS.len()) else {
+        return DOCK_NAMES.get(place).copied().unwrap_or("");
+    };
+    let mut pinned = [0; crate::settings::DOCK_MAX];
+    let count = dock_pinned(&mut pinned);
+    pinned[..count]
+        .get(slot)
+        .map_or("", |&index| launcher_name(index))
+}
+
+/// Whether something that is dragged would go in the Trash if let go now.
+fn over_trash(state: &DesktopState) -> bool {
+    icons::get().over_trash() || state.files_over(drag::Onto::Trash)
+}
+
+/// Whether `point` is on the dock's Trash.
+fn dock_trash_at(point: Point) -> bool {
+    !dock_off(DOCK_TRASH) && dock_icon_rect(DOCK_TRASH).contains(point)
+}
+
+fn dock_app_at(point: Point) -> Option<(usize, Rect)> {
+    for (index, &app) in DOCK_LAUNCHER.iter().enumerate() {
+        let icon = dock_icon_rect(index);
+        if app != usize::MAX && icon.contains(point) {
+            return Some((app, icon));
+        }
+    }
+    let mut pinned = [0; crate::settings::DOCK_MAX];
+    let count = dock_pinned(&mut pinned);
+    (0..count)
+        .map(|slot| (pinned[slot], dock_pinned_rect(slot)))
+        .find(|(_, icon)| icon.contains(point))
 }
 
 const DOCK_BUTTONS: [&str; 9] = ["", "", "", "", "", "", "", "", ""];
 const DOCK_NAMES: [&str; 9] = [
-    "Apps", "Terminal", "Settings", "Files", "Browser", "Notes", "Store", "Linux", "Trash",
+    "Apps",
+    "AerOS Terminal",
+    "Settings",
+    "Files",
+    "Browser",
+    "Notes",
+    "Store",
+    "Linux",
+    "Trash",
 ];
+/// How long the pointer rests on a dock icon before its name shows.
+const DOCK_LABEL_NS: u64 = 1_500_000_000;
 /// The `draw_icon` kind each dock slot shows.
 const DOCK_KINDS: [usize; 9] = [0, 1, 2, 3, 4, 5, 8, 9, 6];
 /// The launcher's built-in apps: name and `draw_icon` kind.
 const LAUNCHER_BUILTINS: [(&str, usize); 8] = [
-    ("Terminal", 1),
+    ("AerOS Terminal", 1),
     ("Files", 7),
     ("Browser", 4),
     ("Notes", 5),
@@ -648,7 +863,11 @@ fn adopt_gpu_frame(screen: &FrameBuffer) {
     ));
 }
 
-/// The GPU copies `staging` to the screen; false when AerOS must.
+/// Parts of the screen sent in one go at most.
+const PRESENT_AREAS: usize = 8;
+
+/// The GPU copies what `staging` noted as touched to the screen; false when
+/// AerOS must.
 #[cfg(feature = "linux-drivers")]
 fn gpu_present(staging: &FrameBuffer) -> bool {
     if !GPU_FRAME.load(Ordering::Acquire) || crate::framebuffer::software_dimming() {
@@ -658,11 +877,25 @@ fn gpu_present(staging: &FrameBuffer) -> bool {
     let Some(gpu) = crate::linux::gpu_frame_address(info.address) else {
         return false;
     };
-    if crate::linux::gpu_present(gpu, info.stride, info.width, info.height) {
+    let mut touched = [(0, 0, 0, 0); PRESENT_AREAS];
+    let count = crate::framebuffer::damage::take(info.width, info.height, &mut touched);
+    let mut areas = [crate::linux::Area::default(); PRESENT_AREAS];
+    for (area, &(x, y, width, height)) in areas.iter_mut().zip(&touched) {
+        // The GPU copies four pixels at a time; a row has room past its end.
+        let width = if x + width.next_multiple_of(4) <= info.stride {
+            width.next_multiple_of(4)
+        } else {
+            width & !3
+        };
+        *area = crate::linux::Area::new(x, y, width, height);
+    }
+    if crate::linux::gpu_present(gpu, info.stride, areas.get(..count).unwrap_or(&[])) {
         SHADOW_STALE.store(true, Ordering::Release);
         return true;
     }
-    // The CPU presents from now on, through its fast paths too.
+    // The CPU presents from now on, through its fast paths too, and all of
+    // it: what was touched is already taken.
+    crate::framebuffer::damage::touch_all();
     GPU_FRAME.store(false, Ordering::Release);
     serial::line("AEROS_GPU_FRAME present=off");
     false
@@ -709,6 +942,7 @@ enum DesktopApp {
     Linux,
     Store,
     Photos,
+    Web,
 }
 
 impl DesktopApp {
@@ -724,6 +958,7 @@ impl DesktopApp {
             Self::Terminal => "terminal",
             Self::Store => "store",
             Self::Photos => "photos",
+            Self::Web => "web",
         }
     }
 }
@@ -823,27 +1058,6 @@ enum NotesMode {
     Editing,
 }
 
-#[derive(Clone, Copy)]
-struct DirEntryRow {
-    name: [u8; 48],
-    name_len: u8,
-    is_dir: bool,
-    size: u64,
-}
-
-impl DirEntryRow {
-    const EMPTY: Self = Self {
-        name: [0; 48],
-        name_len: 0,
-        is_dir: false,
-        size: 0,
-    };
-
-    fn name_str(&self) -> &str {
-        core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("")
-    }
-}
-
 /// The random generator takes fresh hardware entropy this often.
 const RESEED_NS: u64 = 60_000_000_000;
 static LAST_RESEED_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -862,62 +1076,6 @@ fn decoy() -> bool {
 /// Signed in with the duress PIN (vfs and the Linux file share hide more then).
 pub(crate) fn decoy_session() -> bool {
     decoy()
-}
-
-fn list_directory(path: &str, rows: &mut [DirEntryRow]) -> (usize, bool) {
-    for row in rows.iter_mut() {
-        *row = DirEntryRow::EMPTY;
-    }
-    let Ok(descriptor) = vfs::open_directory(path) else {
-        return (0, false);
-    };
-    let mut count = 0;
-    let mut overflowed = false;
-    let mut child: shell::Text<256> = shell::Text::new();
-    loop {
-        match vfs::next_directory_entry(descriptor) {
-            Ok(Some(entry)) => {
-                // Dot names are hidden: system folders and files (.root,
-                // .trash) and what the user hid, unless Ctrl+H shows them.
-                let show_hidden = SHOW_HIDDEN.load(Ordering::Relaxed) && !decoy();
-                if entry.name_len == 0
-                    || (entry.name[0] == b'.' && !show_hidden)
-                    || entry.name[..entry.name_len as usize] == *b"."
-                    || entry.name[..entry.name_len as usize] == *b".."
-                {
-                    continue;
-                }
-                if decoy()
-                    && let Ok(name) = core::str::from_utf8(&entry.name[..entry.name_len as usize])
-                    && shell::normalize_path(path, name, &mut child).is_ok()
-                    && crate::settings::locked_folder(child.as_str()).is_some()
-                {
-                    continue;
-                }
-                if count == rows.len() {
-                    overflowed = true;
-                    continue;
-                }
-                let name_len = (entry.name_len as usize).min(48);
-                let mut row = DirEntryRow::EMPTY;
-                row.name[..name_len].copy_from_slice(&entry.name[..name_len]);
-                row.name_len = name_len as u8;
-                row.is_dir = entry.kind == 4;
-                let name = core::str::from_utf8(&entry.name[..name_len]).unwrap_or("");
-                if shell::normalize_path(path, name, &mut child).is_ok()
-                    && let Ok(metadata) = vfs::metadata(child.as_str())
-                {
-                    row.size = metadata.size;
-                }
-                rows[count] = row;
-                count += 1;
-            }
-            Ok(None) => break,
-            Err(_) => break,
-        }
-    }
-    let _ = vfs::close(descriptor);
-    (count, overflowed)
 }
 
 /// Wraps `text` into `lines` at `chars_per_line`, breaking on the last space
@@ -1302,7 +1460,7 @@ impl Overlay {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct DesktopState {
     screen: Screen,
     overlay: Overlay,
@@ -1311,6 +1469,7 @@ struct DesktopState {
     /// The pointer is over launcher tile `app_focus` (its name shows).
     launcher_hover: bool,
     focus_visible: bool,
+    type_ahead: typing::TypeAhead,
     app: DesktopApp,
     browser_address: [u8; 4],
     browser_online: bool,
@@ -1362,15 +1521,26 @@ struct DesktopState {
     battery_saver: bool,
     airplane_stash: (bool, bool),
     screenshot_at_ns: u64,
-    dock_press_ns: [u64; DOCK_BUTTONS.len()],
-    dock_release_ns: [u64; DOCK_BUTTONS.len()],
+    /// The part of the screen it shall show, in pixels; none is all of it.
+    screenshot_part: Option<Rect>,
+    snip: Option<snip::Snip>,
+    dock_press_ns: [u64; DOCK_PLACES],
+    dock_release_ns: [u64; DOCK_PLACES],
     motion_until_ns: u64,
     music_active: bool,
     music_playing: bool,
     music_track: u8,
     music_elapsed_ns: u64,
     music_started_ns: u64,
-    music_shown_ns: u64,
+    /// The island is on the screen or on its way there.
+    music_out: bool,
+    music_slide: motion::Motion,
+    /// Until then it shows even over a window.
+    music_peek_until_ns: u64,
+    /// The island shows what a Linux app plays.
+    music_from_linux: bool,
+    song: crate::svm::LinuxSong,
+    song_seen: u32,
     music_pause_ns: u64,
     music_expand_at_ns: u64,
     music_expand_until_ns: u64,
@@ -1435,6 +1605,9 @@ struct DesktopState {
     /// Aero may search the web by itself (allowed once, until a restart).
     aero_may_search: bool,
     permission: Option<permission::Permission>,
+    /// The card for a new password or duress PIN.
+    secret: Option<secret::SecretCard>,
+    tasks: Option<tasks::TaskCard>,
     /// Aero has forgotten the conversation since the screen was locked.
     aero_forgot: bool,
     /// Lines scrolled back from the end of the answer.
@@ -1569,6 +1742,9 @@ struct DesktopState {
     /// The "Erase the USB drive?" card (`desktop_usbwrite`), while it shows.
     usb_confirm: Option<usbwrite::UsbConfirm>,
     usb_confirm_focus: u8,
+    /// A copy or move waits for an answer: names are taken.
+    clash: Option<Arc<clash::Clash>>,
+    clash_focus: u8,
     caps_lock: bool,
     reset_focus: u8,
     switcher_open: bool,
@@ -1591,6 +1767,7 @@ struct DesktopState {
     shield_text: [u8; 56],
     shield_len: usize,
     shield_until_ns: u64,
+    idle: idle::ScreenIdle,
     clip_selected: usize,
     /// Clipboard generation last handed to the guest (MAX = never).
     clip_synced: u32,
@@ -1609,21 +1786,27 @@ struct DesktopState {
     /// When the current app was launched (a maximize does not change it).
     window_launch_at_ns: u64,
     files_path: shell::Text<256>,
-    files_entries: [DirEntryRow; FILES_MAX_ENTRIES],
-    files_entry_count: usize,
+    // The lists are shared, not copied, when a window behind is drawn.
+    files_entries: Arc<Vec<DirEntryRow>>,
     files_overflow: bool,
+    files_scroll: ListScroll,
+    files_sort: SortBy,
+    /// Where a Shift click's range starts.
+    files_anchor: usize,
     files_selected: usize,
     files_mode: FilesMode,
     files_status: shell::Text<80>,
     files_click_at_ns: u64,
     /// Path set aside by Ctrl+C / Ctrl+X in Files, and whether it moves.
-    files_clip: shell::Text<256>,
+    /// What was copied or cut: whole paths.
+    files_clip: Arc<Vec<String>>,
     files_clip_cut: bool,
-    notes_entries: [DirEntryRow; NOTES_MAX_ENTRIES],
-    notes_entry_count: usize,
+    files_drag: Option<drag::FilesDrag>,
+    notes_entries: Arc<Vec<DirEntryRow>>,
     notes_overflow: bool,
+    notes_scroll: ListScroll,
     notes_mode: NotesMode,
-    notes_current_name: shell::Text<40>,
+    notes_current_name: FileName,
     notes_content: shell::Text<NOTE_MAX_BYTES>,
     notes_status: shell::Text<80>,
     notes_selected: usize,
@@ -1632,9 +1815,15 @@ struct DesktopState {
     /// Fingerprint of the note as last opened or saved; a different one
     /// means unsaved typing.
     notes_clean: u64,
-    trash_entries: [DirEntryRow; TRASH_MAX_ENTRIES],
-    trash_entry_count: usize,
+    trash_entries: Arc<Vec<DirEntryRow>>,
     trash_overflow: bool,
+    /// The Trash folder of each drive (`DirEntryRow::place`).
+    trash_folders: Arc<Vec<String>>,
+    trash_scroll: ListScroll,
+    /// "Empty all" was clicked once: a second click by then goes ahead.
+    trash_sure_ns: u64,
+    /// The item that was asked about; `usize::MAX` is all of them.
+    trash_sure_item: usize,
     trash_selected: usize,
     trash_status: shell::Text<80>,
     name_input: shell::Text<NAME_INPUT_MAX>,
@@ -1646,6 +1835,10 @@ struct DesktopState {
     name_tail: usize,
     /// Windows open behind the front one (`app`), nearest first.
     behind: [DesktopApp; BEHIND_MAX],
+    /// The windows Super+D hid.
+    put_away: Option<PutAway>,
+    /// How high each AerOS window is, by app (see `next_height`).
+    heights: [u32; 10],
     /// A window being dragged by its top edge, and where it was grabbed
     /// (relative to the window).
     window_drag: Option<(DesktopApp, Point)>,
@@ -1654,7 +1847,7 @@ struct DesktopState {
 }
 
 impl DesktopState {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             screen: Screen::Language,
             overlay: Overlay::None,
@@ -1662,6 +1855,7 @@ impl DesktopState {
             app_focus: 0,
             launcher_hover: false,
             focus_visible: false,
+            type_ahead: typing::TypeAhead::NEW,
             app: DesktopApp::None,
             browser_address: [0; 4],
             browser_online: false,
@@ -1706,15 +1900,22 @@ impl DesktopState {
             battery_saver: false,
             airplane_stash: (true, true),
             screenshot_at_ns: 0,
-            dock_press_ns: [0; DOCK_BUTTONS.len()],
-            dock_release_ns: [0; DOCK_BUTTONS.len()],
+            screenshot_part: None,
+            snip: None,
+            dock_press_ns: [0; DOCK_PLACES],
+            dock_release_ns: [0; DOCK_PLACES],
             motion_until_ns: 0,
             music_active: false,
             music_playing: false,
             music_track: 0,
             music_elapsed_ns: 0,
             music_started_ns: 0,
-            music_shown_ns: 0,
+            music_out: false,
+            music_slide: motion::Motion::at(0),
+            music_peek_until_ns: 0,
+            music_from_linux: false,
+            song: crate::svm::LinuxSong::EMPTY,
+            song_seen: 0,
             music_pause_ns: 0,
             music_expand_at_ns: 0,
             music_expand_until_ns: 0,
@@ -1770,6 +1971,8 @@ impl DesktopState {
             aero_seen_ns: 0,
             aero_may_search: false,
             permission: None,
+            secret: None,
+            tasks: None,
             aero_forgot: false,
             aero_back: 0,
             search_typed_ns: 0,
@@ -1870,6 +2073,8 @@ impl DesktopState {
             reset_open: false,
             usb_confirm: None,
             usb_confirm_focus: 0,
+            clash: None,
+            clash_focus: 0,
             caps_lock: false,
             reset_focus: 0,
             switcher_open: false,
@@ -1886,6 +2091,7 @@ impl DesktopState {
             shield_text: [0; 56],
             shield_len: 0,
             shield_until_ns: 0,
+            idle: idle::ScreenIdle::new(),
             clip_selected: 0,
             clip_synced: u32::MAX,
             dock_entrance_at_ns: 0,
@@ -1899,18 +2105,21 @@ impl DesktopState {
             window_morph_from: Rect::new(0, 0, 0, 0),
             window_launch_at_ns: 0,
             files_path: shell::Text::new(),
-            files_entries: [DirEntryRow::EMPTY; FILES_MAX_ENTRIES],
-            files_entry_count: 0,
+            files_entries: Arc::default(),
             files_overflow: false,
+            files_scroll: ListScroll(0),
+            files_sort: SortBy::Name,
+            files_anchor: 0,
             files_selected: usize::MAX,
             files_mode: FilesMode::Browsing,
             files_status: shell::Text::new(),
             files_click_at_ns: 0,
-            files_clip: shell::Text::new(),
+            files_clip: Arc::default(),
             files_clip_cut: false,
-            notes_entries: [DirEntryRow::EMPTY; NOTES_MAX_ENTRIES],
-            notes_entry_count: 0,
+            files_drag: None,
+            notes_entries: Arc::default(),
             notes_overflow: false,
+            notes_scroll: ListScroll(0),
             notes_mode: NotesMode::List,
             notes_current_name: shell::Text::new(),
             notes_content: shell::Text::new(),
@@ -1918,15 +2127,20 @@ impl DesktopState {
             notes_selected: usize::MAX,
             notes_target: shell::Text::new(),
             notes_clean: 0,
-            trash_entries: [DirEntryRow::EMPTY; TRASH_MAX_ENTRIES],
-            trash_entry_count: 0,
+            trash_entries: Arc::default(),
             trash_overflow: false,
+            trash_folders: Arc::default(),
+            trash_scroll: ListScroll(0),
+            trash_sure_ns: 0,
+            trash_sure_item: usize::MAX,
             trash_selected: usize::MAX,
             trash_status: shell::Text::new(),
             name_input: shell::Text::new(),
             name_select: false,
             name_tail: 0,
             behind: [DesktopApp::None; BEHIND_MAX],
+            put_away: None,
+            heights: [0; 10],
             window_drag: None,
             photo_renaming: false,
         }
@@ -1991,6 +2205,7 @@ impl DesktopState {
         }
         if target != DesktopApp::None {
             self.open_apps |= 1 << (target as u8);
+            self.lift(target);
         }
         if target == DesktopApp::Settings && self.app != DesktopApp::Settings {
             self.settings_home = true;
@@ -2028,11 +2243,152 @@ impl DesktopState {
         self.behind.sort_by_key(|other| *other == DesktopApp::None);
         self.push_behind(front);
         self.app = app;
+        self.seamless.focus = 0;
+        self.lift(app);
     }
 
-    /// The front window went away: the next one behind comes forward.
+    fn lift(&mut self, app: DesktopApp) {
+        if let Some(height) = self.heights.get_mut(app as usize) {
+            *height = next_height();
+        }
+    }
+
+    fn height(&self, app: DesktopApp) -> u32 {
+        self.heights.get(app as usize).copied().unwrap_or(0)
+    }
+
+    /// How high the top AerOS window with `point` in it is (0: none is there).
+    fn height_at(&self, layout: Layout, point: Point) -> u32 {
+        core::iter::once(self.app)
+            .chain(self.behind)
+            .filter(|app| {
+                !matches!(app, DesktopApp::None | DesktopApp::Linux)
+                    && layout.rect(window_base_rect(*app)).contains(point)
+            })
+            .map(|app| self.height(app))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The AerOS window in front makes way for a Linux one, as it is.
+    fn step_behind(&mut self) {
+        let front = self.app;
+        if front == DesktopApp::Notes {
+            self.notes_autosave();
+        }
+        self.push_behind(front);
+        self.app = DesktopApp::None;
+    }
+
+    /// A Linux window comes to the front and gets the keyboard.
+    fn linux_to_front(&mut self, id: u32) {
+        self.step_behind();
+        self.seamless.raise(id);
+        self.seamless.focus = id;
+    }
+
+    /// The windows that are not in front, the lowest first.
+    fn stack(&self) -> Vec<(u32, StackedWindow)> {
+        let linux = self.seamless.order.iter().filter_map(|&id| {
+            let slot = self.seamless.slot(id)?;
+            self.seamless
+                .enabled
+                .then_some((slot.height, StackedWindow::Linux(id)))
+        });
+        let mut stack: Vec<_> = self
+            .behind
+            .iter()
+            .filter(|app| **app != DesktopApp::None && **app != self.app)
+            .map(|&app| (self.height(app), StackedWindow::AerOs(app)))
+            .chain(linux)
+            .collect();
+        stack.sort_by_key(|(height, _)| *height);
+        stack
+    }
+
+    /// Whether an AerOS window that is higher than `height` covers a part of
+    /// `area`.
+    fn covered_by_aeros(&self, layout: Layout, height: u32, area: Rect) -> bool {
+        self.behind.iter().any(|&app| {
+            app != DesktopApp::None
+                && self.height(app) > height
+                && layout.rect(window_base_rect(app)).intersect(area).is_some()
+        })
+    }
+
+    /// Every window out of the way, or back as they were when nothing was
+    /// opened since.
+    fn toggle_desktop(&mut self) {
+        self.set_overlay(Overlay::None);
+        self.close_popups();
+        let shown = |id: u32| {
+            self.seamless.enabled
+                && self.seamless.pip != id
+                && self.seamless.slot(id).is_some()
+                && !self.seamless.is_minimized(id)
+        };
+        let linux = self.seamless.order.map(|id| if shown(id) { id } else { 0 });
+        let nothing = self.app == DesktopApp::None
+            && self.behind == [DesktopApp::None; BEHIND_MAX]
+            && linux.iter().all(|id| *id == 0);
+        if !nothing {
+            self.put_away = Some(PutAway {
+                app: self.app,
+                behind: self.behind,
+                linux,
+                focus: self.seamless.focus,
+            });
+            for id in linux.into_iter().filter(|id| *id != 0) {
+                self.seamless.minimize(id);
+            }
+            self.set_app(DesktopApp::None);
+            self.behind = [DesktopApp::None; BEHIND_MAX];
+            self.seamless.focus = 0;
+            return;
+        }
+        let Some(away) = self.put_away.take() else {
+            return;
+        };
+        let still_open = |app: DesktopApp| {
+            if app != DesktopApp::None && self.open_apps & 1 << (app as u8) != 0 {
+                app
+            } else {
+                DesktopApp::None
+            }
+        };
+        let app = still_open(away.app);
+        self.behind = away.behind.map(still_open);
+        self.behind.sort_by_key(|other| *other == DesktopApp::None);
+        self.app = app;
+        for id in away.linux {
+            self.seamless.restore_window(id);
+        }
+        if self.seamless.slot(away.focus).is_some() {
+            self.seamless.focus = away.focus;
+        }
+        if app != DesktopApp::None {
+            let now = crate::time::monotonic_nanoseconds();
+            self.window_morph_from = Rect::new(0, 0, 0, 0);
+            self.window_open_at_ns = now;
+            self.motion_until_ns = self.motion_until_ns.max(now + WINDOW_MORPH_NS);
+        } else if self.seamless.focus == 0 {
+            self.promote_behind();
+        }
+    }
+
+    /// The front window went away: the next one below gets the keyboard.
     fn promote_behind(&mut self) {
         if self.app != DesktopApp::None {
+            return;
+        }
+        let top = self.stack().into_iter().rev().find_map(|(_, window)| {
+            let gone = matches!(window, StackedWindow::Linux(id)
+                if self.seamless.is_minimized(id) || self.seamless.pip == id);
+            (!gone).then_some(window)
+        });
+        if let Some(StackedWindow::Linux(id)) = top {
+            self.seamless.focus = id;
+            crate::svm::linux_command(2, [id, 0, 0, 0], b"");
             return;
         }
         let next = self.behind[0];
@@ -2040,6 +2396,8 @@ impl DesktopState {
             self.behind.copy_within(1.., 0);
             self.behind[BEHIND_MAX - 1] = DesktopApp::None;
             self.app = next;
+            self.seamless.focus = 0;
+            self.lift(next);
         }
     }
 
@@ -2073,6 +2431,8 @@ impl DesktopState {
                 .max(now.saturating_add(MOTION_SETTLE_NS));
         }
         if target == Overlay::None && self.overlay != Overlay::None {
+            // The launcher's highlight must not move on to the dock.
+            self.focus_visible = false;
             self.overlay_closing = self.overlay;
             self.overlay_close_at_ns = now;
             self.overlay_motion.aim(0, motion::SETTLE, now);
@@ -2135,6 +2495,7 @@ impl DesktopState {
     /// Whether something on screen is waiting for typed text.
     fn text_input_active(&self) -> bool {
         self.search_open
+            || self.secret.is_some()
             || self.aero_open
             || (self.app == DesktopApp::Browser && self.url_active)
             || (self.app == DesktopApp::Store
@@ -2152,6 +2513,7 @@ impl DesktopState {
             || (self.app == DesktopApp::Notes && self.notes_mode != NotesMode::List)
             || (self.screen == Screen::Desktop && icons::get().renaming.is_some())
             || (self.app == DesktopApp::Photos && self.photo_renaming)
+            || self.web_typing()
             || matches!(
                 self.screen,
                 Screen::Keyboard
@@ -2260,7 +2622,7 @@ impl DesktopState {
         }
         if self.screen == Screen::Desktop
             && self.overlay == Overlay::None
-            && let Some(action) = self.photos_key(key)
+            && let Some(action) = self.photos_key(key).or_else(|| self.web_key(key))
         {
             return action;
         }
@@ -2318,11 +2680,23 @@ impl DesktopState {
         }
         if self.screen == Screen::Desktop {
             let now = crate::time::monotonic_nanoseconds();
+            if let Some(action) = self.snip_key(key, now) {
+                return action;
+            }
             if let Some(action) = self.permission_key(key, now) {
+                return action;
+            }
+            if let Some(action) = self.secret_key(key) {
+                return action;
+            }
+            if let Some(action) = self.tasks_key(key, now) {
                 return action;
             }
             if self.usb_confirm.is_some() {
                 return self.usb_confirm_key(key);
+            }
+            if self.clash.is_some() {
+                return self.clash_key(key);
             }
             if let Some(action) = self.backgrounds_key(key) {
                 return action;
@@ -2448,7 +2822,7 @@ impl DesktopState {
                 }
                 DesktopKey::Character(ch) => {
                     let short = short_names_only(self.files_path.as_str());
-                    if ch.is_ascii() && self.type_name_byte(ch as u8, short) {
+                    if self.type_name_char(ch, short) {
                         DesktopAction::Redraw
                     } else {
                         DesktopAction::Idle
@@ -2476,7 +2850,7 @@ impl DesktopState {
                     DesktopAction::Redraw
                 }
                 DesktopKey::Character(ch) => {
-                    if ch.is_ascii() && self.push_name_byte(ch as u8, false) {
+                    if self.push_name_char(ch, false) {
                         DesktopAction::Redraw
                     } else {
                         DesktopAction::Idle
@@ -2646,6 +3020,26 @@ impl DesktopState {
         }
         if self.app == DesktopApp::Store && self.overlay == Overlay::None {
             let store = crate::store::get();
+            if store.command_open {
+                let changed = match key {
+                    DesktopKey::Escape => {
+                        store.set_command_open(false);
+                        true
+                    }
+                    DesktopKey::Backspace => store.pop_command(),
+                    DesktopKey::Character(ch) => ch.is_ascii() && store.push_command(ch as u8),
+                    DesktopKey::Activate => {
+                        self.store_run_command();
+                        true
+                    }
+                    _ => false,
+                };
+                return if changed {
+                    DesktopAction::Redraw
+                } else {
+                    DesktopAction::Idle
+                };
+            }
             match key {
                 DesktopKey::Escape if store.detail.is_some() => {
                     store.detail = None;
@@ -2679,12 +3073,33 @@ impl DesktopState {
                     return DesktopAction::Redraw;
                 }
                 DesktopKey::Tab => {
-                    let next = if store.tab == crate::store::StoreTab::Installed {
-                        crate::store::StoreTab::Discover
-                    } else {
-                        crate::store::StoreTab::Installed
+                    use crate::store::StoreTab;
+                    let next = match store.tab {
+                        StoreTab::Trending => StoreTab::Popular,
+                        StoreTab::Popular => StoreTab::New,
+                        StoreTab::New => StoreTab::Updated,
+                        StoreTab::Updated => StoreTab::Installed,
+                        StoreTab::Installed => StoreTab::Trending,
                     };
                     store.switch_tab(next);
+                    return DesktopAction::Redraw;
+                }
+                // A command typed into Search goes to the package-manager box.
+                DesktopKey::Activate
+                    if store.detail.is_none()
+                        && [
+                            "sudo ", "apt ", "pip ", "pipx ", "flatpak ", "pacman ", "yay ",
+                        ]
+                        .iter()
+                        .any(|start| store.query().starts_with(start)) =>
+                {
+                    let mut typed: shell::Text<{ crate::store::QUERY_MAX }> = shell::Text::new();
+                    typed.push_str_checked(store.query());
+                    while store.pop_query() {}
+                    store.set_command_open(true);
+                    for byte in typed.as_str().bytes() {
+                        store.push_command(byte);
+                    }
                     return DesktopAction::Redraw;
                 }
                 DesktopKey::Activate => {
@@ -2701,52 +3116,18 @@ impl DesktopState {
                 _ => {}
             }
         }
+        if let Some(action) = self.desk_key(key) {
+            return action;
+        }
         match key {
-            DesktopKey::Terminal => {
-                self.set_overlay(Overlay::None);
-                self.set_app(DesktopApp::Terminal);
-            }
-            DesktopKey::Browser => {
-                self.set_overlay(Overlay::None);
-                self.open_browser();
-            }
-            DesktopKey::Settings => {
-                self.set_overlay(Overlay::None);
-                self.set_app(DesktopApp::Settings);
-            }
-            DesktopKey::Linux => {
-                self.set_overlay(Overlay::None);
-                self.seamless.enabled = false;
-                self.open_linux_desktop();
-            }
-            DesktopKey::Store => {
-                self.set_overlay(Overlay::None);
-                self.open_store();
-            }
-            DesktopKey::Seamless => {
-                self.set_overlay(Overlay::None);
-                self.set_app(DesktopApp::None);
-                self.seamless.enabled = true;
-                self.seamless.minimized = [0; SEAM_SLOTS];
-            }
             DesktopKey::Power => self.open_power_menu(),
-            DesktopKey::Notifications => self.toggle_notify_center(),
             DesktopKey::Search => self.open_search(),
-            DesktopKey::Menu => return self.toggle_menu(),
             DesktopKey::BrightnessUp | DesktopKey::BrightnessDown => return DesktopAction::Idle,
             DesktopKey::Apps => {
                 self.set_overlay(if self.overlay == Overlay::Apps {
                     Overlay::None
                 } else {
                     Overlay::Apps
-                });
-                self.focus_visible = true;
-            }
-            DesktopKey::Quick => {
-                self.set_overlay(if self.overlay == Overlay::Quick {
-                    Overlay::None
-                } else {
-                    Overlay::Quick
                 });
                 self.focus_visible = true;
             }
@@ -2801,8 +3182,12 @@ impl DesktopState {
                     }
                     return DesktopAction::Redraw;
                 }
-                self.set_overlay(Overlay::None);
-                self.set_app(DesktopApp::None);
+                if self.overlay != Overlay::None {
+                    self.set_overlay(Overlay::None);
+                } else {
+                    self.set_app(DesktopApp::None);
+                    self.promote_behind();
+                }
             }
             DesktopKey::Tab | DesktopKey::Right => {
                 if self.app == DesktopApp::Browser && self.url_active {
@@ -2862,8 +3247,10 @@ impl DesktopState {
                     self.launch_entry(self.app_focus);
                 } else if self.overlay == Overlay::Quick {
                     self.wifi = !self.wifi;
-                } else {
+                } else if self.focus_visible {
                     self.activate_dock();
+                } else {
+                    return DesktopAction::Idle;
                 }
             }
         }
@@ -2881,12 +3268,39 @@ impl DesktopState {
             5 => self.open_store(),
             6 => self.open_trash(),
             7 => self.open_linux_desktop(),
-            _ => {
-                if crate::store::get().launch(index - LAUNCHER_BUILTINS.len()) {
-                    self.show_linux_apps();
-                }
-            }
+            _ => self.show_or_start(index),
         }
+    }
+
+    /// A Linux app that is running shows its windows; its menu starts it once
+    /// more.
+    fn show_or_start(&mut self, index: usize) {
+        if index == LAUNCHER_BROWSER && crate::svm::linux_agent_ready() {
+            return self.web_open();
+        }
+        let open = panels::linux_windows_of(index);
+        if open[0].is_none() {
+            return self.start_linux_app(index);
+        }
+        for id in open.into_iter().flatten() {
+            self.show_linux_window(id);
+        }
+    }
+
+    fn start_linux_app(&mut self, index: usize) {
+        if linux_app_of(index).is_some_and(|app| crate::store::get().launch(app)) {
+            self.await_linux_app();
+        }
+    }
+
+    /// Opens `address` in a new tab of the browser. False
+    /// when that browser is not there.
+    fn open_page(&mut self, address: &str) -> bool {
+        if web_entry().is_none() || !crate::svm::linux_agent_ready() {
+            return false;
+        }
+        self.web_page(address);
+        true
     }
 
     /// Launches the dock slot that has focus (Enter, or a click on its icon).
@@ -2929,8 +3343,22 @@ impl DesktopState {
             if let Some(action) = self.permission_click(point, now) {
                 return action;
             }
+            if let Some(action) = self.secret_click(point) {
+                return action;
+            }
+            if let Some(action) = self.tasks_click(point, now) {
+                return action;
+            }
+            let pill = Rect::new(DESIGN_WIDTH / 2 - 96, file_work_top(self, now), 192, 38);
+            if pill.contains(point) && jobs::pill_shown(now) {
+                jobs::stop();
+                return DesktopAction::Redraw;
+            }
             if self.usb_confirm.is_some() {
                 return self.usb_confirm_click(point);
+            }
+            if self.clash.is_some() {
+                return self.clash_click(point);
             }
             if let Some(action) = self.backgrounds_click(point) {
                 return action;
@@ -2995,7 +3423,7 @@ impl DesktopState {
         }
         // Items on the desktop itself, where no window covers it.
         if self.overlay == Overlay::None
-            && point.y < 350
+            && point.y < DESK_BOTTOM
             && !(self.app != DesktopApp::None && window_base_rect(self.app).contains(point))
             && !self
                 .behind
@@ -3035,7 +3463,7 @@ impl DesktopState {
             }
         }
         if self.overlay == Overlay::None
-            && let Some(action) = self.photos_click(point)
+            && let Some(action) = self.photos_click(point).or_else(|| self.web_click(point))
         {
             return action;
         }
@@ -3103,10 +3531,8 @@ impl DesktopState {
                 self.files_delete_selected();
                 return DesktopAction::Redraw;
             }
-            for index in 0..self.files_entry_count {
-                if files_cell(parts.grid, index).contains(point) {
-                    return self.files_click_item(index);
-                }
+            if parts.grid.contains(point) {
+                return self.files_press(point);
             }
         }
         if self.app == DesktopApp::Notes && self.overlay == Overlay::None {
@@ -3125,74 +3551,23 @@ impl DesktopState {
                     self.name_input.clear();
                     return DesktopAction::Redraw;
                 }
-                let content_bottom = base.y + base.height - 14;
-                let list_top = content_y + 38;
-                let status_y = content_bottom - 4;
-                let row_height = ((status_y - 16) - list_top) / NOTES_MAX_ENTRIES as i32;
-                for index in 0..self.notes_entry_count {
-                    let bounds = Rect::new(
-                        content_x,
-                        list_top + index as i32 * row_height,
-                        content_right - content_x,
-                        row_height - 6,
-                    );
-                    let close = Rect::new(bounds.x + bounds.width - 30, bounds.y + 10, 20, 20);
-                    if close.contains(point) {
-                        let mut name: shell::Text<48> = shell::Text::new();
-                        let _ = name.push_str_checked(self.notes_entries[index].name_str());
+                if let Some((index, close)) = self.notes_item_at(point) {
+                    let name = self.notes_entries[index].name();
+                    if close {
                         self.notes_delete(name.as_str());
-                        return DesktopAction::Redraw;
-                    }
-                    if bounds.contains(point) {
-                        let mut name: shell::Text<48> = shell::Text::new();
-                        let _ = name.push_str_checked(self.notes_entries[index].name_str());
+                    } else {
                         self.notes_open(name.as_str());
-                        return DesktopAction::Redraw;
                     }
-                }
-            }
-        }
-        if self.app == DesktopApp::Trash && self.overlay == Overlay::None {
-            let base = window_base_rect(DesktopApp::Trash);
-            let content_x = base.x + 14;
-            let content_y = base.y + 36;
-            let content_right = base.x + base.width - 14;
-            if Rect::new(content_right - 90, content_y - 4, 90, 24).contains(point) {
-                self.trash_empty();
-                return DesktopAction::Redraw;
-            }
-            let content_bottom = base.y + base.height - 14;
-            let list_top = content_y + 30;
-            let status_y = content_bottom - 4;
-            let row_height = ((status_y - 16) - list_top) / TRASH_MAX_ENTRIES as i32;
-            for index in 0..self.trash_entry_count {
-                let bounds = Rect::new(
-                    content_x,
-                    list_top + index as i32 * row_height,
-                    content_right - content_x,
-                    row_height - 4,
-                );
-                let restore = Rect::new(bounds.x + bounds.width - 52, bounds.y, 24, 22);
-                let delete = Rect::new(bounds.x + bounds.width - 24, bounds.y, 24, 22);
-                if restore.contains(point) {
-                    self.trash_selected = index;
-                    self.trash_restore_selected();
-                    return DesktopAction::Redraw;
-                }
-                if delete.contains(point) {
-                    self.trash_selected = index;
-                    self.trash_delete_forever_selected();
-                    return DesktopAction::Redraw;
-                }
-                if bounds.contains(point) {
-                    self.trash_selected = index;
                     return DesktopAction::Redraw;
                 }
             }
         }
-        if DOCK_CLOCK.contains(point) && self.overlay == Overlay::None {
+        if self.app == DesktopApp::Trash && self.overlay == Overlay::None && self.trash_click(point)
+        {
+            return DesktopAction::Redraw;
+        }
+        if dock_clock().contains(point) && self.overlay == Overlay::None {
             self.set_overlay(Overlay::Quick);
-            self.focus_visible = true;
             return DesktopAction::Redraw;
         }
         if self.overlay != Overlay::None {
@@ -3213,6 +3588,9 @@ impl DesktopState {
                 self.set_overlay(Overlay::None);
                 self.activate_dock();
                 return DesktopAction::Redraw;
+            }
+            if let Some(action) = self.pinned_click(point) {
+                return action;
             }
         }
         if self.overlay == Overlay::Apps {
@@ -3259,7 +3637,21 @@ impl DesktopState {
                 return DesktopAction::Redraw;
             }
         }
-        DesktopAction::Idle
+        self.pinned_click(point).unwrap_or(DesktopAction::Idle)
+    }
+
+    /// A click on an app kept in the dock starts it.
+    fn pinned_click(&mut self, point: Point) -> Option<DesktopAction> {
+        let mut pinned = [0; crate::settings::DOCK_MAX];
+        let count = dock_pinned(&mut pinned);
+        let slot = (0..count).find(|&slot| dock_pinned_rect(slot).contains(point))?;
+        self.set_overlay(Overlay::None);
+        let now = crate::time::monotonic_nanoseconds();
+        let place = DOCK_BUTTONS.len() + slot;
+        self.dock_press_ns[place] = now;
+        self.dock_release_ns[place] = now.saturating_add(DOCK_HOLD_NS);
+        self.launch_entry(pinned[slot]);
+        Some(DesktopAction::Redraw)
     }
 
     /// The address the user sees (typed text or the loaded page's).
@@ -3389,7 +3781,11 @@ impl DesktopState {
                     self.show_linux_apps();
                 }
             }
-            crate::store::StoreTab::Discover => {
+            // Installing again brings an installed app to its newest version.
+            crate::store::StoreTab::Updated => {
+                store.install(index, now);
+            }
+            _ => {
                 if let Some(installed) = store.installed_index(&crate::store::CATALOG[index]) {
                     if store.launch(installed) {
                         self.show_linux_apps();
@@ -3401,13 +3797,66 @@ impl DesktopState {
         }
     }
 
+    /// What Linux says about apps: an install is over, or one was downloaded.
+    fn store_news(&mut self) -> bool {
+        let store = crate::store::get();
+        let mut news = false;
+        if let Some(offer) = store.take_ended() {
+            crate::notify::push(1, crate::store::NAME, offer.result_str());
+            news = true;
+        }
+        if self.screen != Screen::Desktop || self.permission.is_some() {
+            return news;
+        }
+        let Some(offer) = store.take_offer() else {
+            return news;
+        };
+        if offer.kind == 3 {
+            crate::notify::push(
+                1,
+                crate::store::NAME,
+                "That app's file is damaged. Download it again.",
+            );
+        } else if offer.kind == 1 && offer.file_str().ends_with(".flatpakref") {
+            // The file only names the app, so its size says nothing.
+            self.ask_permission(
+                permission::Asker::App(8),
+                format_args!("Install {}?", offer.name_str()),
+                format_args!(
+                    "It comes from Flathub and will run in Linux. The first app from there takes about 2 GB."
+                ),
+                permission::Allowed::Install(offer.number),
+            );
+        } else if offer.kind == 1 {
+            self.ask_permission(
+                permission::Asker::App(8),
+                format_args!("Install {}?", offer.name_str()),
+                format_args!(
+                    "{}, {} MB. It will run in Linux. Only install apps from places you trust.",
+                    offer.file_str(),
+                    offer.megabytes
+                ),
+                permission::Allowed::Install(offer.number),
+            );
+        } else {
+            let mut text: shell::Text<96> = shell::Text::new();
+            let _ = write!(
+                text,
+                "That app is for {}. Look for a .deb file.",
+                offer.name_str()
+            );
+            crate::notify::push(1, crate::store::NAME, text.as_str());
+        }
+        true
+    }
+
     /// A grid item was chosen: an installed app opens, a catalogue app
     /// shows its page.
     fn store_open(&mut self, index: usize) {
         let store = crate::store::get();
         match store.tab {
             crate::store::StoreTab::Installed => self.store_primary(index),
-            crate::store::StoreTab::Discover => store.detail = Some(index),
+            _ => store.detail = Some(index),
         }
     }
 
@@ -3434,19 +3883,32 @@ impl DesktopState {
             }
             return None;
         }
+        if store.command_open {
+            if !store_command_box(base).contains(point) {
+                store.set_command_open(false);
+            }
+            return Some(DesktopAction::Redraw);
+        }
         if store_search_rect(base).contains(point) {
             self.store_search_focus = true;
             self.osk_dismissed = false;
             return Some(DesktopAction::Redraw);
         }
         self.store_search_focus = false;
-        if store_toggle_rect(base).contains(point) {
-            let next = if store.tab == StoreTab::Installed {
-                StoreTab::Discover
-            } else {
-                StoreTab::Installed
-            };
-            store.switch_tab(next);
+        for (slot, tab) in StoreTab::SIDEBAR.into_iter().enumerate() {
+            if store_tab_rect(base, slot).contains(point) {
+                store.switch_tab(tab);
+                return Some(DesktopAction::Redraw);
+            }
+        }
+        if store_installed_rect(base).contains(point) {
+            store.switch_tab(StoreTab::Installed);
+            return Some(DesktopAction::Redraw);
+        }
+        if store_command_button(base).contains(point) {
+            store.set_command_open(true);
+            self.store_search_focus = true;
+            self.osk_dismissed = false;
             return Some(DesktopAction::Redraw);
         }
         for slot in 0..GRID_COLUMNS * GRID_ROWS {
@@ -3455,7 +3917,12 @@ impl DesktopState {
             let Some(index) = store.shown_index(position) else {
                 break;
             };
-            if store_cell_rect(base, column, row).contains(point) {
+            let cell = store_cell_rect(base, column, row);
+            if store_card_button(cell).contains(point) {
+                self.store_primary(index);
+                return Some(DesktopAction::Redraw);
+            }
+            if cell.contains(point) {
                 self.store_open(index);
                 return Some(DesktopAction::Redraw);
             }
@@ -3463,7 +3930,41 @@ impl DesktopState {
         None
     }
 
+    /// Runs the package-manager box's command in a new Linux terminal,
+    /// which stays open so its questions and output can be answered/read.
+    fn store_run_command(&mut self) {
+        let store = crate::store::get();
+        let command = store.command().trim();
+        if command.is_empty() {
+            return;
+        }
+        if !crate::svm::linux_agent_ready() {
+            crate::notify::push(
+                1,
+                crate::store::NAME,
+                "Linux is still starting. Try again in a moment.",
+            );
+            self.show_linux_apps();
+            return;
+        }
+        match linuxsh::terminal_running(command) {
+            Some(line) => {
+                crate::svm::linux_command(3, [0; 4], line.as_str().as_bytes());
+                store.set_command_open(false);
+                self.show_linux_apps();
+            }
+            None => crate::notify::push(
+                1,
+                crate::store::NAME,
+                "That command is too long here. Open the AerDeb Terminal and paste it there.",
+            ),
+        }
+    }
+
     fn open_browser(&mut self) {
+        if web_entry().is_some() && crate::svm::linux_agent_ready() {
+            return self.web_open();
+        }
         self.set_app(DesktopApp::Browser);
         self.set_overlay(Overlay::None);
         // Straight to the address bar; a page already open stays as it was,
@@ -3485,19 +3986,19 @@ impl DesktopState {
     fn open_linux_desktop(&mut self) {
         self.set_app(DesktopApp::Linux);
         if crate::svm::linux_windows().is_none_or(|windows| windows.count == 0) {
-            crate::svm::linux_command(
-                3,
-                [0; 4],
-                b"xterm -geometry 80x24 -fa 'DejaVu Sans Mono' -fs 10 -bg '#0d1117' -fg '#d7dee6'",
-            );
+            crate::svm::linux_command(3, [0; 4], b"aeros-terminal");
         }
     }
 
-    /// Enters seamless mode so Linux windows show as AerOS windows.
-    fn show_linux_apps(&mut self) {
+    /// A Linux app was started: its window comes to the front once it is there.
+    fn await_linux_app(&mut self) {
         self.set_overlay(Overlay::None);
-        self.set_app(DesktopApp::None);
         self.seamless.enabled = true;
+    }
+
+    fn show_linux_apps(&mut self) {
+        self.await_linux_app();
+        self.step_behind();
         self.seamless.minimized = [0; SEAM_SLOTS];
     }
 
@@ -3583,7 +4084,7 @@ impl DesktopState {
             self.files_unlocked.clear();
         }
         if decoy() && crate::settings::locked_folder(path.as_str()).is_some() {
-            self.files_entry_count = 0;
+            self.files_entries = Arc::default();
             self.files_overflow = false;
             self.files_selected = usize::MAX;
             self.files_mode = FilesMode::Browsing;
@@ -3593,7 +4094,7 @@ impl DesktopState {
         if let Some(end) = crate::settings::locked_folder(path.as_str())
             && self.files_unlocked.as_str() != &path.as_str()[..end]
         {
-            self.files_entry_count = 0;
+            self.files_entries = Arc::default();
             self.files_overflow = false;
             self.files_selected = usize::MAX;
             if self.files_mode != FilesMode::Unlocking {
@@ -3605,25 +4106,30 @@ impl DesktopState {
         if self.files_mode == FilesMode::Unlocking {
             self.files_mode = FilesMode::Browsing;
         }
-        let (mut count, overflow) = list_directory(path.as_str(), &mut self.files_entries);
+        let (mut rows, more) = list_directory(path.as_str(), MOST_ITEMS);
         let query = self.files_query;
         if !query.as_str().is_empty() {
-            let mut kept = 0;
-            for index in 0..count {
-                let row = self.files_entries[index];
-                if ascii_contains(row.name_str(), query.as_str()) {
-                    self.files_entries[kept] = row;
-                    kept += 1;
-                }
+            rows.retain(|row| contains_text(row.name_str(), query.as_str()));
+        }
+        folder::sort(&mut rows, self.files_sort);
+        // The same items stay selected; a reload may move them.
+        let selected = self
+            .files_entries
+            .get(self.files_selected)
+            .map(DirEntryRow::name);
+        for old in self.files_entries.iter().filter(|row| row.picked) {
+            if let Some(row) = rows.iter_mut().find(|row| row.name_str() == old.name_str()) {
+                row.picked = true;
             }
-            count = kept;
         }
-        self.files_entry_count = count;
-        self.files_overflow = overflow;
+        self.files_entries = Arc::new(rows);
+        self.files_overflow = more;
+        self.files_selected = selected
+            .and_then(|name| self.files_index_of(name.as_str()))
+            .unwrap_or(usize::MAX);
         self.files_remember();
-        if self.files_selected >= count {
-            self.files_selected = usize::MAX;
-        }
+        let (content, view) = self.files_extent();
+        self.files_scroll.keep(content, view);
     }
 
     fn files_set_status(&mut self, message: &str) {
@@ -3665,7 +4171,7 @@ impl DesktopState {
         let mut name: shell::Text<256> = shell::Text::new();
         let _ = name.push_str_checked(path);
         self.files_path = name;
-        self.files_selected = usize::MAX;
+        self.files_leave_items();
         self.files_status.clear();
         self.files_query.clear();
         self.files_searching = false;
@@ -3698,7 +4204,7 @@ impl DesktopState {
         self.files_query.clear();
         self.files_searching = false;
         self.files_path = joined;
-        self.files_selected = usize::MAX;
+        self.files_leave_items();
         self.files_status.clear();
         self.files_reload();
     }
@@ -3707,20 +4213,6 @@ impl DesktopState {
         if self.files_path.as_str() != "/" {
             self.files_navigate("..");
         }
-    }
-
-    fn files_delete_selected(&mut self) {
-        let Some(row) = self.files_entries.get(self.files_selected).copied() else {
-            self.files_set_status("no item selected");
-            return;
-        };
-        let target = self.files_child_path(row.name_str());
-        match move_to_trash(target.as_str(), row.name_str()) {
-            Ok(()) => self.files_set_status("moved to trash"),
-            Err(failure) => self.files_set_status(shell::vfs_error(failure)),
-        }
-        self.files_selected = usize::MAX;
-        self.files_reload();
     }
 
     /// Makes "New folder" (or "New file.txt") in the open folder, numbered
@@ -3747,13 +4239,12 @@ impl DesktopState {
             };
             match made {
                 Ok(()) => {
+                    let _recording = undo::record(undo::Act::Create);
+                    undo::made(target.as_str());
                     self.files_query.clear();
                     self.files_searching = false;
                     self.files_reload();
-                    if let Some(index) = (0..self.files_entry_count)
-                        .find(|&i| self.files_entries[i].name_str() == name.as_str())
-                    {
-                        self.files_selected = index;
+                    if self.files_select(name.as_str()) {
                         self.files_begin_rename();
                     }
                     self.files_status.clear();
@@ -3769,32 +4260,29 @@ impl DesktopState {
         self.files_set_status("too many new items here; rename some first");
     }
 
-    /// Takes a typed byte into the name being edited: a selected part before
+    /// Takes a typed letter into the name being edited: a selected part before
     /// the extension is replaced by it.
-    fn type_name_byte(&mut self, byte: u8, short: bool) -> bool {
-        if byte == b'/' || byte == b'\\' || !(byte.is_ascii_graphic() || byte == b' ') {
+    fn type_name_char(&mut self, letter: char, short: bool) -> bool {
+        let Some(letter) = name_letter(letter, short) else {
             return false;
-        }
+        };
         if self.name_select {
             self.name_select = false;
-            let byte = if short {
-                byte.to_ascii_uppercase()
-            } else {
-                byte
-            };
-            return self.name_replace_stem(Some(byte));
+            return self.name_replace_stem(Some(letter));
         }
-        self.push_name_byte(byte, short)
+        self.push_name_char(letter, short)
     }
 
-    /// Replaces the name's part before its extension with `byte` (or with
+    /// Replaces the name's part before its extension with `letter` (or with
     /// nothing), keeping the extension.
-    fn name_replace_stem(&mut self, byte: Option<u8>) -> bool {
+    fn name_replace_stem(&mut self, letter: Option<char>) -> bool {
         let mut rest: shell::Text<NAME_INPUT_MAX> = shell::Text::new();
         let _ = rest.push_str_checked(name_extension(self.name_input.as_str()));
         self.name_input.clear();
-        if let Some(byte) = byte {
-            let _ = self.name_input.push_byte(byte);
+        if let Some(letter) = letter {
+            let _ = self
+                .name_input
+                .push_str_checked(letter.encode_utf8(&mut [0; 4]));
         }
         self.name_tail = rest.as_str().len();
         self.name_input.push_str_checked(rest.as_str())
@@ -3848,24 +4336,19 @@ impl DesktopState {
         self.name_tail = text.len() - next;
     }
 
-    /// Adds a typed byte to the name; items placed straight in `/data` take
+    /// Adds a typed letter to the name; items placed straight in `/data` take
     /// only short capital names (`VfsError::PersistNameUnsupported`), so
     /// there it is capitalised as it is typed.
-    fn push_name_byte(&mut self, byte: u8, short: bool) -> bool {
-        if byte == b'/' || byte == b'\\' || !(byte.is_ascii_graphic() || byte == b' ') {
+    fn push_name_char(&mut self, letter: char, short: bool) -> bool {
+        let Some(letter) = name_letter(letter, short) else {
             return false;
-        }
-        let byte = if short {
-            byte.to_ascii_uppercase()
-        } else {
-            byte
         };
         let at = self.name_caret();
         let name = self.name_input;
         let text = name.as_str();
         let mut joined: shell::Text<NAME_INPUT_MAX> = shell::Text::new();
         let fits = joined.push_str_checked(&text[..at])
-            && joined.push_byte(byte)
+            && joined.push_str_checked(letter.encode_utf8(&mut [0; 4]))
             && joined.push_str_checked(&text[at..]);
         if fits {
             self.name_input = joined;
@@ -3883,12 +4366,16 @@ impl DesktopState {
     }
 
     fn notes_reload(&mut self) {
-        let (count, overflow) = list_directory(notes_directory(), &mut self.notes_entries);
-        self.notes_entry_count = count;
-        self.notes_overflow = overflow;
-        if self.notes_selected >= count {
+        let (mut rows, more) = list_directory(notes_directory(), MOST_ITEMS);
+        rows.retain(|row| !row.is_dir);
+        folder::sort(&mut rows, SortBy::Newest);
+        self.notes_entries = Arc::new(rows);
+        self.notes_overflow = more;
+        if self.notes_selected >= self.notes_entries.len() {
             self.notes_selected = usize::MAX;
         }
+        let (content, view) = self.notes_extent();
+        self.notes_scroll.keep(content, view);
     }
 
     fn notes_set_status(&mut self, message: &str) {
@@ -4000,6 +4487,7 @@ impl DesktopState {
 
     fn notes_delete(&mut self, name: &str) {
         let path = self.notes_path_for(name);
+        let _recording = undo::record(undo::Act::Delete);
         match move_to_trash(path.as_str(), name) {
             Ok(()) => self.notes_set_status("note moved to trash"),
             Err(failure) => self.notes_set_status(shell::vfs_error(failure)),
@@ -4014,103 +4502,6 @@ impl DesktopState {
         let mut buffer = [0u8; 4];
         self.notes_content
             .push_str_checked(ch.encode_utf8(&mut buffer))
-    }
-
-    fn open_trash(&mut self) {
-        self.set_overlay(Overlay::None);
-        self.set_app(DesktopApp::Trash);
-        self.trash_reload();
-    }
-
-    fn trash_reload(&mut self) {
-        let (count, overflow) = list_directory(trash_directory(), &mut self.trash_entries);
-        self.trash_entry_count = count;
-        self.trash_overflow = overflow;
-        TRASH_STATE.store(
-            if count > 0 || overflow { 2 } else { 1 },
-            core::sync::atomic::Ordering::Relaxed,
-        );
-        if self.trash_selected >= count {
-            self.trash_selected = usize::MAX;
-        }
-    }
-
-    fn trash_set_status(&mut self, message: &str) {
-        self.trash_status.clear();
-        let _ = self.trash_status.push_str_checked(message);
-    }
-
-    fn trash_path_for(&self, name: &str) -> shell::Text<256> {
-        let mut joined: shell::Text<256> = shell::Text::new();
-        let _ = shell::normalize_path(trash_directory(), name, &mut joined);
-        joined
-    }
-
-    fn trash_restore_selected(&mut self) {
-        let Some(row) = self.trash_entries.get(self.trash_selected).copied() else {
-            self.trash_set_status("no item selected");
-            return;
-        };
-        let source = self.trash_path_for(row.name_str());
-        // Back to the folder it was deleted from, under its old name, when
-        // that folder is still there.
-        let origin = trash_origin(row.name_str());
-        let (mut directory, mut name) = (home_directory(), row.name_str());
-        if let Some(origin) = origin.as_ref()
-            && let Some(slash) = origin.as_str().rfind('/')
-        {
-            let parent = if slash == 0 {
-                "/"
-            } else {
-                &origin.as_str()[..slash]
-            };
-            if vfs::metadata(parent).is_ok() {
-                directory = parent;
-                name = &origin.as_str()[slash + 1..];
-            }
-        }
-        match move_unique(source.as_str(), directory, name) {
-            Ok(_) => {
-                set_trash_origin(row.name_str(), None);
-                self.trash_status.clear();
-                let _ = write!(self.trash_status, "restored to {directory}");
-            }
-            Err(failure) => self.trash_set_status(shell::vfs_error(failure)),
-        }
-        self.trash_selected = usize::MAX;
-        self.trash_reload();
-    }
-
-    fn trash_delete_forever_selected(&mut self) {
-        let Some(row) = self.trash_entries.get(self.trash_selected).copied() else {
-            self.trash_set_status("no item selected");
-            return;
-        };
-        let target = self.trash_path_for(row.name_str());
-        match vfs::remove(target.as_str(), row.is_dir) {
-            Ok(()) => {
-                set_trash_origin(row.name_str(), None);
-                self.trash_set_status("deleted forever");
-            }
-            Err(failure) => self.trash_set_status(shell::vfs_error(failure)),
-        }
-        self.trash_selected = usize::MAX;
-        self.trash_reload();
-    }
-
-    fn trash_empty(&mut self) {
-        for index in 0..self.trash_entry_count {
-            let row = self.trash_entries[index];
-            let target = self.trash_path_for(row.name_str());
-            let _ = vfs::remove(target.as_str(), row.is_dir);
-        }
-        let mut probe = [DirEntryRow::EMPTY; 1];
-        if list_directory(trash_directory(), &mut probe) == (0, false) {
-            let _ = vfs::remove(trash_origins_path().as_str(), false);
-        }
-        self.trash_set_status("trash emptied");
-        self.trash_selected = usize::MAX;
-        self.trash_reload();
     }
 
     fn browser_host_str(&self) -> &str {
@@ -4475,6 +4866,7 @@ impl DesktopState {
                 .is_some_and(|duress| duress.verify(&self.login_input[..self.login_len]));
         if matches_password || matches_duress {
             DECOY.store(!matches_password, Ordering::Relaxed);
+            undo::forget();
             crate::auth::open_session();
         }
         // An account saved with fewer rounds than today's is re-derived with
@@ -4598,21 +4990,11 @@ impl DesktopState {
                 ClipField::Name => {
                     let short =
                         self.app == DesktopApp::Files && short_names_only(self.files_path.as_str());
-                    character.is_ascii() && self.type_name_byte(character as u8, short)
+                    self.type_name_char(character, short)
                 }
                 ClipField::Terminal => self.push_terminal_input_char(character),
                 ClipField::Url => character.is_ascii() && self.push_url_byte(character as u8),
-                ClipField::Search => {
-                    let fits = self.search_len < search::SEARCH_MAX
-                        && character.is_ascii()
-                        && !character.is_ascii_control();
-                    if fits {
-                        self.search_input[self.search_len] = character as u8;
-                        self.search_len += 1;
-                        self.search_focus = 0;
-                    }
-                    fits
-                }
+                ClipField::Search => self.push_search_char(character),
             };
         }
         changed
@@ -4676,6 +5058,50 @@ impl DesktopState {
             DesktopKey::End => self.terminal_back = 0,
             _ => {}
         }
+    }
+
+    fn terminal_clear(&mut self) {
+        self.terminal_lines = [[0; SHELL_LINE_MAX]; SHELL_HISTORY_LINES];
+        self.terminal_line_lens = [0; SHELL_HISTORY_LINES];
+        self.terminal_line_count = 0;
+        self.terminal_scroll = 0;
+        TERMINAL_OLDER.lock().count = 0;
+    }
+
+    /// Ctrl and a letter while a line is typed, as in other terminals: A and E
+    /// go to its ends, U and K clear up to them, W takes the word before the
+    /// caret, L clears the screen.
+    fn terminal_line_key(&mut self, letter: char) -> bool {
+        let at = self.terminal_caret();
+        let end = self.terminal_input_len;
+        let (from, to) = match letter.to_ascii_lowercase() {
+            'a' | 'e' => {
+                let start = letter.eq_ignore_ascii_case(&'a');
+                self.terminal_back = if start { end } else { 0 };
+                return true;
+            }
+            'l' => {
+                self.terminal_clear();
+                return true;
+            }
+            'u' => (0, at),
+            'k' => (at, end),
+            'w' => {
+                let before = self
+                    .terminal_input
+                    .get(..at)
+                    .unwrap_or(&[])
+                    .trim_ascii_end();
+                let space = before.iter().rposition(|byte| *byte == b' ');
+                (space.map_or(0, |space| space + 1), at)
+            }
+            _ => return false,
+        };
+        self.terminal_input.copy_within(to..end, from);
+        self.terminal_input_len = end - (to - from);
+        self.terminal_input[self.terminal_input_len..end].fill(0);
+        self.terminal_back = end - to;
+        true
     }
 
     fn terminal_input_str(&self) -> &str {
@@ -5089,19 +5515,10 @@ enum DesktopKey {
     Up,
     Down,
     Apps,
-    Quick,
     Power,
-    Notifications,
     Search,
-    Menu,
     BrightnessUp,
     BrightnessDown,
-    Terminal,
-    Browser,
-    Settings,
-    Linux,
-    Seamless,
-    Store,
     Backspace,
     VolumeUp,
     VolumeDown,
@@ -5193,50 +5610,24 @@ impl KeyDecoder {
                 _ => None,
             };
         }
-        if self.text_mode {
-            return match code {
-                0x01 => Some(DesktopKey::Escape),
-                0x0f => Some(DesktopKey::Tab),
-                0x1c => Some(DesktopKey::Activate),
-                0x0e => Some(DesktopKey::Backspace),
-                _ => match crate::keymap::translate(code, self.shift, self.caps) {
-                    crate::keymap::Outcome::One(ch) => Some(DesktopKey::Character(ch)),
-                    // An accent that did not combine: the mark itself has
-                    // nowhere to go through this single-key interface, so
-                    // (as with the old ASCII-only path) only the character
-                    // typed after it comes through.
-                    crate::keymap::Outcome::Two(_, second) => Some(DesktopKey::Character(second)),
-                    crate::keymap::Outcome::Nothing => None,
-                },
-            };
-        }
         match code {
             0x01 => Some(DesktopKey::Escape),
-            0x0e => Some(DesktopKey::Backspace),
-            0x3c => Some(DesktopKey::Rename),
             0x0f => Some(DesktopKey::Tab),
-            0x1c | 0x39 => Some(DesktopKey::Activate),
-            0x1e => Some(DesktopKey::Apps),
-            0x10 => Some(DesktopKey::Quick),
-            0x19 => Some(DesktopKey::Power),
-            0x31 => Some(DesktopKey::Notifications),
-            // D: Do not disturb, while the notification stack is open.
-            0x20 => Some(DesktopKey::Character('d')),
-            0x21 => Some(DesktopKey::Menu),
-            0x3f => Some(DesktopKey::BrightnessDown),
-            0x40 => Some(DesktopKey::BrightnessUp),
-            0x14 => Some(DesktopKey::Terminal),
-            0x30 => Some(DesktopKey::Browser),
-            0x1f => Some(DesktopKey::Settings),
-            0x26 => Some(DesktopKey::Linux),
-            0x25 => Some(DesktopKey::Seamless),
-            0x22 => Some(DesktopKey::Store),
-            0x0d => Some(DesktopKey::VolumeUp),
-            0x0c => Some(DesktopKey::VolumeDown),
-            0x32 => Some(DesktopKey::PlayPause),
-            0x34 => Some(DesktopKey::NextTrack),
-            0x33 => Some(DesktopKey::PrevTrack),
-            _ => None,
+            0x1c => Some(DesktopKey::Activate),
+            0x0e => Some(DesktopKey::Backspace),
+            0x39 if !self.text_mode => Some(DesktopKey::Activate),
+            0x3c if !self.text_mode => Some(DesktopKey::Rename),
+            0x3f if !self.text_mode => Some(DesktopKey::BrightnessDown),
+            0x40 if !self.text_mode => Some(DesktopKey::BrightnessUp),
+            _ => match crate::keymap::translate(code, self.shift, self.caps) {
+                crate::keymap::Outcome::One(ch) => Some(DesktopKey::Character(ch)),
+                // An accent that did not combine: the mark itself has
+                // nowhere to go through this single-key interface, so
+                // (as with the old ASCII-only path) only the character
+                // typed after it comes through.
+                crate::keymap::Outcome::Two(_, second) => Some(DesktopKey::Character(second)),
+                crate::keymap::Outcome::Nothing => None,
+            },
         }
     }
 }
@@ -5249,12 +5640,16 @@ struct Layout {
 
 impl Layout {
     fn new(frame: &FrameBuffer) -> Self {
-        let width_scale = frame.width().saturating_mul(1_000) / DESIGN_WIDTH as usize;
-        let height_scale = frame.height().saturating_mul(1_000) / DESIGN_HEIGHT as usize;
+        Self::with_scale(frame, Self::full_scale(frame.width(), frame.height()))
+    }
+
+    /// The scale at which the whole desktop fills a screen this large.
+    fn full_scale(width: usize, height: usize) -> Scale {
+        let width_scale = width.saturating_mul(1_000) / DESIGN_WIDTH as usize;
+        let height_scale = height.saturating_mul(1_000) / DESIGN_HEIGHT as usize;
         // Up to 4x: a 14-inch 2880x1800 panel needs about 3.8x to fill.
         let milli = width_scale.min(height_scale).clamp(500, 4_000) as u16;
-        let scale = Scale::from_milli(milli).unwrap_or(Scale::ONE);
-        Self::with_scale(frame, scale)
+        Scale::from_milli(milli).unwrap_or(Scale::ONE)
     }
 
     fn with_scale(frame: &FrameBuffer, scale: Scale) -> Self {
@@ -5365,11 +5760,12 @@ pub fn render_self_test(real_frame: &mut FrameBuffer, fonts: &FontCatalog) -> De
                 ..info
             })
         }
+        .tracked()
     } else {
         unsafe { FrameBuffer::new(info) }
     };
     let frame = &mut staging;
-    draw_wallpaper(frame, None);
+    draw_wallpaper(frame);
     let layout = Layout::with_scale(frame, Scale::ONE);
     let state = DesktopState::new();
     let now = crate::time::monotonic_nanoseconds();
@@ -5386,7 +5782,7 @@ pub fn render_self_test(real_frame: &mut FrameBuffer, fonts: &FontCatalog) -> De
         panels::draw_quick(&mut painter, layout, ui_font, &state, now)
     };
     let window = {
-        let mut window_state = state;
+        let mut window_state = state.clone();
         window_state.app = DesktopApp::Settings;
         let mut painter = Painter::new(frame);
         let settings = draw_window(
@@ -5422,7 +5818,7 @@ pub fn render_self_test(real_frame: &mut FrameBuffer, fonts: &FontCatalog) -> De
     };
     let session = {
         let mut painter = Painter::new(frame);
-        let mut screen_state = state;
+        let mut screen_state = state.clone();
         screen_state.screen = Screen::Language;
         let language = draw_setup(&mut painter, layout, ui_font, &screen_state);
         screen_state.screen = Screen::Keyboard;
@@ -5512,6 +5908,75 @@ pub fn render_self_test(real_frame: &mut FrameBuffer, fonts: &FontCatalog) -> De
     }
 }
 
+/// The user's own background is kept whole.
+#[cfg(feature = "boot-test")]
+pub fn wallpaper_self_test() -> bool {
+    wallpaper::self_test()
+}
+
+/// The password card's rules, on a desktop of its own that saves nothing.
+#[cfg(feature = "boot-test")]
+pub fn secret_self_test() -> bool {
+    secret::self_test(&mut DesktopState::new())
+}
+
+/// Logs what memory is used for, 1, 3 and 10 minutes after the start.
+fn note_memory() {
+    static NOTED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let relaxed = core::sync::atomic::Ordering::Relaxed;
+    let count = NOTED.load(relaxed);
+    let Some(minutes) = [1u64, 3, 10].get(count) else {
+        return;
+    };
+    if crate::time::monotonic_nanoseconds() < minutes * 60_000_000_000 {
+        return;
+    }
+    NOTED.store(count + 1, relaxed);
+    let (total, used) = crate::sysmon::memory();
+    let (pool, pool_used) = crate::memory::pool_pages();
+    let heap = crate::heap::HEAP.stats();
+    #[cfg(feature = "linux-drivers")]
+    let drivers = crate::linux::driver_bytes();
+    #[cfg(not(feature = "linux-drivers"))]
+    let drivers = 0u64;
+    let line = format_args!(
+        "AEROS_MEMORY_USE minutes={minutes} total_mib={} used_mib={} linux_mib={} programs_mib={}/{} heap_mib={}/{} drivers_mib={}",
+        total >> 20,
+        used >> 20,
+        crate::svm::linux_memory_bytes() >> 20,
+        pool_used >> 8,
+        pool >> 8,
+        heap.total_bytes.saturating_sub(heap.free_bytes) >> 20,
+        heap.total_bytes >> 20,
+        drivers >> 20,
+    );
+    serial::format(format_args!("{line}\n"));
+    #[cfg(feature = "linux-drivers")]
+    crate::linux::log_line(line);
+    let mut list = alloc::string::String::new();
+    let _ = write!(
+        list,
+        "AEROS_MEMORY_HOLDERS start_mib={}",
+        crate::memory::TAKEN_AT_START.load(relaxed) >> 8
+    );
+    let places = [
+        ("", crate::memory::biggest_holders()),
+        (" taken:", crate::memory::biggest_takers()),
+    ];
+    for (title, places) in places {
+        let _ = list.write_str(title);
+        for (file, line, bytes) in places {
+            if bytes >= 1 << 20 {
+                let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                let _ = write!(list, " {name}:{line}={}", bytes >> 20);
+            }
+        }
+    }
+    serial::format(format_args!("{}\n", list.as_str()));
+    #[cfg(feature = "linux-drivers")]
+    crate::linux::log_line(format_args!("{}", list.as_str()));
+}
+
 pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::SystemInfo<'_>) -> ! {
     let mut state = DesktopState::new();
     // The boot self-test quarantines a test file; only later events are news.
@@ -5530,6 +5995,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         // Boot splash first; setup then fades in from dark once it ends.
         let started = crate::time::monotonic_nanoseconds().max(1);
         BOOT_SPLASH_START_NS.store(started, Ordering::Relaxed);
+        crate::framebuffer::hold_full_brightness(true);
         crate::audio::play_effect(crate::sfx::Effect::Boot);
         state.screen_transition_at_ns = started + BOOT_SPLASH_NS;
         state.motion_until_ns = started + BOOT_SPLASH_NS + SCREEN_TRANSITION_NS + 100_000_000;
@@ -5573,6 +6039,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
     let mut idle_ticks: u32 = 0;
     let mut settle_repaints: u32 = 12;
     let mut motion_animating = false;
+    let mut dock_label = None;
     let mut aero_frame_ns = 0u64;
     let mut last_ambient_ns = 0u64;
     let mut last_pointer_event_ns = 0u64;
@@ -5582,7 +6049,11 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
     let mut linux_screen_hash = 0u64;
     let mut linux_last_paint_ns = 0u64;
     let mut seam_frames = SeamFrames::default();
+    let mut linux_whole = false;
+    let mut linux_told_hz = false;
     let mut guest_ptr = GuestPointer::new();
+    let mut guest_keys = guestinput::Keys::new();
+    let mut guest_front = 0;
     let mut seam_generation_seen = 0u32;
     let mut last_web_paint_ns = 0u64;
     // Clipboard shortcuts: modifier state, the guest's clipboard sequence we
@@ -5610,13 +6081,21 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
     let mut logged_at_ns = 0u64;
     let (mut frames_since_log, mut worst_since_log_ns) = (0u32, 0u64);
     let mut screen_time_last_ns = crate::time::monotonic_nanoseconds();
+    let (mut redraw_done, mut secret_drawn) = (false, false);
+    let mut interrupts_missed = false;
     loop {
         let mut redraw = false;
         let splash_active = boot_splash(crate::time::monotonic_nanoseconds()).is_some();
+        if splash_active && state.screen == Screen::Lock {
+            crate::brain::standby();
+        }
         // A splash held for Linux ends later than planned: the next screen's
         // fade-in starts now.
         if splash_was_active && !splash_active {
+            // The screen is dark at this moment: back to the saved brightness.
+            crate::framebuffer::hold_full_brightness(false);
             let now = crate::time::monotonic_nanoseconds();
+            last_input_ns = now;
             state.screen_transition_at_ns = now;
             state.motion_until_ns = state
                 .motion_until_ns
@@ -5624,19 +6103,25 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             redraw = true;
         }
         splash_was_active = splash_active;
-        // While the splash waits for Linux its bar keeps moving.
-        if splash_active && linux_starting() {
-            let now = crate::time::monotonic_nanoseconds();
-            state.motion_until_ns = state.motion_until_ns.max(now + 200_000_000);
-        }
-        // Programs get a share of the kernel for what the last frame took.
+        // Programs get a share of the kernel for what the last frame took,
+        // less what they had of it while the frame waited for the screen.
         let turn_ns = crate::time::monotonic_nanoseconds().saturating_sub(turn_started_ns);
-        crate::scheduler::share_kernel(
-            (turn_ns / 2).clamp(SHARE_MIN_NS, SHARE_MAX_NS),
-            SHARE_QUIET_NS,
-        );
+        // While something moves the desktop never idles, so nothing else would
+        // switch interrupts back on: the mouse and the keyboard need them.
+        if !arch::interrupts_enabled() {
+            if !core::mem::replace(&mut interrupts_missed, true) {
+                serial::line("AEROS_DESKTOP_INTERRUPTS left off in a pass");
+            }
+            arch::enable_interrupts();
+        }
+        let owed = (turn_ns / 2).saturating_sub(crate::scheduler::take_lent());
+        crate::scheduler::share_kernel(owed.clamp(SHARE_MIN_NS, SHARE_MAX_NS), SHARE_QUIET_NS);
         turn_started_ns = crate::time::monotonic_nanoseconds();
+        #[cfg(feature = "serial-stamps")]
+        crate::serial::print_samples();
         crate::acpi_events::poll();
+        crate::memory::tend_pool(false);
+        note_memory();
         if crate::acpi_events::take_power_button()
             && state.power_action == shellui::PowerAction::None
         {
@@ -5649,6 +6134,11 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 shellui::PowerAction::Restart => {
                     serial::line("AEROS_REBOOT_REQUESTED source=power-menu authorized=true");
                     arch::reboot();
+                }
+                shellui::PowerAction::Respring => {
+                    serial::line("AEROS_RESPRING");
+                    state.respring();
+                    redraw = true;
                 }
                 _ => {
                     let power = crate::power::current();
@@ -5683,13 +6173,18 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             && crate::time::monotonic_nanoseconds() >= state.screenshot_at_ns
         {
             state.screenshot_at_ns = 0;
-            save_screenshot(frame);
+            save_screenshot(frame, state.screenshot_part.take());
         }
         if state.aero_look_at_ns != 0 {
             state.aero_look(frame);
             redraw = true;
         }
-        while let Some(scancode) = keyboard::pop_scancode() {
+        while let Some(scancode) = keyboard::pop_scancode_in_turn() {
+            // M on the boot screen silences the chime (and is not typed).
+            if splash_active && scancode == 0x32 && crate::sfx::stop_boot_chime() {
+                serial::line("AEROS_BOOT_CHIME muted");
+                continue;
+            }
             // Keys typed ahead of the boot splash still count on the lock and
             // sign-in screens (a password typed as soon as the machine starts).
             if splash_active && !matches!(state.screen, Screen::Lock | Screen::Login) {
@@ -5701,14 +6196,24 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 state.touch_mode = false;
                 redraw = true;
             }
+            let input_before_ns = last_input_ns;
             last_input_ns = crate::time::monotonic_nanoseconds();
             let was_extended = ext_pending;
             ext_pending = scancode == 0xe0;
             let code = scancode & 0x7f;
             let released = scancode & 0x80 != 0;
+            // Linux learns of a key's release also when AerOS took over since
+            // (Alt+Tab, Super+Space), or it would keep the key held down.
+            // Shift stays down in it while it is locked.
+            let to_linux = &mut crate::svm::linux_feed_scancode;
+            let locked = matches!(code, 0x2a | 0x36) && SHIFT_LOCK.load(Ordering::Relaxed);
+            if released && scancode != 0xe0 && !locked {
+                guest_keys.release(code, was_extended, to_linux);
+            }
             if scancode != 0xe0 {
                 if code == 0x1d {
                     ctrl_down = !released;
+                    CTRL_HELD.store(ctrl_down, Ordering::Relaxed);
                 }
                 if was_extended && (code == 0x5b || code == 0x5c) {
                     meta_down = !released;
@@ -5727,13 +6232,31 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                             redraw = true;
                         }
                     }
-                    0x2a | 0x36 => shift_held = !released,
+                    0x2a | 0x36 => {
+                        shift_held = !released;
+                        SHIFT_HELD.store(shift_held, Ordering::Relaxed);
+                    }
                     _ => {}
                 }
+            }
+            if state.idle.dark() {
+                // The key that wakes the screen does nothing else; one that
+                // is let go, or for the volume, doesn't wake it.
+                if !released && scancode != 0xe0 && !idle::is_media_key(was_extended, code) {
+                    continue;
+                }
+                last_input_ns = input_before_ns;
             }
             if state.screen == Screen::Desktop && !released && scancode != 0xe0 {
                 if !was_extended && code == 0x0f && alt_down {
                     redraw |= state.switcher_step(shift_held);
+                    continue;
+                }
+                // Ctrl+Shift+Esc, where people look for the task manager.
+                if !was_extended && code == 0x01 && ctrl_down && shift_held {
+                    let now = crate::time::monotonic_nanoseconds();
+                    state.open_tasks(now);
+                    redraw = true;
                     continue;
                 }
                 // Alt+F4 closes the window in front, as on other systems.
@@ -5755,7 +6278,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             }
             // Print Screen: save a picture of the screen to /home/Pictures.
             if was_extended && code == 0x37 && !released && state.screen == Screen::Desktop {
-                save_screenshot(frame);
+                save_screenshot(frame, None);
                 continue;
             }
             if state.screen == Screen::Desktop
@@ -5773,6 +6296,17 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 && meta_down
                 && !released
                 && was_extended
+                && matches!(code, 0x48 | 0x4b | 0x4d | 0x50)
+                && state.linux_window_key(Layout::new(frame), code)
+            {
+                meta_used = true;
+                redraw = true;
+                continue;
+            }
+            if state.screen == Screen::Desktop
+                && meta_down
+                && !released
+                && was_extended
                 && matches!(code, 0x48 | 0x50)
                 && state.app != DesktopApp::None
             {
@@ -5781,6 +6315,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                     state.toggle_maximize();
                 } else {
                     state.set_app(DesktopApp::None);
+                    state.promote_behind();
                 }
                 redraw = true;
                 continue;
@@ -5794,6 +6329,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 && scancode != 0xe0
                 && !guest_has_keyboard(&state)
                 && state.app != DesktopApp::Terminal
+                && !state.card_open()
             {
                 if matches!(code, 0x11 | 0x10) && state.app != DesktopApp::None {
                     state.app_close();
@@ -5926,14 +6462,9 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             }
             // With the Linux window up, the keyboard belongs to the guest:
             // every scancode byte goes to its emulated PS/2 controller
-            // untouched, except F10, which is the way back to AerOS.
-            if state.screen == Screen::Desktop
-                && !state.aero_open
-                && state.permission.is_none()
-                && crate::svm::linux_ready()
-                && (state.app == DesktopApp::Linux
-                    || (state.seamless.enabled && state.seamless.focus != 0))
-            {
+            // untouched, except F10, which is the way back to AerOS. Not
+            // while an AerOS panel or window is in front of it.
+            if guest_has_keyboard(&state) {
                 if scancode == 0x43 && state.app == DesktopApp::Linux {
                     // F9: 1:1 / fit-to-window.
                     LINUX_ZOOM.fetch_xor(true, core::sync::atomic::Ordering::Relaxed);
@@ -5946,19 +6477,25 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                     }
                     redraw = true;
                 } else {
-                    crate::svm::linux_feed_scancode(scancode);
+                    guest_keys.press(scancode, was_extended, to_linux);
                 }
                 continue;
             }
-            // Seamless mode with no guest window focused: k leaves it.
-            if state.seamless.enabled
+            // Ctrl+A on the desktop picks every item on it.
+            if ctrl_down
+                && !was_extended
+                && !released
+                && code == 0x1e
                 && state.screen == Screen::Desktop
+                && matches!(state.app, DesktopApp::None | DesktopApp::Files)
                 && state.overlay == Overlay::None
-                && state.app == DesktopApp::None
-                && icons::get().renaming.is_none()
-                && scancode == 0x25
+                && !state.text_input_active()
             {
-                state.seamless.enabled = false;
+                if state.app == DesktopApp::Files {
+                    state.files_pick_all();
+                } else {
+                    state.desk_select_all();
+                }
                 redraw = true;
                 continue;
             }
@@ -6008,15 +6545,49 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 && !released
                 && matches!(code, 0x2d..=0x2f)
                 && state.screen == Screen::Desktop
-                && state.app == DesktopApp::Files
+                && matches!(state.app, DesktopApp::Files | DesktopApp::None)
                 && state.overlay == Overlay::None
                 && state.files_mode == FilesMode::Browsing
+                && !state.card_open()
+                && !state.search_open
+                && icons::get().renaming.is_none()
             {
-                match code {
-                    0x2e => state.files_copy_selected(false),
-                    0x2d => state.files_copy_selected(true),
-                    _ => state.files_paste(),
+                match (code, state.app) {
+                    (0x2f, DesktopApp::Files) => state.files_paste(),
+                    (0x2f, _) => state.desk_paste(),
+                    (_, DesktopApp::Files) => state.files_copy_selected(code == 0x2d),
+                    _ => state.desk_copy(code == 0x2d),
                 }
+                redraw = true;
+                continue;
+            }
+            // Files and the desktop: Ctrl+Z takes the last file work back,
+            // Ctrl+Shift+Z or Ctrl+Y does it again.
+            if ctrl_down
+                && !was_extended
+                && !released
+                && state.screen == Screen::Desktop
+                && matches!(state.app, DesktopApp::Files | DesktopApp::None)
+                && state.overlay == Overlay::None
+                && state.files_mode == FilesMode::Browsing
+                && !state.card_open()
+                && !state.ctx_open
+                && icons::get().renaming.is_none()
+                && matches!(code, 0x11 | 0x15 | 0x2c)
+                && let Some(letter @ (b'z' | b'y')) = crate::keymap::ascii(code, false, false)
+            {
+                state.files_undo(shift_held || letter == b'y');
+                redraw = true;
+                continue;
+            }
+            // Page Up / Page Down turn a page in the lists.
+            if was_extended
+                && !released
+                && (code == 0x49 || code == 0x51)
+                && state.screen == Screen::Desktop
+                && state.overlay == Overlay::None
+                && state.list_wheel(if code == 0x49 { -4 } else { 4 })
+            {
                 redraw = true;
                 continue;
             }
@@ -6027,6 +6598,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 && (code == 0x49 || code == 0x51)
                 && state.screen == Screen::Desktop
                 && state.app == DesktopApp::Terminal
+                && !state.card_open()
             {
                 let _ = decoder.feed(scancode);
                 if shell.job_mode().is_some_and(|(canonical, _)| !canonical) {
@@ -6045,6 +6617,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 && code == 0x2e
                 && state.screen == Screen::Desktop
                 && state.app == DesktopApp::Terminal
+                && !state.card_open()
                 && linuxsh::interrupt(&mut state)
             {
                 redraw = true;
@@ -6057,6 +6630,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 && (code == 0x2e || code == 0x20 || code == 0x2c)
                 && state.screen == Screen::Desktop
                 && state.app == DesktopApp::Terminal
+                && !state.card_open()
                 && shell.job_running()
             {
                 let tty = shell.job_mode().is_some();
@@ -6084,6 +6658,10 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                     }
                     shell.job_end_input();
                 }
+                redraw = true;
+                continue;
+            }
+            if ctrl_down && !was_extended && !released && state.web_shortcut(code) {
                 redraw = true;
                 continue;
             }
@@ -6123,7 +6701,11 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 }
                 continue;
             }
-            decoder.set_text_mode(state.text_input_active() || state.screen == Screen::Lock);
+            decoder.set_text_mode(
+                state.text_input_active()
+                    || state.screen == Screen::Lock
+                    || state.type_ahead.active(last_input_ns),
+            );
             let fed = decoder.feed(scancode);
             if state.caps_lock != decoder.caps {
                 state.caps_lock = decoder.caps;
@@ -6133,8 +6715,29 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             let Some(key) = fed else {
                 continue;
             };
+            // With Ctrl, Alt or Super a letter is a shortcut, not typing; a
+            // program in the terminal that takes every key gets Ctrl's own.
+            if (ctrl_down || alt_down || meta_down)
+                && let DesktopKey::Character(ch) = key
+            {
+                if ctrl_down
+                    && ch.is_ascii_alphabetic()
+                    && state.screen == Screen::Desktop
+                    && state.app == DesktopApp::Terminal
+                    && !state.card_open()
+                {
+                    if shell.job_mode().is_some_and(|(canonical, _)| !canonical) {
+                        let _ = shell.job_send(&[ch as u8 & 0x1f]);
+                        redraw = true;
+                    } else {
+                        redraw |= state.terminal_line_key(ch);
+                    }
+                }
+                continue;
+            }
             if state.screen == Screen::Desktop
                 && state.app == DesktopApp::Terminal
+                && !state.card_open()
                 && matches!(
                     key,
                     DesktopKey::Character(_)
@@ -6310,11 +6913,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                                 }
                             }
                             shell::Control::Clear => {
-                                state.terminal_lines = [[0; SHELL_LINE_MAX]; SHELL_HISTORY_LINES];
-                                state.terminal_line_lens = [0; SHELL_HISTORY_LINES];
-                                state.terminal_line_count = 0;
-                                state.terminal_scroll = 0;
-                                TERMINAL_OLDER.lock().count = 0;
+                                state.terminal_clear();
                             }
                             shell::Control::None
                             | shell::Control::NeedsPassword
@@ -6423,15 +7022,25 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         crate::virtio_input::poll();
         {
             let pass_start = lag::now();
-            lag::report(state.seamless.enabled && crate::svm::linux_ready());
+            lag::report(
+                state.overlay == Overlay::Apps
+                    || (state.seamless.enabled && crate::svm::linux_ready()),
+            );
             if last_pass_ns != 0 {
                 lag::note(lag::PASS, pass_start.saturating_sub(last_pass_ns));
             }
             last_pass_ns = pass_start;
         }
-        let pointer = crate::mouse::state();
+        let mut pointer = crate::mouse::next_state();
+        let button_down = state.idle.wake_press(&mut pointer);
         let now_pointer_ns = crate::time::monotonic_nanoseconds();
         let pointer_moved = pointer.generation != pointer_generation;
+        let at = Point::new(pointer.x, pointer.y);
+        if state.snip_pointer(at, pointer.left, now_pointer_ns) {
+            redraw |= pointer_moved || pointer.left || state.snip.is_none();
+            pointer.left = false;
+            pointer.right = false;
+        }
         let packets = pointer.generation.saturating_sub(pointer_generation);
         pointer_generation = pointer.generation;
         {
@@ -6472,14 +7081,12 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             }
         }
         let now_ns = crate::time::monotonic_nanoseconds();
-        if pointer_moved || pointer.left {
+        if pointer_moved || button_down {
             last_input_ns = now_ns;
         }
-        // A full-screen Linux window (a film, a game on a controller) holds
-        // the idle lock off for up to two hours; the lid and the menu still lock.
-        let watching = state.seamless.enabled
-            && state.seamless.covering() != 0
-            && now_ns.saturating_sub(last_input_ns) < 2 * 3600 * 1_000_000_000;
+        // A film (or a game on a controller) holds the idle lock and the
+        // screen's timer off for up to two hours; the lid still locks.
+        let watching = state.watching(now_ns, last_input_ns);
         if state.screen == Screen::Desktop
             && !watching
             && now_ns.saturating_sub(last_input_ns) >= AUTO_LOCK_NS
@@ -6490,21 +7097,34 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         // Closing the lid locks at once, as on any laptop, and so does
         // waking from sleep.
         let woke = LOCK_REQUESTED.swap(false, Ordering::AcqRel);
-        if state.screen == Screen::Desktop
-            && (woke || crate::battery::lid_closed(now_ns))
-            && state.lock_session()
-        {
+        let lid_shut = crate::battery::lid_closed(now_ns);
+        if state.idle.lid_opened(lid_shut) || woke {
+            last_input_ns = now_ns;
+        }
+        if state.screen == Screen::Desktop && (woke || lid_shut) && state.lock_session() {
             crate::audit::record(
                 "LOCK",
                 format_args!("{}", if woke { "resumed" } else { "lid closed" }),
             );
             redraw = true;
         }
+        if !splash_active {
+            if state.timers_tick(now_ns, last_input_ns) {
+                last_input_ns = now_ns;
+                redraw = true;
+            }
+            redraw |= state.idle_tick(now_ns, last_input_ns);
+        }
         {
             let point = Layout::new(frame).to_logical(Point::new(pointer.x, pointer.y));
             redraw |= track_window_controls(&state, point, now_ns);
             redraw |= menu::track_corner_hover(&state, point);
             redraw |= track_hover(&state, point);
+            redraw |= state.web_pointer(
+                Layout::new(frame),
+                Point::new(pointer.x, pointer.y),
+                pointer.left,
+            );
             // The quick-settings light follows the pointer across a control.
             redraw |= pointer_moved
                 && state.overlay == Overlay::Quick
@@ -6519,59 +7139,47 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         if state.seamless.enabled
             && crate::svm::linux_ready()
             && let Some(windows) = crate::svm::linux_windows()
-            && windows.generation != seam_generation_seen
         {
-            seam_generation_seen = windows.generation;
-            if state.seamless.sync(&windows) {
-                redraw = true;
+            if windows.generation != seam_generation_seen {
+                seam_generation_seen = windows.generation;
+                redraw |= state.seam_sync(Layout::new(frame), &windows);
             }
+            redraw |= state.seam_glides(Layout::new(frame), &windows);
         }
         let mut seam_consumed = false;
         let mut seam_over = false;
         let mut seam_on_window = false;
         let pointer_start = lag::now();
-        if state.seamless.enabled {
+        if state.web_page_pointer(&pointer, press_edge, &mut guest_ptr) {
+            seam_consumed = press_edge;
+            (seam_over, seam_on_window) = (true, true);
+        } else if state.seamless.enabled {
             let outcome = seamless_pointer(frame, &mut state, &pointer, press_edge, &mut guest_ptr);
             seam_consumed = outcome.consumed;
             seam_over = outcome.over;
             seam_on_window = outcome.on_window || outcome.over || outcome.consumed;
             redraw |= outcome.redraw;
         }
-        // Every press since the last frame, so a tap that came and went
-        // between two frames still counts.
-        let mut presses = [(0i32, 0i32); 8];
-        let mut press_count = 0;
-        while let Some(point) = crate::mouse::take_press() {
-            if press_count < presses.len() {
-                presses[press_count] = point;
-                press_count += 1;
+        // Linux's front window is AerOS's, however it got there.
+        if state.linux_front() != guest_front {
+            guest_front = state.linux_front();
+            if guest_front != 0 {
+                crate::svm::linux_command(2, [guest_front, 0, 0, 0], b"");
             }
         }
-        if state.seamless.enabled {
-            if press_edge && !seam_consumed && !splash_active {
+        if press_edge && !seam_consumed && !splash_active {
+            if state.touch_mode && !state.seamless.enabled {
+                // A finger that is still down: act when it lifts, unless it
+                // turns into a swipe.
+                touch_down = Some((pointer.x, pointer.y));
+                touch_last_y = pointer.y;
+                touch_moved = false;
+            } else {
                 let layout = Layout::new(frame);
                 let logical = layout.to_logical(Point::new(pointer.x, pointer.y));
                 match state.click(logical) {
                     DesktopAction::Redraw => redraw = true,
                     DesktopAction::Idle => {}
-                }
-            }
-        } else if !splash_active {
-            for (index, &(press_x, press_y)) in presses[..press_count].iter().enumerate() {
-                let still_down = pointer.left && index + 1 == press_count;
-                if state.touch_mode && still_down {
-                    // A finger that is still down: act when it lifts, unless
-                    // it turns into a swipe.
-                    touch_down = Some((press_x, press_y));
-                    touch_last_y = press_y;
-                    touch_moved = false;
-                } else {
-                    let layout = Layout::new(frame);
-                    let logical = layout.to_logical(Point::new(press_x, press_y));
-                    match state.click(logical) {
-                        DesktopAction::Redraw => redraw = true,
-                        DesktopAction::Idle => {}
-                    }
                 }
             }
         }
@@ -6613,13 +7221,26 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             let logical = layout.to_logical(Point::new(pointer.x, pointer.y));
             redraw |= state.drag_window(logical, pointer.left);
         }
+        if state.files_drag.is_some() {
+            if pointer.left {
+                let layout = Layout::new(frame);
+                let logical = layout.to_logical(Point::new(pointer.x, pointer.y));
+                redraw |= state.files_drag_to(logical, crate::time::monotonic_nanoseconds());
+            } else {
+                state.files_drop();
+                redraw = true;
+            }
+        }
         if icons::get().dragging() {
             if pointer.left {
                 let layout = Layout::new(frame);
                 let logical = layout.to_logical(Point::new(pointer.x, pointer.y));
                 redraw |= icons::get().drag_to(logical);
             } else {
-                icons::get().drop_drag();
+                let dropped = icons::get().drop_drag();
+                if let Some((items, into)) = dropped {
+                    state.files_put(&items, into.as_str(), true);
+                }
                 redraw = true;
             }
         }
@@ -6647,13 +7268,16 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             redraw = true;
         } else if wheel != 0 && state.app == DesktopApp::Store && state.overlay == Overlay::None {
             crate::store::get().scroll_rows(wheel);
+        } else if wheel != 0 && state.overlay == Overlay::None && state.list_wheel(wheel) {
+            redraw = true;
         } else if wheel != 0 && state.app == DesktopApp::Browser && state.overlay == Overlay::None {
             crate::web::get().scroll_by(wheel * 3, BROWSER_VISIBLE_LINES);
             redraw = true;
         }
         // Linux apps' own windows keep AerOS's cursor (their pixels carry
-        // none); only the whole Linux desktop window shows Linux's.
-        let linux_cursor = over_linux && !state.seamless.enabled;
+        // none); only the whole Linux desktop window shows Linux's. A screen
+        // that is off shows none.
+        let linux_cursor = over_linux && !state.seamless.enabled || state.idle.dark();
         if linux_cursor != cursor.hidden {
             cursor.erase(frame);
             cursor.hidden = linux_cursor;
@@ -6690,11 +7314,16 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             if right_edge
                 && !splash_active
                 && state.screen == Screen::Desktop
-                && state.overlay == Overlay::Apps
+                && matches!(state.overlay, Overlay::Apps | Overlay::None)
             {
                 let layout = Layout::new(frame);
                 let logical = layout.to_logical(Point::new(pointer.x, pointer.y));
-                if state.open_app_menu(logical) {
+                let opened = if state.overlay == Overlay::Apps {
+                    state.open_app_menu(logical)
+                } else {
+                    state.open_dock_menu(logical) || state.web_menu()
+                };
+                if opened {
                     redraw = true;
                 }
             }
@@ -6735,12 +7364,16 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             {
                 let layout = Layout::new(frame);
                 let logical = layout.to_logical(Point::new(pointer.x, pointer.y));
-                if logical.y < 350 {
+                if logical.y < DESK_BOTTOM {
                     let item = icons::get().hit(logical);
                     state.open_context_menu(logical);
                     if let Some(index) = item {
-                        icons::get().selected = Some(index);
-                        state.ctx_files = 4;
+                        icons::get().select_for_menu(index);
+                        state.ctx_files = if icons::get().selected_count() > 1 {
+                            8
+                        } else {
+                            4
+                        };
                     }
                     redraw = true;
                 }
@@ -6776,13 +7409,20 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         }
         {
             let now_ns = crate::time::monotonic_nanoseconds();
+            let at = Layout::new(frame).to_logical(Point::new(pointer.x, pointer.y));
+            redraw |= state.music_tick(at, now_ns);
             if state.ambient_active(now_ns)
                 && now_ns.saturating_sub(last_ambient_ns)
                     >= AMBIENT_FRAME_NS.max(last_paint_cost_ns * 2)
                 && !keyboard::has_pending()
             {
                 last_ambient_ns = now_ns;
-                redraw = true;
+                if !redraw && media::present_bars(frame, &state, now_ns) {
+                    cursor.erase(frame);
+                    cursor.paint(frame, cursor_target(frame));
+                } else {
+                    redraw = true;
+                }
             }
         }
         crate::audio::pump();
@@ -6807,8 +7447,21 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         if state.usb_write_tick() {
             redraw = true;
         }
-        if state.copy_tick() {
+        if state.jobs_tick() {
             redraw = true;
+        }
+        redraw |= state.search_tick();
+        redraw |= state.web_tick(crate::time::monotonic_nanoseconds());
+        if let Some(ran_s) = crate::svm::linux_app_failed() {
+            redraw |= opening_app_failed(ran_s, crate::time::monotonic_nanoseconds());
+        }
+        {
+            let now = crate::time::monotonic_nanoseconds();
+            let drawn = secret_drawn;
+            secret_drawn = state.secret.is_some() && redraw_done;
+            redraw_done = false;
+            redraw |= state.secret_tick(now, drawn);
+            redraw |= state.tasks_tick(now);
         }
         crate::ntp::tick(crate::time::monotonic_nanoseconds());
         crate::net::tick(crate::time::monotonic_nanoseconds());
@@ -6834,6 +7487,13 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             }
         }
         motion_animating = motion_animating_now;
+        {
+            let label = state.dock_label(crate::time::monotonic_nanoseconds());
+            if label != dock_label {
+                dock_label = label;
+                redraw = true;
+            }
+        }
         if crate::mouse::ready() && live_wallpaper_tick(frame, &mut state) {
             redraw = true;
         }
@@ -6845,6 +7505,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 | Screen::Confirm
                 | Screen::Login
         ) || state.search_open
+            || state.secret.is_some()
         {
             let caret_now = (crate::time::monotonic_nanoseconds() / 520_000_000).is_multiple_of(2);
             if caret_now != setup_caret {
@@ -6897,6 +7558,8 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             let store = crate::store::get();
             let before = (store.count, store.install);
             store.tick();
+            redraw |= state.store_news();
+            let store = crate::store::get();
             let installing = store.install == crate::store::InstallState::Installing
                 && now_ns.saturating_sub(last_web_paint_ns) > 500_000_000;
             if (state.app == DesktopApp::Store
@@ -6911,6 +7574,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         if redraw {
             let paint_start = crate::time::monotonic_nanoseconds();
             let verified = present_desktop(frame, fonts, &state);
+            redraw_done = true;
             last_paint_cost_ns = crate::time::monotonic_nanoseconds().saturating_sub(paint_start);
             cursor.erase(frame);
             cursor.paint(frame, cursor_target(frame));
@@ -6933,22 +7597,17 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             if shown != logged_view || paint_start.saturating_sub(logged_at_ns) >= 2_000_000_000 {
                 logged_view = shown;
                 logged_at_ns = paint_start;
-                let gpu = crate::virtio_gpu::frost_stats();
                 serial::format(format_args!(
-                    "AEROS_DESKTOP_REDRAW overlay={} window={} verified={} app={} screen={} cost_us={} gpu_calls={} gpu_px={} gpu_up={} gpu_to={} gpu_draw={} gpu_from={} gpu_down={} wall_us={} win_us={} panel_us={} dock_us={} frost_us={:?} frames={} worst_us={}\n",
+                    "AEROS_DESKTOP_REDRAW overlay={} window={} verified={} app={} screen={} cost_us={} vblank_us={} present_us={} breathe_us={} wall_us={} win_us={} panel_us={} dock_us={} frost_us={:?} frames={} worst_us={}\n",
                     state.overlay.name(),
                     state.app != DesktopApp::None,
                     verified,
                     state.app.name(),
                     state.screen.name(),
                     last_paint_cost_ns / 1000,
-                    gpu[0],
-                    gpu[1],
-                    gpu[2],
-                    gpu[3],
-                    gpu[4],
-                    gpu[5],
-                    gpu[6],
+                    prof_take(PROF_VBLANK),
+                    prof_take(PROF_PRESENT),
+                    prof_take(PROF_BREATHE),
                     prof_take(PROF_WALLPAPER),
                     prof_take(PROF_WINDOW),
                     prof_take(PROF_PANELS),
@@ -7075,6 +7734,7 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
         if (state.app == DesktopApp::Linux
             || state.seamless.enabled
             || state.app == DesktopApp::Browser
+            || state.app == DesktopApp::Web
             || state.app == DesktopApp::Store
             || !crate::store::get().listed())
             && crate::svm::linux_ready()
@@ -7093,17 +7753,38 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             // second, so a busy console doesn't starve input handling.
             let now_ns = crate::time::monotonic_nanoseconds();
             let animating = loading_animating(&state);
-            let interval = if animating {
-                33_000_000
-            } else if state.seamless.enabled {
+            let interval = if animating || state.seamless.enabled {
                 16_000_000
             } else {
                 66_000_000
             };
+            // Linux paints its whole screen only while somebody looks at it.
+            let whole = state.app == DesktopApp::Linux;
+            if whole != linux_whole && crate::svm::linux_agent_ready() {
+                linux_whole = whole;
+                crate::svm::linux_command(7, [u32::from(whole), 0, 0, 0], b"");
+            }
+            if !linux_told_hz
+                && crate::svm::linux_agent_ready()
+                && let Some(hz) = screen_hz()
+            {
+                linux_told_hz = true;
+                let mut command: shell::Text<40> = shell::Text::new();
+                let _ = write!(command, "echo {hz}>/run/aeros-hz");
+                crate::svm::linux_command(3, [0; 4], command.as_str().as_bytes());
+            }
             let fast_start = lag::now();
-            let fast = !animating
-                && now_ns.saturating_sub(linux_last_paint_ns) >= 8_000_000
-                && seamless_fast_present(frame, &state, now_ns, &mut seam_frames);
+            let due = !animating && now_ns.saturating_sub(linux_last_paint_ns) >= 8_000_000;
+            let page = if due {
+                state.web_present(frame, now_ns)
+            } else {
+                None
+            };
+            if page == Some(false) {
+                present_desktop(frame, fonts, &state);
+            }
+            let fast = page.is_some()
+                || due && seamless_fast_present(frame, fonts, &state, now_ns, &mut seam_frames);
             if fast {
                 lag::since(lag::FAST, fast_start);
             }
@@ -7111,7 +7792,12 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
                 linux_last_paint_ns = now_ns;
                 cursor.erase(frame);
                 cursor.paint(frame, cursor_target(frame));
-            } else if now_ns.saturating_sub(linux_last_paint_ns) >= interval {
+            }
+            if dock_glass_due(now_ns, linux_last_paint_ns) {
+                present_desktop(frame, fonts, &state);
+                cursor.erase(frame);
+                cursor.paint(frame, cursor_target(frame));
+            } else if !fast && now_ns.saturating_sub(linux_last_paint_ns) >= interval {
                 // The guest's screen only matters when it is shown; otherwise (the
                 // browser or the store is open and the guest just works in the
                 // background) its changes must not trigger repaints, which would
@@ -7149,6 +7835,23 @@ pub fn run(frame: &mut FrameBuffer, fonts: &FontCatalog, shell_info: shell::Syst
             arch::wait_for_interrupt();
         }
     }
+}
+
+/// Whether the dock's glass is to be drawn again over a Linux window that
+/// changed below it, last at `painted`.
+fn dock_glass_due(now: u64, painted: u64) -> bool {
+    let since = LINUX_DOCK_STALE_NS.load(Ordering::Acquire);
+    since != 0
+        && (now.saturating_sub(painted) >= LINUX_DOCK_REST_NS
+            || now.saturating_sub(since) >= LINUX_DOCK_MOST_NS)
+}
+
+/// The screen's pictures per second, if AerOS drives it itself.
+fn screen_hz() -> Option<u32> {
+    #[cfg(feature = "linux-drivers")]
+    return crate::linux::refresh_hz();
+    #[cfg(not(feature = "linux-drivers"))]
+    None
 }
 
 /// Where the guest's screen sits on the physical display right now.
@@ -7209,6 +7912,7 @@ struct GuestPointer {
     over: bool,
     /// The guest screen the position is on (for the tablet's scale).
     screen: (i32, i32),
+    click: guestinput::Click,
 }
 
 impl GuestPointer {
@@ -7219,6 +7923,7 @@ impl GuestPointer {
             epoch: 0,
             over: false,
             screen: (0, 0),
+            click: guestinput::Click::new(),
         }
     }
 }
@@ -7228,6 +7933,7 @@ fn pointer_buttons(pointer: &crate::mouse::MouseState) -> u8 {
 }
 
 fn release_guest_buttons(guest: &mut GuestPointer) {
+    guest.click.forget();
     if guest.over && guest.buttons != 0 {
         if !crate::svm::linux_tablet_feed(guest.pos, guest.screen, 0, 0) {
             crate::svm::linux_mouse_feed(0, 0, 0);
@@ -7322,7 +8028,7 @@ fn forward_pointer_to_linux(
     let active = state.app == DesktopApp::Linux
         && state.screen == Screen::Desktop
         && state.overlay == Overlay::None
-        && state.permission.is_none()
+        && !state.card_open()
         && crate::svm::linux_ready();
     let geometry = if active {
         crate::svm::linux_framebuffer()
@@ -7383,6 +8089,112 @@ struct SeamSlot {
     auto_max: bool,
     /// The guest size it last had while not covering the screen.
     seen: (u32, u32),
+    /// Until then a new window that changes its size by itself is put in the
+    /// middle again, `step` steps down like at first; 0 once it was moved.
+    settle_until: u64,
+    step: i32,
+    /// It fills half of the screen; `x`, `y` and `restore` stay what they were.
+    half: Option<snap::Side>,
+    glide: SeamGlide,
+    /// See `next_height`.
+    height: u32,
+}
+
+/// A window on its way to a new size, to the dock or back (physical pixels).
+#[derive(Clone, Copy)]
+struct SeamGlide {
+    from: Rect,
+    /// Where it was last meant to be, and whether that was out of sight.
+    to: Rect,
+    hidden: bool,
+    /// The app was asked for the size of `to` and may still have its old one.
+    asked: bool,
+    start_ns: u64,
+}
+
+const SEAM_GLIDE_NS: u64 = 320_000_000;
+
+impl SeamGlide {
+    const NEW: Self = Self {
+        from: Rect::new(0, 0, 0, 0),
+        to: Rect::new(0, 0, 0, 0),
+        hidden: false,
+        asked: false,
+        start_ns: 0,
+    };
+
+    fn moving(&self, now: u64) -> bool {
+        self.start_ns != 0 && now.saturating_sub(self.start_ns) < SEAM_GLIDE_NS
+    }
+
+    /// Where the window is drawn now.
+    fn place(&self, now: u64) -> Rect {
+        if !self.moving(now) {
+            return self.to;
+        }
+        let progress = progress_of(now, self.start_ns, SEAM_GLIDE_NS);
+        let t = motion::spring_curve(progress, if self.hidden { 1_000 } else { 880 });
+        Rect::new(
+            lerp_i32(self.from.x, self.to.x, t),
+            lerp_i32(self.from.y, self.to.y, t),
+            lerp_i32(self.from.width, self.to.width, t).max(1),
+            lerp_i32(self.from.height, self.to.height, t).max(1),
+        )
+    }
+
+    /// Aims at `to`. True when that starts a new movement: the first time,
+    /// into or out of sight, or to another size (`steady`: the user is
+    /// moving or sizing it, so it follows at once).
+    fn aim(&mut self, to: Rect, hidden: bool, steady: bool, now: u64) -> bool {
+        let resized =
+            (to.width - self.to.width).abs() > 24 || (to.height - self.to.height).abs() > 24;
+        let new = self.to.width == 0;
+        let starts = !steady && (new || hidden != self.hidden || resized && !hidden);
+        if starts {
+            self.from = if new {
+                to.expand(-to.width.min(to.height) / 16)
+            } else {
+                self.place(now)
+            };
+            self.start_ns = now;
+        }
+        self.to = to;
+        self.hidden = hidden;
+        self.asked &= !starts;
+        starts
+    }
+
+    /// Off to `to`, whose size the app is asked for at the same time.
+    fn send(&mut self, to: Rect, now: u64) {
+        self.from = self.place(now);
+        self.to = to;
+        self.hidden = false;
+        self.asked = true;
+        self.start_ns = now;
+    }
+}
+
+/// AerOS's and Linux's windows are in one stack: each gets the next number
+/// when it comes to the front, and the higher one covers the other.
+fn next_height() -> u32 {
+    static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    LAST.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+/// The windows that were there before Super+D.
+#[derive(Clone, Copy)]
+struct PutAway {
+    app: DesktopApp,
+    behind: [DesktopApp; BEHIND_MAX],
+    linux: [u32; SEAM_SLOTS],
+    focus: u32,
+}
+
+/// A window that is not the AerOS one in front.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackedWindow {
+    AerOs(DesktopApp),
+    Linux(u32),
 }
 
 /// Host-side bookkeeping for the guest's windows: where each AerOS frame
@@ -7398,11 +8210,15 @@ struct Seamless {
     focus: u32,
     drag: u32,
     grab: (i32, i32),
+    /// The window has left its place since the button went down.
+    dragged: bool,
     /// Window being resized from its bottom-right grip, the pointer and the
     /// window size when the drag began, and the last size sent to the guest.
     resize: u32,
     resize_from: (i32, i32, u32, u32),
     resize_sent: (u32, u32, u64),
+    /// Which sizes the drag changes (see `SeamHit::Grip`).
+    resize_axes: u8,
     /// The window whose top-right control zone the pointer rests in, and
     /// since when (the buttons appear after `SEAM_CONTROLS_DELAY_NS`).
     hover: u32,
@@ -7411,17 +8227,20 @@ struct Seamless {
     /// The window shown picture-in-picture (small, above everything).
     pip: u32,
     /// A press that began in a window's content: the window, where it sat on
-    /// the guest screen and where its frame was (physical), and the guest
-    /// pointer's offset from the host's, all fixed at the press. If the app
+    /// the guest screen, where its frame and its picture were (physical) and
+    /// whether that was stretched, all fixed at the press. If the app
     /// moves itself meanwhile (dragged by its own title bar), the frame
     /// follows; on release the app goes back to its place on the guest screen.
     held: u32,
     held_guest: (i32, i32),
     held_chrome: (i32, i32),
-    held_offset: (i32, i32),
+    held_content: Rect,
+    held_stretched: bool,
 }
 
 const SEAM_CONTROLS_DELAY_NS: u64 = 500_000_000;
+/// Apps often open small and grow to their real size a moment later.
+const SEAM_SETTLE_NS: u64 = 6_000_000_000;
 
 impl Seamless {
     const fn new() -> Self {
@@ -7436,6 +8255,11 @@ impl Seamless {
                 y: 0,
                 auto_max: false,
                 seen: (0, 0),
+                settle_until: 0,
+                step: 0,
+                half: None,
+                glide: SeamGlide::NEW,
+                height: 0,
             }; SEAM_SLOTS],
             hover: 0,
             hover_since: 0,
@@ -7445,13 +8269,16 @@ impl Seamless {
             focus: 0,
             drag: 0,
             grab: (0, 0),
+            dragged: false,
             resize: 0,
             resize_from: (0, 0, 0, 0),
             resize_sent: (0, 0, 0),
+            resize_axes: 3,
             held: 0,
             held_guest: (0, 0),
             held_chrome: (0, 0),
-            held_offset: (0, 0),
+            held_content: Rect::new(0, 0, 0, 0),
+            held_stretched: false,
         }
     }
 
@@ -7525,13 +8352,17 @@ impl Seamless {
         if let Some(entry) = self.order.iter_mut().find(|entry| **entry == 0) {
             *entry = id;
         }
+        if let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == id) {
+            slot.height = next_height();
+        }
     }
 
     /// Reconciles the slots with the guest's current window list: new windows
     /// get a cascaded position and the keyboard, vanished ones are dropped.
     /// Returns whether anything changed.
-    fn sync(&mut self, windows: &crate::svm::GuestWindows) -> bool {
+    fn sync(&mut self, layout: Layout, windows: &crate::svm::GuestWindows) -> bool {
         let live = &windows.windows[..windows.count];
+        let now = crate::time::monotonic_nanoseconds();
         let mut changed = false;
         for index in 0..SEAM_SLOTS {
             let id = self.slots[index].id;
@@ -7571,7 +8402,7 @@ impl Seamless {
                 continue;
             };
             if covers && !slot.auto_max {
-                if !slot.max {
+                if !slot.max && slot.half.is_none() {
                     slot.restore = slot.seen;
                 }
                 slot.max = true;
@@ -7582,20 +8413,26 @@ impl Seamless {
                 slot.max = slot.manual;
                 changed = true;
             }
+            if [self.drag, self.resize].contains(&slot.id) || slot.max || slot.half.is_some() {
+                slot.settle_until = 0;
+            }
             if !covers {
-                slot.seen = (window.width, window.height);
+                let size = (window.width, window.height);
+                if slot.seen != size && now < slot.settle_until {
+                    let origin = seam_place(layout, size, slot.step);
+                    (slot.x, slot.y) = (origin.x, origin.y);
+                    changed = true;
+                }
+                slot.seen = size;
             }
         }
         for window in live {
             if self.slot(window.id).is_some() {
                 continue;
             }
-            // Cascade new windows inside the visible desktop: the guest's own
-            // layout can be far bigger than the AerOS display, so its
-            // coordinates say nothing about where a window fits here.
             let used = self.slots.iter().filter(|slot| slot.id != 0).count() as i32;
-            let step = used % 8;
-            let origin = Point::new(58 + step * 34, 46 + step * 28);
+            let step = used % 6;
+            let origin = seam_place(layout, (window.width, window.height), step);
             if let Some(free) = self.slots.iter_mut().find(|slot| slot.id == 0) {
                 *free = SeamSlot {
                     id: window.id,
@@ -7606,6 +8443,11 @@ impl Seamless {
                     y: origin.y,
                     auto_max: false,
                     seen: (window.width, window.height),
+                    settle_until: now + SEAM_SETTLE_NS,
+                    step,
+                    half: None,
+                    glide: SeamGlide::NEW,
+                    height: 0,
                 };
                 self.raise(window.id);
                 // The keyboard goes to a new window only when the user just
@@ -7613,6 +8455,7 @@ impl Seamless {
                 // something else is being typed (a password) doesn't get it.
                 if user_started_linux_app() {
                     self.focus = window.id;
+                    linux_app_arrived();
                 }
                 changed = true;
             }
@@ -7630,7 +8473,17 @@ pub(crate) fn request_lock() {
 
 /// When the user last started a Linux app (Store, Terminal bridge).
 static LINUX_LAUNCH_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-const LAUNCH_FOCUS_NS: u64 = 20_000_000_000;
+/// A big app's first window can take this long, and still gets the keyboard.
+const LAUNCH_WAIT_NS: u64 = 60_000_000_000;
+/// A second press starts the app again when nothing came for this long.
+const LAUNCH_AGAIN_NS: u64 = 20_000_000_000;
+/// After its first window, for a second one (a splash screen, then the app).
+const LAUNCH_SETTLE_NS: u64 = 10_000_000_000;
+/// The app whose first window hasn't come yet.
+static OPENING_APP: crate::sync::TicketLock<shell::Text<24>> =
+    crate::sync::TicketLock::new(shell::Text::new());
+/// When its window came, or the wait ended (0: still waiting, or nothing to).
+static OPENED_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn note_linux_launch() {
     LINUX_LAUNCH_NS.store(
@@ -7639,9 +8492,95 @@ pub(crate) fn note_linux_launch() {
     );
 }
 
+/// `note_linux_launch` for an app with a window: says so until it shows.
+/// False when that app is already on its way: each more press would start
+/// the whole program once more.
+pub(crate) fn note_linux_app_launch(name: &str) -> bool {
+    let now = crate::time::monotonic_nanoseconds();
+    let mut opening = OPENING_APP.lock();
+    let since = now.saturating_sub(LINUX_LAUNCH_NS.load(Ordering::Relaxed));
+    let same = !opening.as_str().is_empty() && name.starts_with(opening.as_str());
+    if same && OPENED_NS.load(Ordering::Relaxed) == 0 && since < LAUNCH_AGAIN_NS {
+        return false;
+    }
+    note_linux_launch();
+    opening.clear();
+    for character in name.chars().take(20) {
+        let _ = opening.push_str_checked(character.encode_utf8(&mut [0; 4]));
+    }
+    OPENED_NS.store(0, Ordering::Relaxed);
+    true
+}
+
 fn user_started_linux_app() -> bool {
     let at = LINUX_LAUNCH_NS.load(Ordering::Relaxed);
-    at != 0 && crate::time::monotonic_nanoseconds().saturating_sub(at) <= LAUNCH_FOCUS_NS
+    at != 0 && crate::time::monotonic_nanoseconds().saturating_sub(at) <= LAUNCH_WAIT_NS
+}
+
+/// A window of the app the user started is there.
+fn linux_app_arrived() {
+    let now = crate::time::monotonic_nanoseconds();
+    let at = LINUX_LAUNCH_NS.load(Ordering::Relaxed);
+    LINUX_LAUNCH_NS.store(
+        at.min(now.saturating_sub(LAUNCH_WAIT_NS - LAUNCH_SETTLE_NS))
+            .max(1),
+        Ordering::Relaxed,
+    );
+    if !OPENING_APP.lock().as_str().is_empty() {
+        OPENED_NS.store(now, Ordering::Relaxed);
+        serial::format(format_args!(
+            "AEROS_LINUX_APP_OPENED after_ms={}\n",
+            now.saturating_sub(at) / 1_000_000
+        ));
+    }
+}
+
+/// The app being opened failed instead (a program that ended with an error
+/// after about as long as the wait has been): says so.
+fn opening_app_failed(ran_s: u32, now: u64) -> bool {
+    let waited_s = now.saturating_sub(LINUX_LAUNCH_NS.load(Ordering::Relaxed)) / 1_000_000_000;
+    let name = *OPENING_APP.lock();
+    if name.as_str().is_empty()
+        || OPENED_NS.load(Ordering::Relaxed) != 0
+        || waited_s.abs_diff(u64::from(ran_s)) > 2
+    {
+        return false;
+    }
+    OPENED_NS.store(now, Ordering::Relaxed);
+    let mut said: shell::Text<96> = shell::Text::new();
+    let _ = write!(
+        said,
+        "{} closed before it could open. Try it again.",
+        name.as_str()
+    );
+    crate::notify::push(1, name.as_str(), said.as_str());
+    true
+}
+
+/// The app being opened, how long it has taken and how far its pill is in
+/// (255: fully shown).
+fn opening_app(now: u64) -> Option<(shell::Text<24>, u64, u8)> {
+    let mut name = OPENING_APP.lock();
+    if name.as_str().is_empty() {
+        return None;
+    }
+    let at = LINUX_LAUNCH_NS.load(Ordering::Relaxed);
+    let elapsed = now.saturating_sub(at);
+    let opened = OPENED_NS.load(Ordering::Relaxed);
+    if opened == 0 {
+        if elapsed >= LAUNCH_WAIT_NS {
+            OPENED_NS.store(now, Ordering::Relaxed);
+        }
+        let alpha = (elapsed * 255 / LOADING_FADE_NS).min(255) as u8;
+        return Some((*name, elapsed, alpha));
+    }
+    let gone = now.saturating_sub(opened);
+    if gone >= LOADING_FADE_NS {
+        name.clear();
+        return None;
+    }
+    let alpha = 255 - (gone * 255 / LOADING_FADE_NS) as u8;
+    Some((*name, elapsed, alpha))
 }
 
 struct SeamGeometry {
@@ -7668,8 +8607,24 @@ fn seam_max_rect(layout: Layout, full: bool) -> Rect {
     if full {
         return screen;
     }
-    let dock_top = layout.rect(DOCK_RECT).y - layout.scale.logical(4);
+    let dock_top = layout.rect(dock_rect()).y - layout.scale.logical(4);
     Rect::new(0, 0, screen.width, dock_top.clamp(1, screen.height))
+}
+
+/// Where a new window goes (its slot's place): in the middle of the space
+/// above the dock, `step` steps down and to the right so that several show.
+fn seam_place(layout: Layout, size: (u32, u32), step: i32) -> Point {
+    let area = seam_max_rect(layout, false);
+    let margins = 2 * layout.scale.logical(6);
+    let shift = step * layout.scale.logical(16);
+    let middle = |space: i32, size: u32| {
+        let free = (space - margins - size.min(1 << 16) as i32).max(0);
+        (free / 2 + shift).min(free)
+    };
+    layout.to_logical(Point::new(
+        middle(area.width, size.0),
+        middle(area.height, size.1),
+    ))
 }
 
 fn seam_geometry(layout: Layout, slot: SeamSlot, window: &crate::svm::GuestWindow) -> SeamGeometry {
@@ -7679,7 +8634,10 @@ fn seam_geometry(layout: Layout, slot: SeamSlot, window: &crate::svm::GuestWindo
         (area, area)
     } else {
         let margin = layout.scale.logical(6);
-        let origin = layout.point(Point::new(slot.x, slot.y));
+        let origin = match slot.half {
+            Some(side) => snap::half_rect(layout, side),
+            None => layout.rect(Rect::new(slot.x, slot.y, 0, 0)),
+        };
         (
             Rect::new(origin.x, origin.y, width + 2 * margin, height + 2 * margin),
             Rect::new(origin.x + margin, origin.y + margin, width, height),
@@ -7707,12 +8665,154 @@ fn seam_geometry(layout: Layout, slot: SeamSlot, window: &crate::svm::GuestWindo
     }
 }
 
+/// Where the open menus of Linux apps go, with the window each belongs to:
+/// (popup, window, place on the screen). Beside the window just as in Linux,
+/// where it may be in another place.
+fn seam_popups(
+    layout: Layout,
+    seam: &Seamless,
+    windows: &crate::svm::GuestWindows,
+) -> [Option<(u32, u32, Rect)>; crate::svm::GUEST_MAX_POPUPS] {
+    let mut places = [None; crate::svm::GUEST_MAX_POPUPS];
+    if windows.popup_count == 0 {
+        return places;
+    }
+    let find = |id: u32| {
+        windows.windows[..windows.count]
+            .iter()
+            .find(|window| window.id == id && id != 0)
+            .filter(|_| !seam.is_minimized(id) && seam.pip != id)
+    };
+    let owner = find(seam.focus).or_else(|| seam.order.iter().rev().find_map(|&id| find(id)));
+    let Some((owner, slot)) = owner.and_then(|owner| Some((owner, seam.slot(owner.id)?))) else {
+        return places;
+    };
+    let content = seam_geometry(layout, slot, owner).content;
+    for (place, popup) in places.iter_mut().zip(windows.popups()) {
+        *place = Some((
+            popup.id,
+            owner.id,
+            seam_popup_rect(content, slot.max, owner, popup),
+        ));
+    }
+    places
+}
+
+fn seam_popup_rect(
+    content: Rect,
+    stretched: bool,
+    owner: &crate::svm::GuestWindow,
+    popup: &crate::svm::GuestWindow,
+) -> Rect {
+    let along = |length: i32, shown: i32, side: u32| {
+        if stretched && side > 0 {
+            (i64::from(length) * i64::from(shown) / i64::from(side)) as i32
+        } else {
+            length
+        }
+    };
+    let across = |length: i32| along(length, content.width, owner.width);
+    let down = |length: i32| along(length, content.height, owner.height);
+    Rect::new(
+        content.x + across(popup.x.saturating_sub(owner.x)),
+        content.y + down(popup.y.saturating_sub(owner.y)),
+        across(popup.width as i32),
+        down(popup.height as i32),
+    )
+}
+
+fn draw_seam_popups(painter: &mut Painter<'_>, layout: Layout, state: &DesktopState) {
+    let Some(windows) = crate::svm::linux_windows() else {
+        return;
+    };
+    for (id, _, at) in seam_popups(layout, &state.seamless, &windows)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(surface) = crate::svm::linux_surface(id) {
+            // SAFETY: `linux_surface` checked the buffer lies in the pool.
+            unsafe {
+                painter.blit_scaled(
+                    at,
+                    surface.pixels,
+                    surface.width,
+                    surface.height,
+                    surface.stride,
+                );
+            }
+        }
+    }
+}
+
+/// Where `point` on AerOS's screen is for Linux in a window whose corner is
+/// at `origin` there. The picture of a maximized window is stretched over its
+/// `content`, so the pointer is as well; others show pixel for pixel.
+fn seam_guest_point(
+    point: Point,
+    content: Rect,
+    stretched: bool,
+    origin: (i32, i32),
+    size: (u32, u32),
+    screen: (i32, i32),
+) -> (i32, i32) {
+    let along = |offset: i32, shown: i32, side: u32| {
+        if stretched && shown > 0 {
+            (i64::from(offset) * i64::from(side) / i64::from(shown)) as i32
+        } else {
+            offset
+        }
+    };
+    let x = origin.0 + along(point.x - content.x, content.width, size.0);
+    let y = origin.1 + along(point.y - content.y, content.height, size.1);
+    (
+        x.clamp(0, (screen.0 - 1).max(0)),
+        y.clamp(0, (screen.1 - 1).max(0)),
+    )
+}
+
+/// The pointer meets the same spot of the picture in every kind of window.
+#[cfg(feature = "boot-test")]
+pub(crate) fn seam_pointer_self_test() -> bool {
+    let screen = (2048, 1152);
+    let full = Rect::new(0, 0, 2880, 1800);
+    let at = |x, y| seam_guest_point(Point::new(x, y), full, true, (0, 0), (2048, 1152), screen);
+    let framed = Rect::new(300, 200, 1440, 900);
+    at(0, 0) == (0, 0)
+        && at(1440, 900) == (1024, 576)
+        && at(2879, 1799) == (2047, 1151)
+        && seam_guest_point(
+            Point::new(310, 220),
+            framed,
+            false,
+            (40, 50),
+            (1440, 900),
+            screen,
+        ) == (50, 70)
+        && {
+            // A menu is where the pointer opened it, stretched or not.
+            let mut owner = crate::svm::GuestWindow::EMPTY;
+            (owner.x, owner.y, owner.width, owner.height) = (40, 50, 1440, 900);
+            let mut popup = owner;
+            (popup.x, popup.y, popup.width, popup.height) = (50, 70, 200, 300);
+            let plain = seam_popup_rect(framed, false, &owner, &popup);
+            (popup.x, popup.y) = (40 + 720, 50 + 450);
+            let twice = seam_popup_rect(full, true, &owner, &popup);
+            (plain.x, plain.y, plain.width) == (310, 220, 200)
+                && (twice.x, twice.y, twice.width) == (1440, 900, 400)
+        }
+        && crate::svm::guest_popup_self_test()
+        && in_capsule(Rect::new(0, 0, 100, 20), 50, 0)
+        && !in_capsule(Rect::new(0, 0, 100, 20), 0, 0)
+}
+
 #[derive(Clone, Copy)]
 enum SeamHit {
     Minimize(u32),
     Maximize(u32),
     Close(u32),
-    Grip(u32),
+    /// An edge to resize by: bit 0 the width (right edge), bit 1 the height
+    /// (bottom edge).
+    Grip(u32, u8),
     Title(u32),
     Content(u32),
 }
@@ -7723,7 +8823,15 @@ fn seam_hit(
     seam: &Seamless,
     windows: &crate::svm::GuestWindows,
     point: Point,
+    above: u32,
 ) -> Option<SeamHit> {
+    let covered = |id: u32| seam.slot(id).is_none_or(|slot| slot.height < above);
+    // A menu counts as part of its window, whose measure the pointer keeps.
+    for (_, owner, at) in seam_popups(layout, seam, windows).into_iter().flatten() {
+        if at.contains(point) && !covered(owner) {
+            return Some(SeamHit::Content(owner));
+        }
+    }
     for &id in seam.order.iter().rev().filter(|id| **id != 0) {
         let (Some(slot), Some(window)) = (
             seam.slot(id),
@@ -7733,7 +8841,7 @@ fn seam_hit(
         ) else {
             continue;
         };
-        if seam.is_minimized(id) || seam.pip == id {
+        if seam.is_minimized(id) || seam.pip == id || covered(id) {
             continue;
         }
         let geometry = seam_geometry(layout, slot, window);
@@ -7749,8 +8857,27 @@ fn seam_hit(
                 return Some(SeamHit::Close(id));
             }
         }
-        if !slot.max && geometry.grip.contains(point) && !geometry.content.contains(point) {
-            return Some(SeamHit::Grip(id));
+        if !slot.max && !geometry.content.contains(point) {
+            // The right and bottom edges, a little wider than the frame.
+            let band = layout.scale.logical(8);
+            let outer = Rect::new(
+                geometry.chrome.x,
+                geometry.chrome.y,
+                geometry.chrome.width + band,
+                geometry.chrome.height + band,
+            );
+            if outer.contains(point) {
+                let axes = u8::from(point.x >= geometry.content.right())
+                    | (u8::from(point.y >= geometry.content.bottom()) << 1);
+                let axes = if geometry.grip.contains(point) {
+                    3
+                } else {
+                    axes
+                };
+                if axes != 0 {
+                    return Some(SeamHit::Grip(id, axes));
+                }
+            }
         }
         if geometry.content.contains(point) {
             return Some(SeamHit::Content(id));
@@ -7822,9 +8949,11 @@ fn draw_crosshair(frame: &mut FrameBuffer) {
 
 /// Super combinations (with Super held, a key just pressed). Returns whether
 /// the screen needs redrawing, or `None` when the key isn't a shortcut.
-///   D desktop (hide the window)   E Files   I Settings   A quick settings
-///   N notifications   B browser   T terminal   S screenshot   C Aero
-/// (Super+Up / Super+Down maximize and minimize: see the extended keys.)
+///   D desktop (hide the windows, or bring them back)   E Files   I Settings   A quick settings
+///   N notifications   B browser   T terminal   C Aero
+///   S screenshot, with Shift of a part of the screen
+/// (Super and an arrow: maximize, minimize or half of the screen, see the
+/// extended keys and `snap`.)
 fn super_shortcut(state: &mut DesktopState, code: u8) -> Option<bool> {
     let open = |state: &mut DesktopState, app: DesktopApp| {
         state.set_overlay(Overlay::None);
@@ -7834,15 +8963,20 @@ fn super_shortcut(state: &mut DesktopState, code: u8) -> Option<bool> {
     };
     Some(match code {
         0x20 => {
-            if state.app != DesktopApp::None {
-                state.set_app(DesktopApp::None);
-            }
-            state.set_overlay(Overlay::None);
+            state.toggle_desktop();
             true
         }
-        0x12 => open(state, DesktopApp::Files),
+        0x12 => {
+            state.close_popups();
+            state.open_files();
+            true
+        }
         0x17 => open(state, DesktopApp::Settings),
-        0x30 => open(state, DesktopApp::Browser),
+        0x30 => {
+            state.close_popups();
+            state.open_browser();
+            true
+        }
         0x14 => open(state, DesktopApp::Terminal),
         0x1e => {
             let target = if state.overlay == Overlay::Quick {
@@ -7859,6 +8993,11 @@ fn super_shortcut(state: &mut DesktopState, code: u8) -> Option<bool> {
         }
         0x2e => {
             state.toggle_aero();
+            true
+        }
+        0x1f if SHIFT_HELD.load(Ordering::Relaxed) => {
+            state.close_popups();
+            state.snip_start();
             true
         }
         0x1f => {
@@ -7888,10 +9027,29 @@ fn super_shortcut(state: &mut DesktopState, code: u8) -> Option<bool> {
 /// Whether keystrokes currently go to a Linux guest window.
 fn guest_has_keyboard(state: &DesktopState) -> bool {
     state.screen == Screen::Desktop
-        && !state.aero_open
-        && state.permission.is_none()
+        && !state.card_open()
+        && !aeros_layer_open(state)
         && crate::svm::linux_ready()
-        && (state.app == DesktopApp::Linux || (state.seamless.enabled && state.seamless.focus != 0))
+        && (state.app == DesktopApp::Linux
+            || state.web_page_keys()
+            || (state.seamless.enabled
+                && state.seamless.focus != 0
+                && state.app == DesktopApp::None
+                && state.overlay == Overlay::None))
+}
+
+/// An AerOS panel or menu is in front of the Linux windows: keys and clicks
+/// are its, not the app's behind it.
+fn aeros_layer_open(state: &DesktopState) -> bool {
+    state.search_open
+        || state.aero_open
+        || state.menu_open
+        || state.ctx_open
+        || state.parcel_open
+        || state.switcher_open
+        || state.clip_open
+        || state.notif_open
+        || state.secret.is_some()
 }
 
 /// The Super+V clipboard history popup.
@@ -8038,42 +9196,21 @@ static BOOT_SPLASH_START_NS: core::sync::atomic::AtomicU64 = core::sync::atomic:
 /// the setup screen then fades in from dark.
 const BOOT_SPLASH_NS: u64 = 1_800_000_000;
 const BOOT_SPLASH_FADE_NS: u64 = 350_000_000;
+/// The longest the splash waits for Linux: it must never keep anyone out.
+const LOAD_WAIT_NS: u64 = 30_000_000_000;
+const LOAD_USUAL_NS: u64 = 10_000_000_000;
 
+/// Linux, its apps' files and Aero are in memory (or won't come).
+fn everything_loaded() -> bool {
+    crate::svm::linux_loaded() && crate::brain::settled()
+}
+
+/// When the splash ends (0 until its fade has begun).
+static BOOT_SPLASH_END_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// The boot splash for this frame, or `None` once it is over: the view
 /// (progress and timing) and how far it has faded to dark (0 = not at all).
-/// When the splash ends (0 until its fade has begun): later than the usual
-/// length while the Linux guest is still starting, so its apps are ready
-/// when the desktop appears.
-static BOOT_SPLASH_END_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// The longest the splash waits for Linux, so a guest that never comes up
-/// cannot keep anyone from their desktop.
-const BOOT_LINUX_WAIT_NS: u64 = 60_000_000_000;
-/// The Linux boot stage the bar last saw, and when it got there.
-static SPLASH_STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(u8::MAX);
-static SPLASH_STAGE_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// The Linux guest is booting and its agent is not up yet.
-fn linux_starting() -> bool {
-    crate::svm::linux_ready() && !crate::svm::linux_agent_ready()
-}
-
-/// Where the bar stands while Linux boots: AerOS's own start fills the first
-/// third, then each milestone Linux reports on its console has its own
-/// stretch, and the bar eases through it (never quite reaching the next
-/// milestone's mark until Linux gets there).
-fn linux_splash_progress(own: u32, now: u64) -> u32 {
-    use core::sync::atomic::Ordering::Relaxed;
-    const MARKS: [u32; 7] = [330, 400, 540, 680, 780, 900, 1000];
-    let stage = crate::svm::linux_boot_stage().min(5);
-    if SPLASH_STAGE.swap(stage, Relaxed) != stage {
-        SPLASH_STAGE_NS.store(now, Relaxed);
-    }
-    let since = now.saturating_sub(SPLASH_STAGE_NS.load(Relaxed)) / 1_000_000;
-    let (from, to) = (MARKS[stage as usize], MARKS[stage as usize + 1]);
-    let creep = (to - from) as u64 * since / (since + 6_000) * 9 / 10;
-    (own * MARKS[0] / 1000).max(from + creep as u32)
-}
-
+/// It stays until Linux with its apps and Aero are loaded, so the first app
+/// opens at once.
 fn boot_splash(now: u64) -> Option<(crate::loading::LoadingView, u8)> {
     use core::sync::atomic::Ordering::Relaxed;
     let start = BOOT_SPLASH_START_NS.load(Relaxed);
@@ -8083,34 +9220,30 @@ fn boot_splash(now: u64) -> Option<(crate::loading::LoadingView, u8)> {
     let elapsed = now.saturating_sub(start);
     let fade_start = BOOT_SPLASH_NS - BOOT_SPLASH_FADE_NS;
     let mut end = BOOT_SPLASH_END_NS.load(Relaxed);
-    let waiting = end == 0 && linux_starting() && elapsed < BOOT_LINUX_WAIT_NS;
-    let stage = if waiting {
-        "Starting Linux apps"
-    } else {
-        "Starting AerOS"
-    };
-    if end == 0 && elapsed >= fade_start && !waiting {
+    let waits = elapsed < LOAD_WAIT_NS && !everything_loaded();
+    if end == 0 && elapsed >= fade_start && !waits {
+        serial::format(format_args!(
+            "AEROS_LOADED all={} after_ms={}\n",
+            everything_loaded(),
+            elapsed / 1_000_000
+        ));
         end = now.max(start + fade_start) + BOOT_SPLASH_FADE_NS;
         BOOT_SPLASH_END_NS.store(end, Relaxed);
     }
     if end != 0 && now >= end {
         return None;
     }
-    let done = (elapsed.min(fade_start) * 1000 / fade_start) as u32;
+    // Nears the end over the time a start usually takes, and fills up when
+    // everything is there.
+    let done = (elapsed.min(LOAD_USUAL_NS) * 1000 / LOAD_USUAL_NS) as u32;
     let inverse = 1000 - done;
-    let own = 1000 - inverse * inverse / 1000;
-    let target = if end != 0 {
-        1000
-    } else if waiting {
-        linux_splash_progress(own, now)
-    } else {
-        own
-    };
+    let own = 930 - 930 * inverse / 1000 * inverse / 1000;
+    let target = if end != 0 { 1000 } else { own };
     let progress = motion::tween(motion::tween_key(23, 0), target as i32, motion::SETTLE, now)
         .clamp(0, 1000) as u16;
     let view = crate::loading::LoadingView {
         kind: crate::loading::LoadingKind::System,
-        stage,
+        stage: "Starting AerOS",
         progress_permille: progress,
         elapsed_secs: (elapsed / 1_000_000_000) as u32,
         elapsed_ms: elapsed / 1_000_000,
@@ -8153,7 +9286,7 @@ fn draw_boot_splash(
 /// agent runs and leaves (bar filled) once it does.
 fn loading_overlay(state: &DesktopState, now: u64) -> Option<(crate::loading::LoadingView, u8)> {
     use core::sync::atomic::Ordering::Relaxed;
-    if !state.seamless.enabled || state.screen != Screen::Desktop {
+    if state.screen != Screen::Desktop || !state.seamless.enabled {
         LOADING_SINCE_NS.store(0, Relaxed);
         LOADING_DONE_NS.store(0, Relaxed);
         return None;
@@ -8205,9 +9338,83 @@ fn loading_overlay(state: &DesktopState, now: u64) -> Option<(crate::loading::Lo
 /// Whether the loading screen is on screen (or fading), so the desktop keeps
 /// repainting it for its animation.
 fn loading_animating(state: &DesktopState) -> bool {
-    state.seamless.enabled
-        && (LOADING_SINCE_NS.load(core::sync::atomic::Ordering::Relaxed) != 0
-            || !LINUX_SEEN_UP.load(core::sync::atomic::Ordering::Relaxed))
+    !OPENING_APP.lock().as_str().is_empty()
+        || state.seamless.enabled
+            && (LOADING_SINCE_NS.load(core::sync::atomic::Ordering::Relaxed) != 0
+                || !LINUX_SEEN_UP.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// "Opening Firefox..." until the app's window is there.
+fn draw_opening(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    ui_font: RasterFont,
+    top: i32,
+    now: u64,
+) {
+    let Some((name, elapsed, alpha)) = opening_app(now) else {
+        return;
+    };
+    let mut label = shell::Text::<48>::new();
+    let _ = if elapsed >= LAUNCH_WAIT_NS {
+        write!(label, "{} didn't open", name.as_str())
+    } else {
+        write!(label, "Opening {}...", name.as_str())
+    };
+    // A light that runs along the bar: nobody knows how long an app takes.
+    let at = (elapsed / 1_000_000 % 1_400) as i32;
+    draw_loading_pill(
+        painter,
+        layout,
+        ui_font,
+        label.as_str(),
+        (at - 400, at),
+        top,
+        alpha,
+    );
+}
+
+/// Where the pill of copying, moving or deleting files is: under the
+/// "Opening ..." pill if that is there.
+fn file_work_top(state: &DesktopState, now: u64) -> i32 {
+    let taken = opening_app(now).is_some() || loading_overlay(state, now).is_some();
+    pill_top(state, now) + if taken { 44 } else { 0 }
+}
+
+/// "Copying 120 items" with how far it is; a click on it stops the work.
+fn draw_file_work(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    ui_font: RasterFont,
+    state: &DesktopState,
+    now: u64,
+) {
+    let Some((label, permille, alpha)) = jobs::view(now) else {
+        return;
+    };
+    let top = file_work_top(state, now);
+    let run = (now / 1_000_000 % 1_400) as i32;
+    let filled = permille.map_or((run - 400, run), |permille| {
+        (
+            0,
+            motion::tween(motion::tween_key(32, 0), permille, motion::QUICK, now),
+        )
+    });
+    let height = layout.scale.logical(13);
+    let width = layout.scale.logical(192 - 56);
+    let mut room = [0u8; 96];
+    let label = fit_label(ui_font, label.as_str(), height, width, &mut room);
+    draw_loading_pill(painter, layout, ui_font, label, filled, top, alpha);
+    let slide = (255 - i32::from(alpha)) * 64 / 255;
+    centered_text(
+        painter,
+        layout,
+        ui_font,
+        Rect::new(DESIGN_WIDTH / 2 + 72, top - slide + 5, 18, 18),
+        "x",
+        12,
+        Color::rgb(210, 210, 214),
+    );
 }
 
 /// Linux is still booting when an app of its was opened.
@@ -8215,15 +9422,43 @@ fn draw_loading(
     painter: &mut Painter<'_>,
     layout: Layout,
     ui_font: RasterFont,
-    _mono_font: RasterFont,
-    _screen: Rect,
     view: &crate::loading::LoadingView,
+    top: i32,
+    alpha: u8,
+) {
+    let label = if view.is_slow() {
+        "Linux is taking a while..."
+    } else {
+        "Starting Linux..."
+    };
+    let filled = (0, i32::from(view.progress_permille).max(20));
+    draw_loading_pill(painter, layout, ui_font, label, filled, top, alpha);
+}
+
+/// Where a pill at the top goes: below the music island, if that is out.
+fn pill_top(state: &DesktopState, now: u64) -> i32 {
+    if !state.music_visible(now) {
+        return 14;
+    }
+    let (island, _) = state.music_hub_geometry(now);
+    (island.bottom() + 6).max(14)
+}
+
+/// The pill with `label` over a bar filled from one thousandth to another.
+#[allow(clippy::too_many_arguments)]
+fn draw_loading_pill(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    ui_font: RasterFont,
+    label: &str,
+    filled: (i32, i32),
+    top: i32,
     alpha: u8,
 ) {
     // A small pill that drops in from the top while Linux boots; the desktop
     // stays usable underneath and the app opens by itself when Linux is up.
     let slide = (255 - alpha as i32) * 64 / 255;
-    let pill = Rect::new(DESIGN_WIDTH / 2 - 96, 14 - slide, 192, 38);
+    let pill = Rect::new(DESIGN_WIDTH / 2 - 96, top - slide, 192, 38);
     let mut style = FrostStyle::CLEAR;
     style.blur_radius = 14;
     style.tint = Rgba::new(0, 0, 0, 96);
@@ -8239,11 +9474,6 @@ fn draw_loading(
         style,
         0x11b0_0001,
     );
-    let label = if view.is_slow() {
-        "Linux is taking a while..."
-    } else {
-        "Starting Linux..."
-    };
     centered_text(
         painter,
         layout,
@@ -8256,31 +9486,145 @@ fn draw_loading(
     let track = Rect::new(pill.x + 26, pill.y + 28, pill.width - 52, 3);
     let radii = layout.radii(CornerRadii::all(1));
     painter.fill_rounded_rect(layout.rect(track), radii, Rgba::new(255, 255, 255, 56));
-    let fill = (track.width * view.progress_permille as i32 / 1000).max(3);
-    painter.fill_rounded_rect(
-        layout.rect(Rect::new(track.x, track.y, fill, track.height)),
-        radii,
-        Rgba::new(255, 255, 255, 220),
-    );
+    let (from, to) = (filled.0.clamp(0, 1000), filled.1.clamp(0, 1000));
+    let (from, to) = (track.width * from / 1000, track.width * to / 1000);
+    if to > from {
+        painter.fill_rounded_rect(
+            layout.rect(Rect::new(track.x + from, track.y, to - from, track.height)),
+            radii,
+            Rgba::new(255, 255, 255, 220),
+        );
+    }
 }
 
-fn draw_seamless(painter: &mut Painter<'_>, layout: Layout, state: &DesktopState) {
-    let seam = &state.seamless;
-    let Some(windows) = crate::svm::linux_windows() else {
-        return; // the loading overlay covers this (see `loading_overlay`)
+impl DesktopState {
+    /// Sends each Linux window on its way when it opened, was minimized or
+    /// brought back, or changed size at once. True when one starts moving.
+    fn seam_glides(&mut self, layout: Layout, windows: &crate::svm::GuestWindows) -> bool {
+        let now = crate::time::monotonic_nanoseconds();
+        let mut started = false;
+        for index in 0..SEAM_SLOTS {
+            let slot = self.seamless.slots[index];
+            let seam = &self.seamless;
+            let Some(window) = windows.windows[..windows.count]
+                .iter()
+                .find(|window| window.id == slot.id && slot.id != 0)
+            else {
+                continue;
+            };
+            let hidden = seam.is_minimized(slot.id);
+            let steady = [seam.drag, seam.resize, seam.held, seam.pip].contains(&slot.id);
+            let to = if slot.glide.asked && slot.glide.moving(now) && !hidden {
+                slot.glide.to
+            } else if !hidden {
+                seam_geometry(layout, slot, window).chrome
+            } else if slot.glide.hidden {
+                slot.glide.to
+            } else {
+                layout.rect(panels::dock_place(window.app))
+            };
+            started |= self.seamless.slots[index]
+                .glide
+                .aim(to, hidden, steady, now);
+        }
+        if started {
+            self.motion_until_ns = self.motion_until_ns.max(now + SEAM_GLIDE_NS + 20_000_000);
+        }
+        started
+    }
+
+    /// Brings a Linux window back and to the front, with the keyboard.
+    fn show_linux_window(&mut self, id: u32) {
+        self.set_overlay(Overlay::None);
+        self.seamless.enabled = true;
+        self.seamless.restore_window(id);
+        self.linux_to_front(id);
+        crate::svm::linux_command(2, [id, 0, 0, 0], b"");
+    }
+
+    /// Takes over the guest's window list. A new window that got the keyboard
+    /// goes to the front, others stay below the AerOS window that is there;
+    /// when the one with the keyboard closes, the next below gets it.
+    fn seam_sync(&mut self, layout: Layout, windows: &crate::svm::GuestWindows) -> bool {
+        let before = self.seamless.focus;
+        let changed = self.seamless.sync(layout, windows);
+        let after = self.seamless.focus;
+        if after != 0 && after != before {
+            self.step_behind();
+        } else if self.app != DesktopApp::None {
+            self.lift(self.app);
+        } else if before != 0 && after == 0 {
+            self.promote_behind();
+        }
+        changed
+    }
+}
+
+/// A Linux window between two places: its frame and picture, stretched.
+fn draw_gliding(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    slot: SeamSlot,
+    window: &crate::svm::GuestWindow,
+    now: u64,
+) {
+    let place = slot.glide.place(now);
+    let shrunk =
+        (place.width * 1_000 / slot.glide.to.width.max(slot.glide.from.width).max(1)).min(1_000);
+    let scaled = |units: i32| layout.scale.logical(units) * shrunk / 1_000;
+    let plain = Rgba::opaque(217, 217, 217);
+    painter.fill_rounded_rect(place, CornerRadii::all(scaled(20)), plain);
+    let Some(surface) = crate::svm::linux_surface(window.id) else {
+        return;
     };
+    let content = place.expand(-if slot.max { 0 } else { scaled(6) });
+    // SAFETY: `linux_surface` checked the buffer lies in the pool.
+    unsafe {
+        painter.blit_stretched(
+            content,
+            surface.pixels,
+            surface.width.min(window.width as usize),
+            surface.height.min(window.height as usize),
+            surface.stride,
+        );
+    }
+    if !slot.max {
+        painter.cover_corners(content, CornerRadii::all(scaled(14)), plain);
+    }
+}
+
+fn draw_seam_window(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    state: &DesktopState,
+    windows: &crate::svm::GuestWindows,
+    id: u32,
+) {
+    let now = crate::time::monotonic_nanoseconds();
+    let seam = &state.seamless;
     let framebuffer = crate::svm::linux_framebuffer();
-    for &id in seam.order.iter().filter(|id| **id != 0) {
+    {
         let (Some(slot), Some(window)) = (
             seam.slot(id),
             windows.windows[..windows.count]
                 .iter()
                 .find(|window| window.id == id),
         ) else {
-            continue;
+            return;
         };
-        if seam.is_minimized(id) || seam.pip == id {
-            continue;
+        if seam.pip == id {
+            return;
+        }
+        if seam.dragged && (seam.drag == id || seam.held == id) {
+            let pointer = crate::mouse::state();
+            snap::draw_landing(painter, layout, Point::new(pointer.x, pointer.y));
+        }
+        if slot.glide.moving(now) {
+            draw_gliding(painter, layout, slot, window, now);
+            return;
+        }
+        if seam.is_minimized(id) {
+            return;
         }
         let geometry = seam_geometry(layout, slot, window);
         if slot.max {
@@ -8346,15 +9690,11 @@ fn draw_seamless(painter: &mut Painter<'_>, layout: Layout, state: &DesktopState
         }
         if !slot.max {
             // The app's own picture gets corners that follow the frame's.
-            painter.cover_corners(
-                geometry.content,
-                layout.radii(CornerRadii::all(14)),
-                Rgba::opaque(217, 217, 217),
-            );
+            cover_seam_corners(painter, layout, geometry.content);
         }
     }
-    let now = crate::time::monotonic_nanoseconds();
-    if seam.controls_shown(seam.hover, now)
+    if seam.hover == id
+        && seam.controls_shown(id, now)
         && let (Some(slot), Some(window)) = (
             seam.slot(seam.hover),
             windows.windows[..windows.count]
@@ -8379,7 +9719,7 @@ fn draw_seamless(painter: &mut Painter<'_>, layout: Layout, state: &DesktopState
 fn pip_rect(width: u32, height: u32) -> Rect {
     let w = 200;
     let h = (w * height as i32 / width.max(1) as i32).clamp(60, 150);
-    Rect::new(DESIGN_WIDTH - w - 14, DOCK_RECT.y - h - 16, w, h)
+    Rect::new(DESIGN_WIDTH - w - 14, dock_rect().y - h - 16, w, h)
 }
 
 fn draw_pip(painter: &mut Painter<'_>, layout: Layout, state: &DesktopState) {
@@ -8509,7 +9849,8 @@ fn seamless_pointer(
     };
     let active = state.screen == Screen::Desktop
         && state.overlay == Overlay::None
-        && state.permission.is_none()
+        && !state.card_open()
+        && !aeros_layer_open(state)
         && crate::svm::linux_ready();
     let windows = if active {
         crate::svm::linux_windows()
@@ -8523,13 +9864,18 @@ fn seamless_pointer(
     let layout = Layout::new(frame);
     let point = Point::new(pointer.x, pointer.y);
     if state.seamless.drag != 0 {
+        let id = state.seamless.drag;
         if pointer.left {
+            if !state.pull_from_half(layout, id, point) {
+                outcome.consumed = true;
+                return outcome;
+            }
             let origin = layout.to_logical(Point::new(
                 point.x - state.seamless.grab.0,
                 point.y - state.seamless.grab.1,
             ));
-            let id = state.seamless.drag;
             if let Some(slot) = state.seamless.slots.iter_mut().find(|slot| slot.id == id) {
+                state.seamless.dragged |= (slot.x, slot.y) != (origin.x, origin.y.max(0));
                 slot.x = origin.x;
                 slot.y = origin.y.max(0);
             }
@@ -8538,6 +9884,12 @@ fn seamless_pointer(
             return outcome;
         }
         state.seamless.drag = 0;
+        if state.seamless.dragged
+            && let Some(fit) = snap::edge_at(layout, point)
+        {
+            state.fit_linux_window(layout, id, fit);
+            outcome.redraw = true;
+        }
     }
     if state.seamless.resize != 0 {
         let id = state.seamless.resize;
@@ -8549,8 +9901,11 @@ fn seamless_pointer(
             // Physical pixels on the host are 1:1 with guest pixels here.
             let max_w = (windows.screen_width as i32 - window.x).max(120);
             let max_h = (windows.screen_height as i32 - window.y).max(80);
-            let width = (start_w as i32 + point.x - start_x).clamp(120, max_w) as u32;
-            let height = (start_h as i32 + point.y - start_y).clamp(80, max_h) as u32;
+            let axes = state.seamless.resize_axes;
+            let grow_x = if axes & 1 != 0 { point.x - start_x } else { 0 };
+            let grow_y = if axes & 2 != 0 { point.y - start_y } else { 0 };
+            let width = (start_w as i32 + grow_x).clamp(120, max_w) as u32;
+            let height = (start_h as i32 + grow_y).clamp(80, max_h) as u32;
             let (sent_w, sent_h, sent_at) = state.seamless.resize_sent;
             let now = tsc();
             let released = !pointer.left;
@@ -8578,8 +9933,7 @@ fn seamless_pointer(
             let area = layout.rect(pip_rect(window.width, window.height).expand(4));
             if area.contains(point) {
                 state.seamless.pip = 0;
-                state.seamless.raise(id);
-                state.seamless.focus = id;
+                state.linux_to_front(id);
                 outcome.consumed = true;
                 outcome.redraw = true;
                 return outcome;
@@ -8605,22 +9959,38 @@ fn seamless_pointer(
                     .slots
                     .iter_mut()
                     .find(|slot| slot.id == id && !slot.max)
-                    && (slot.x, slot.y) != (origin.x, origin.y.max(0))
+                    && chrome != Point::new(seam.held_chrome.0, seam.held_chrome.1)
+                    && (slot.half.is_some() || (slot.x, slot.y) != (origin.x, origin.y.max(0)))
                 {
+                    slot.half = None;
+                    seam.dragged = true;
                     slot.x = origin.x;
                     slot.y = origin.y.max(0);
                     outcome.redraw = true;
                 }
                 let (screen_w, screen_h) =
                     (windows.screen_width as i32, windows.screen_height as i32);
-                let target = (
-                    (point.x + seam.held_offset.0).clamp(0, screen_w - 1),
-                    (point.y + seam.held_offset.1).clamp(0, screen_h - 1),
+                // From where the window was when the button went down: an app
+                // that moves its own window must not feed back on itself.
+                let content = seam.held_content;
+                let target = seam_guest_point(
+                    point,
+                    content,
+                    seam.held_stretched,
+                    seam.held_guest,
+                    (window.width, window.height),
+                    (screen_w, screen_h),
+                );
+                let buttons = guest.click.buttons(
+                    pointer_buttons(pointer),
+                    guest.buttons,
+                    window.in_front(),
+                    crate::time::monotonic_nanoseconds(),
                 );
                 send_guest_pointer(
                     guest,
                     target,
-                    pointer_buttons(pointer),
+                    buttons,
                     (screen_w, screen_h),
                     (point.x, point.y),
                 );
@@ -8636,11 +10006,19 @@ fn seamless_pointer(
                     crate::svm::linux_command(4, [id, x, y, 0], b"");
                 }
                 state.seamless.held = 0;
+                if state.seamless.dragged
+                    && let Some(fit) = snap::edge_at(layout, point)
+                {
+                    state.fit_linux_window(layout, id, fit);
+                    outcome.redraw = true;
+                }
             }
             None => state.seamless.held = 0,
         }
     }
-    let hit = seam_hit(layout, &state.seamless, &windows, point);
+    // An AerOS window that is higher takes the pointer over its own area.
+    let above = state.height_at(layout, point);
+    let hit = seam_hit(layout, &state.seamless, &windows, point, above);
     outcome.on_window = hit.is_some();
     let now = crate::time::monotonic_nanoseconds();
     let zone = match hit {
@@ -8676,14 +10054,22 @@ fn seamless_pointer(
     }
     if press_edge {
         match hit {
-            Some(SeamHit::Grip(id)) => {
-                state.seamless.raise(id);
-                state.seamless.focus = id;
+            Some(SeamHit::Grip(id, axes)) => {
+                state.seamless.resize_axes = axes;
+                state.linux_to_front(id);
                 crate::svm::linux_command(2, [id, 0, 0, 0], b"");
                 if let Some(window) = windows.windows[..windows.count]
                     .iter()
                     .find(|window| window.id == id)
                 {
+                    // Sized by hand it is no half any more; it stays there.
+                    if let Some(slot) = state.seamless.slots.iter_mut().find(|slot| slot.id == id)
+                        && let Some(side) = slot.half.take()
+                    {
+                        let frame = snap::half_rect(layout, side);
+                        let origin = layout.to_logical(Point::new(frame.x, frame.y));
+                        (slot.x, slot.y) = (origin.x, origin.y);
+                    }
                     state.seamless.resize = id;
                     state.seamless.resize_from = (point.x, point.y, window.width, window.height);
                     state.seamless.resize_sent = (window.width, window.height, tsc());
@@ -8697,48 +10083,23 @@ fn seamless_pointer(
             }
             Some(SeamHit::Minimize(id)) => {
                 state.seamless.minimize(id);
+                state.promote_behind();
                 outcome.consumed = true;
                 outcome.redraw = true;
             }
             Some(SeamHit::Maximize(id)) => {
-                let screen = (windows.screen_width, windows.screen_height);
-                if let (Some(slot), Some(window)) = (
-                    state.seamless.slots.iter_mut().find(|slot| slot.id == id),
-                    windows.windows[..windows.count]
-                        .iter()
-                        .find(|window| window.id == id),
-                ) {
-                    slot.auto_max = false;
-                    if slot.max {
-                        slot.max = false;
-                        slot.manual = false;
-                        let (width, height) = slot.restore;
-                        crate::svm::linux_command(5, [id, width.max(120), height.max(80), 0], b"");
-                    } else {
-                        // Above the dock: the guest window gets that area's
-                        // shape, so it isn't stretched.
-                        slot.max = true;
-                        slot.manual = true;
-                        slot.restore = (window.width, window.height);
-                        let full = seam_max_rect(layout, true);
-                        let area = seam_max_rect(layout, false);
-                        let height = (screen.1 as u64 * area.height as u64
-                            / full.height.max(1) as u64)
-                            .clamp(80, screen.1.saturating_sub(1).max(80) as u64)
-                            as u32;
-                        crate::svm::linux_command(4, [id, 0, 0, 0], b"");
-                        crate::svm::linux_command(5, [id, screen.0, height, 0], b"");
-                    }
-                }
-                state.seamless.raise(id);
-                state.seamless.focus = id;
-                state.seamless.hover = 0;
+                let full = state.seamless.slot(id).is_some_and(|slot| slot.max);
+                let fit = if full {
+                    snap::Fit::Free
+                } else {
+                    snap::Fit::Full
+                };
+                state.fit_linux_window(layout, id, fit);
                 outcome.consumed = true;
                 outcome.redraw = true;
             }
             Some(SeamHit::Title(id)) => {
-                state.seamless.raise(id);
-                state.seamless.focus = id;
+                state.linux_to_front(id);
                 crate::svm::linux_command(2, [id, 0, 0, 0], b"");
                 if let (Some(slot), Some(window)) = (
                     state.seamless.slot(id),
@@ -8748,6 +10109,7 @@ fn seamless_pointer(
                 ) {
                     let geometry = seam_geometry(layout, slot, window);
                     state.seamless.drag = id;
+                    state.seamless.dragged = false;
                     state.seamless.grab =
                         (point.x - geometry.chrome.x, point.y - geometry.chrome.y);
                 }
@@ -8755,26 +10117,34 @@ fn seamless_pointer(
                 outcome.redraw = true;
             }
             Some(SeamHit::Content(id)) => {
-                state.seamless.raise(id);
-                state.seamless.focus = id;
+                state.linux_to_front(id);
                 if let (Some(slot), Some(window)) = (
                     state.seamless.slot(id),
                     windows.windows[..windows.count]
                         .iter()
                         .find(|window| window.id == id),
                 ) {
+                    if !window.in_front() {
+                        crate::svm::linux_command(2, [id, 0, 0, 0], b"");
+                    }
                     let geometry = seam_geometry(layout, slot, window);
                     let seam = &mut state.seamless;
                     seam.held = id;
+                    seam.dragged = false;
                     seam.held_guest = (window.x, window.y);
                     seam.held_chrome = (geometry.chrome.x, geometry.chrome.y);
-                    seam.held_offset =
-                        (window.x - geometry.content.x, window.y - geometry.content.y);
+                    seam.held_content = geometry.content;
+                    seam.held_stretched = slot.max;
                 }
                 outcome.consumed = true;
                 outcome.redraw = true;
             }
             None => {
+                // Linux doesn't see this click, which would close its menu.
+                if windows.popup_count > 0 {
+                    crate::svm::linux_feed_scancode(0x01);
+                    crate::svm::linux_feed_scancode(0x81);
+                }
                 if state.seamless.focus != 0 {
                     state.seamless.focus = 0;
                     outcome.redraw = true;
@@ -8792,14 +10162,26 @@ fn seamless_pointer(
     {
         let geometry = seam_geometry(layout, slot, window);
         let (screen_w, screen_h) = (windows.screen_width as i32, windows.screen_height as i32);
-        let target = (
-            (window.x + point.x - geometry.content.x).clamp(0, screen_w - 1),
-            (window.y + point.y - geometry.content.y).clamp(0, screen_h - 1),
+        let target = seam_guest_point(
+            point,
+            geometry.content,
+            slot.max,
+            (window.x, window.y),
+            (window.width, window.height),
+            (screen_w, screen_h),
         );
+        let pressed = pointer_buttons(pointer);
+        if pressed & !1 != 0 && guest.buttons == 0 && id != state.seamless.focus {
+            state.linux_to_front(id);
+            outcome.redraw = true;
+        }
+        let buttons = guest
+            .click
+            .buttons(pressed, guest.buttons, window.in_front(), now);
         send_guest_pointer(
             guest,
             target,
-            pointer_buttons(pointer),
+            buttons,
             (screen_w, screen_h),
             (point.x, point.y),
         );
@@ -8831,16 +10213,99 @@ fn seamless_frames() -> SeamFrames {
     let mut seen = SeamFrames::default();
     if let Some(windows) = crate::svm::linux_windows() {
         seen.generation = windows.generation;
-        for (slot, window) in seen
-            .frames
-            .iter_mut()
-            .zip(&windows.windows[..windows.count])
-        {
+        let shown = windows.windows[..windows.count]
+            .iter()
+            .chain(windows.popups());
+        for (slot, window) in seen.frames.iter_mut().zip(shown) {
             let frame = crate::svm::linux_surface(window.id).map_or(0, |surface| surface.frame);
             *slot = (window.id, frame);
         }
     }
     seen
+}
+
+/// Draws something small on the composed frame and shows only `area`.
+/// False when the whole desktop has to be drawn instead.
+fn draw_over_desktop(
+    frame: &mut FrameBuffer,
+    area: Rect,
+    draw: impl FnOnce(&mut Painter<'_>),
+) -> bool {
+    let screen = Rect::new(0, 0, frame.width() as i32, frame.height() as i32);
+    let Some(area) = area.intersect(screen) else {
+        return false;
+    };
+    let info = frame.info();
+    let required = info.stride.saturating_mul(info.height);
+    if required > screen_capacity() {
+        return false;
+    }
+    #[cfg(feature = "linux-drivers")]
+    let on_gpu = GPU_FRAME.load(Ordering::Acquire) && !crate::framebuffer::software_dimming();
+    #[cfg(not(feature = "linux-drivers"))]
+    let on_gpu = false;
+    if !on_gpu && SHADOW_STALE.load(Ordering::Acquire) {
+        return false;
+    }
+    let staging_info = FrameBufferInfo {
+        address: desktop_buffer().as_mut_ptr(),
+        size: required.saturating_mul(core::mem::size_of::<u32>()),
+        width: info.width,
+        height: info.height,
+        stride: info.stride,
+        format: info.format,
+    };
+    // SAFETY: the desktop's own back buffer, `required` pixels of it.
+    let mut staging = unsafe { FrameBuffer::new(staging_info) };
+    staging.track();
+    let mut painter = Painter::new(&mut staging);
+    painter.set_clip(area);
+    draw(&mut painter);
+    #[cfg(feature = "linux-drivers")]
+    if on_gpu {
+        return gpu_present(&staging);
+    }
+    frame.present_diff_region(
+        &staging,
+        &mut shadow_slice()[..required],
+        area.x as usize,
+        area.y as usize,
+        area.width as usize,
+        area.height as usize,
+    )
+}
+
+impl DesktopState {
+    /// Nothing of AerOS is drawn over the windows, and nothing moves.
+    fn nothing_over(&self, now: u64) -> bool {
+        !(self.idle.dark()
+            || self.screen != Screen::Desktop
+            || self.app_closing != DesktopApp::None
+                && now.saturating_sub(self.app_close_at_ns) < WINDOW_MORPH_NS
+            || self.overlay != Overlay::None
+            || !self.overlay_motion.settled(now)
+            || self.power_visible(now)
+            || self.power_action != shellui::PowerAction::None
+            || self.top_layers_active(now)
+            || now < self.motion_until_ns
+            || self.osk_open
+            || self.music_visible(now) && self.island_resting(now).is_none()
+            || now < self.shield_until_ns
+            || self.dock_label(now).is_some())
+    }
+}
+
+/// What `seamless_fast_present` copies of a window: where to, from which
+/// picture and place in it, and the frame's inside if that is rounded.
+type SeamPart = (Rect, crate::svm::GuestSurface, usize, usize, Option<Rect>);
+
+/// Gives an app's own picture corners that follow its window's.
+fn cover_seam_corners(painter: &mut Painter<'_>, layout: Layout, content: Rect) {
+    painter.cover_corners(
+        content,
+        layout.radii(CornerRadii::all(14)),
+        Rgba::opaque(217, 217, 217),
+    );
 }
 
 /// When only the pixels inside seamless windows changed and no part of the
@@ -8850,25 +10315,15 @@ fn seamless_frames() -> SeamFrames {
 /// nothing was presented (unchanged, or a full repaint is needed).
 fn seamless_fast_present(
     frame: &mut FrameBuffer,
+    fonts: &FontCatalog,
     state: &DesktopState,
     now: u64,
     seen: &mut SeamFrames,
 ) -> bool {
     let seam = &state.seamless;
     if !seam.enabled
-        || state.screen != Screen::Desktop
         || state.app != DesktopApp::None
-        || state.app_closing != DesktopApp::None
-            && now.saturating_sub(state.app_close_at_ns) < WINDOW_MORPH_NS
-        || state.overlay != Overlay::None
-        || !state.overlay_motion.settled(now)
-        || state.power_visible(now)
-        || state.power_action != shellui::PowerAction::None
-        || state.top_layers_active(now)
-        || now < state.motion_until_ns
-        || state.osk_open
-        || state.music_visible(now)
-        || now < state.shield_until_ns
+        || !state.nothing_over(now)
         || seam.drag != 0
         || seam.resize != 0
     {
@@ -8890,6 +10345,19 @@ fn seamless_fast_present(
     } else {
         Rect::new(0, 0, 0, 0)
     };
+    let dock_region = {
+        let full = layout.rect(DOCK_REGION);
+        full.intersect(screen).unwrap_or(full)
+    };
+    let corner = |button, side| {
+        if seam.covers_corner(side) {
+            Rect::new(0, 0, 0, 0)
+        } else {
+            layout.rect(button)
+        }
+    };
+    let dock_kept = fullscreen == 0
+        && LINUX_DOCK_KEY.load(Ordering::Acquire) == dock_key_of(layout, dock_region, state);
     let shell = if fullscreen != 0 {
         [Rect::new(0, 0, 0, 0); 4]
     } else if covering != 0 {
@@ -8908,23 +10376,28 @@ fn seamless_fast_present(
         ]
     } else {
         [
-            layout.rect(Rect::new(8, 350, 736, 108)),
-            layout.rect(menu::FEATHER),
-            layout.rect(menu::GEAR),
+            if dock_kept {
+                Rect::new(0, 0, 0, 0)
+            } else {
+                dock_region
+            },
+            corner(menu::FEATHER, snap::Side::Left),
+            corner(menu::GEAR, snap::Side::Right),
             hint,
         ]
     };
     if seam.controls_shown(seam.hover, now) {
         return false;
     }
-    let mut dirty: [Option<(Rect, crate::svm::GuestSurface, usize, usize)>;
-        crate::svm::GUEST_MAX_WINDOWS] = [None; crate::svm::GUEST_MAX_WINDOWS];
+    let mut dirty: [Option<SeamPart>; crate::svm::GUEST_MAX_WINDOWS] =
+        [None; crate::svm::GUEST_MAX_WINDOWS];
     for (index, &(id, frame_count)) in current.frames.iter().enumerate() {
         if id == 0
             || seen
                 .frames
                 .iter()
                 .any(|&(seen_id, seen_frame)| seen_id == id && seen_frame == frame_count)
+            || windows.popups().iter().any(|popup| popup.id == id)
         {
             continue;
         }
@@ -8949,6 +10422,7 @@ fn seamless_fast_present(
                 || shell
                     .iter()
                     .any(|area| area.intersect(geometry.content).is_some())
+                || state.covered_by_aeros(layout, slot.height, geometry.content)
             {
                 return false;
             }
@@ -8958,7 +10432,7 @@ fn seamless_fast_present(
                 height: surface.height.min(window.height as usize),
                 ..surface
             };
-            dirty[index] = Some((geometry.content, scaled, usize::MAX, 0));
+            dirty[index] = Some((geometry.content, scaled, usize::MAX, 0, None));
             continue;
         }
         let width = surface.width.min(window.width as usize) as i32;
@@ -8971,7 +10445,9 @@ fn seamless_fast_present(
             (content.x - whole.x) as usize,
             (content.y - whole.y) as usize,
         );
-        if shell.iter().any(|area| area.intersect(content).is_some()) {
+        if shell.iter().any(|area| area.intersect(content).is_some())
+            || state.covered_by_aeros(layout, slot.height, content)
+        {
             return false;
         }
         // Anything stacked above it covers part of it.
@@ -8996,7 +10472,17 @@ fn seamless_fast_present(
                 return false;
             }
         }
-        dirty[index] = Some((content, surface, sx, sy));
+        dirty[index] = Some((content, surface, sx, sy, Some(geometry.content)));
+    }
+    // Menus are on top of everything: again after what changed below them.
+    let mut menus: [Option<(Rect, crate::svm::GuestSurface)>; crate::svm::GUEST_MAX_POPUPS] =
+        [None; crate::svm::GUEST_MAX_POPUPS];
+    for (menu, place) in menus.iter_mut().zip(seam_popups(layout, seam, &windows)) {
+        if let Some((id, _, at)) = place
+            && let Some(surface) = crate::svm::linux_surface(id)
+        {
+            *menu = Some((at, surface));
+        }
     }
     let info = frame.info();
     let required = info.stride.saturating_mul(info.height);
@@ -9011,7 +10497,9 @@ fn seamless_fast_present(
         stride: info.stride,
         format: info.format,
     };
+    // SAFETY: the desktop's own back buffer, `required` pixels of it.
     let mut staging = unsafe { FrameBuffer::new(staging_info) };
+    staging.track();
     let shadow = &mut shadow_slice()[..required];
     #[cfg(feature = "linux-drivers")]
     wait_vblank_moving();
@@ -9022,7 +10510,7 @@ fn seamless_fast_present(
     if !on_gpu && SHADOW_STALE.load(Ordering::Acquire) {
         return false;
     }
-    for &(content, surface, sx, sy) in dirty.iter().flatten() {
+    for &(content, surface, sx, sy, rounded) in dirty.iter().flatten() {
         let full = Rect::new(content.x, content.y, content.width, content.height);
         // In bands, moving the pointer between them: a whole maximized
         // window is a long copy.
@@ -9054,6 +10542,9 @@ fn seamless_fast_present(
                     );
                 }
             }
+            if let Some(whole) = rounded {
+                cover_seam_corners(&mut painter, layout, whole);
+            }
         }
         if !on_gpu
             && !frame.present_diff_region(
@@ -9066,6 +10557,78 @@ fn seamless_fast_present(
             )
         {
             return false;
+        }
+    }
+    if dock_kept {
+        // SAFETY: only the desktop loop draws, and this is it.
+        let cache = unsafe { &*DOCK_CACHE.0.get() };
+        let mut painter = Painter::new(&mut staging);
+        for part in dirty
+            .iter()
+            .flatten()
+            .filter_map(|&(content, ..)| content.intersect(dock_region))
+        {
+            painter.write_region_keyed_in(dock_region, cache, DOCK_SKIP, part);
+            let _ = LINUX_DOCK_STALE_NS.compare_exchange(
+                0,
+                now.max(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+    for &(at, surface) in menus.iter().flatten() {
+        let mut painter = Painter::new(&mut staging);
+        // SAFETY: `linux_surface` checked the buffer lies in the pool.
+        unsafe {
+            painter.blit_scaled(
+                at,
+                surface.pixels,
+                surface.width,
+                surface.height,
+                surface.stride,
+            );
+        }
+    }
+    if let (Some(island), Some(font)) = (state.island_resting(now), fonts.ui()) {
+        // Over the parts that are new, so its shadow is laid once.
+        let island = layout.rect(island);
+        let new = dirty.iter().flatten().map(|&(content, ..)| content);
+        for part in new
+            .chain(menus.iter().flatten().map(|&(at, _)| at))
+            .filter_map(|part| part.intersect(island))
+        {
+            let mut painter = Painter::new(&mut staging);
+            painter.set_clip(part);
+            draw_music_hub(&mut painter, layout, font, state, now);
+            if !on_gpu {
+                let _ = frame.present_diff_region(
+                    &staging,
+                    shadow,
+                    part.x as usize,
+                    part.y as usize,
+                    part.width as usize,
+                    part.height as usize,
+                );
+            }
+        }
+    }
+    if !on_gpu {
+        // The dock's part and the menus came after the windows' own copies.
+        let late = dirty
+            .iter()
+            .flatten()
+            .filter_map(|&(content, ..)| content.intersect(dock_region))
+            .chain(menus.iter().flatten().map(|&(at, _)| at));
+        for part in late.filter_map(|part| part.intersect(screen)) {
+            let _ = frame.present_diff_region(
+                &staging,
+                shadow,
+                part.x as usize,
+                part.y as usize,
+                part.width as usize,
+                part.height as usize,
+            );
         }
     }
     if game_mode() {
@@ -9137,6 +10700,11 @@ fn linux_screen_signature(seamless: bool) -> u64 {
         }
         _ => sample(0, 0, width, height),
     }
+    for popup in windows.iter().flat_map(|windows| windows.popups()) {
+        let frame = crate::svm::linux_surface(popup.id).map_or(0, |surface| surface.frame);
+        frames =
+            (frames ^ ((popup.id as u64) << 32 | frame as u64)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
     if let Some(windows) = windows {
         hash = (hash ^ windows.generation as u64).wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -9144,6 +10712,9 @@ fn linux_screen_signature(seamless: bool) -> u64 {
 }
 
 fn present_desktop(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &DesktopState) -> bool {
+    if state.idle.dark() && idle::is_black() {
+        return true;
+    }
     let start = lag::now();
     let drawn = present_desktop_mode(frame, fonts, state, false);
     lag::since(lag::REDRAW, start);
@@ -9160,6 +10731,7 @@ fn wait_vblank_moving() {
         crate::scheduler::lend_kernel(VBLANK_LOOK_NS);
     });
     lag::since(lag::VBLANK, start);
+    prof_add(PROF_VBLANK, start);
     pump_cursor();
 }
 
@@ -9185,7 +10757,9 @@ fn present_desktop_mode(
         stride: info.stride,
         format: info.format,
     };
+    // SAFETY: the desktop's own back buffer, `required` pixels of it.
     let mut staging = unsafe { FrameBuffer::new(staging_info) };
+    staging.track();
     pump_cursor();
     let drawn = draw_desktop(&mut staging, fonts, state);
     draw_crosshair(&mut staging);
@@ -9195,16 +10769,30 @@ fn present_desktop_mode(
     #[cfg(feature = "linux-drivers")]
     {
         wait_vblank_moving();
+        if full {
+            crate::framebuffer::damage::touch_all();
+        }
+        let start = crate::time::monotonic_nanoseconds();
         if gpu_present(&staging) {
+            prof_add(PROF_PRESENT, start);
             return true;
         }
     }
+    let start = crate::time::monotonic_nanoseconds();
     let shadow = &mut shadow_slice()[..required];
-    if full || SHADOW_STALE.swap(false, Ordering::AcqRel) {
+    let mut areas = [(0, 0, 0, 0); PRESENT_AREAS];
+    let count = crate::framebuffer::damage::take(info.width, info.height, &mut areas);
+    let shown = if full || SHADOW_STALE.swap(false, Ordering::AcqRel) {
         frame.present_full(&staging, shadow)
-    } else {
+    } else if frame.brightness_changed() {
         frame.present_diff(&staging, shadow)
-    }
+    } else {
+        areas.iter().take(count).all(|&(x, y, width, height)| {
+            frame.present_diff_region(&staging, shadow, x, y, width, height)
+        })
+    };
+    prof_add(PROF_PRESENT, start);
+    shown
 }
 
 /// The element under the pointer (`hover_target`) and the one before it,
@@ -9230,7 +10818,9 @@ fn hover_target(state: &DesktopState, point: Point) -> u32 {
     }
     if state.screen == Screen::Desktop && state.overlay == Overlay::Quick {
         if panels::power_menu_open() || panels::quick_bounds(2).contains(point) {
-            if let Some(row) = (0..3).find(|&row| panels::power_menu_row(row).contains(point)) {
+            if let Some(row) = (0..panels::POWER_ITEMS.len())
+                .find(|&row| panels::power_menu_row(row).contains(point))
+            {
                 return id(6, 20 + row);
             }
             if panels::power_menu_zone().contains(point) {
@@ -9269,11 +10859,7 @@ fn hover_target(state: &DesktopState, point: Point) -> u32 {
         DesktopApp::Files => {
             let outer = window_base_rect(DesktopApp::Files);
             let parts = files_layout(outer);
-            if let Some(index) = (0..state
-                .files_entry_count
-                .min((FILES_GRID_COLUMNS * FILES_GRID_ROWS) as usize))
-                .find(|&index| files_cell(parts.grid, index).contains(point))
-            {
+            if let Some(index) = state.files_item_at(point) {
                 return id(2, index);
             }
             if let Some(index) = parts
@@ -9291,6 +10877,18 @@ fn hover_target(state: &DesktopState, point: Point) -> u32 {
         DesktopApp::Store if crate::store::get().detail.is_none() => {
             let base = window_base_rect(DesktopApp::Store);
             let store = crate::store::get();
+            if store.command_open {
+                return 0;
+            }
+            if let Some(slot) = (0..4).find(|&slot| store_tab_rect(base, slot).contains(point)) {
+                return id(5, 100 + slot);
+            }
+            if store_installed_rect(base).contains(point) {
+                return id(5, 104);
+            }
+            if store_command_button(base).contains(point) {
+                return id(5, 105);
+            }
             (0..crate::store::GRID_COLUMNS * crate::store::GRID_ROWS)
                 .find(|&slot| {
                     let (column, row) = (
@@ -9531,15 +11129,21 @@ fn pointer_light(
 /// Between two layers of a frame: programs waiting for the kernel get in. No
 /// lock may be held here, or one of them could wait for it for good.
 fn breathe() {
-    const BREATH_NS: u64 = 2_000_000;
-    const QUIET_NS: u64 = 200_000;
+    const BREATH_NS: u64 = 500_000;
+    const QUIET_NS: u64 = 100_000;
+    let start = crate::time::monotonic_nanoseconds();
     crate::scheduler::share_kernel(BREATH_NS, QUIET_NS);
+    prof_add(PROF_BREATHE, start);
 }
 
 fn draw_desktop(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &DesktopState) -> bool {
     let now = crate::time::monotonic_nanoseconds();
+    if state.idle.dark() {
+        idle::draw_black(frame);
+        return true;
+    }
     if state.screen == Screen::Desktop && state.bg_open {
-        draw_wallpaper(frame, None);
+        draw_wallpaper(frame);
         if let Some(ui_font) = fonts.ui() {
             let layout = Layout::new(frame);
             let mut painter = Painter::new(frame);
@@ -9576,9 +11180,19 @@ fn draw_desktop(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &DesktopSta
         panels::draw_context(&mut painter, layout, ui_font, state, now);
         menu::draw_menu(&mut painter, layout, ui_font, state, now);
         menu::draw_parcel(&mut painter, layout, ui_font, state, now);
-        switcher::draw_switcher(&mut painter, layout, ui_font, state, now);
+        switcher::draw_switcher(
+            &mut painter,
+            layout,
+            ui_font,
+            fonts.mono().unwrap_or(ui_font),
+            state,
+            now,
+        );
         aero::draw_aero(&mut painter, layout, ui_font, state, now);
+        tasks::draw_tasks(&mut painter, layout, ui_font, state);
+        secret::draw_secret(&mut painter, layout, ui_font, state, now);
         permission::draw_permission(&mut painter, layout, ui_font, state, now);
+        snip::draw_snip(&mut painter, layout, ui_font, screen_bounds, state);
     }
     if acting {
         shellui::draw_power_action(&mut painter, layout, ui_font, screen_bounds, state, now);
@@ -9617,56 +11231,10 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
     } else {
         None
     };
-    // Clip regions passed to draw_wallpaper are in PHYSICAL framebuffer
-    // pixels, so every logical rect here must go through layout.rect()
-    // before use — skipping that undersizes the clip whenever scale != 1x
-    // and leaves stale (un-erased) previous-frame pixels behind, which
-    // reads as ghosting/duplication while the element is moving.
-    let wallpaper_region = if scrolling {
-        let card = layout.rect(LOGIN_CARD);
-        Some(Rect::new(card.x, 0, card.width, frame.height() as i32))
-    } else if opening {
-        Some(layout.rect(window_motion_bounds(state.app, state.window_morph_from)))
-    } else if window_closing {
-        Some(layout.rect(window_motion_bounds(
-            state.app_closing,
-            Rect::new(0, 0, 0, 0),
-        )))
-    } else if sliding_overlay == Some(Overlay::Quick) {
-        // The spring overshoots to 1.2x around the gear, so clear that much.
-        let p = panels::QUICK_PANEL;
-        let grow = |v: i32, anchor: i32| anchor + (v - anchor) * 6 / 5;
-        let left = grow(p.x, QUICK_ANCHOR.x);
-        let top = grow(p.y, QUICK_ANCHOR.y);
-        let right = grow(p.x + p.width, QUICK_ANCHOR.x);
-        let bottom = grow(p.y + p.height, QUICK_ANCHOR.y);
-        Some(layout.rect(Rect::new(left, top, right - left, bottom - top).expand(28)))
-    } else if sliding_overlay == Some(Overlay::Apps) {
-        None
-    } else if let Some(overlay) = sliding_overlay {
-        let physical = layout.rect(overlay_panel_rect(overlay));
-        let extra = layout.scale.logical(OVERLAY_SLIDE_PX);
-        Some(Rect::new(
-            physical.x,
-            physical.y,
-            physical.width,
-            physical.height + extra,
-        ))
-    } else {
-        None
-    };
-    let wallpaper_region = if state.power_visible(now)
-        || state.power_action != shellui::PowerAction::None
-        || state.top_layers_active(now)
-    {
-        None
-    } else {
-        wallpaper_region
-    };
     if let Some((view, dark)) = boot_splash(now)
         && let (Some(ui_font), Some(mono_font)) = (fonts.ui(), fonts.mono())
     {
-        draw_wallpaper(frame, None);
+        // The splash is black all over: no wallpaper under it.
         let wallpaper = wallpaper_valid();
         let screen_bounds = Rect::new(0, 0, frame.width() as i32, frame.height() as i32);
         let mut painter = Painter::new(frame);
@@ -9681,15 +11249,6 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         );
         return wallpaper;
     }
-    let t_wall = crate::time::monotonic_nanoseconds();
-    draw_wallpaper(frame, wallpaper_region);
-    if wallpaper_region.is_some() && state.screen == Screen::Desktop {
-        for corner in [menu::FEATHER, menu::GEAR] {
-            draw_wallpaper(frame, Some(layout.rect(corner)));
-        }
-    }
-    prof_add(PROF_WALLPAPER, t_wall);
-    breathe();
     let wallpaper = wallpaper_valid();
     let Some(ui_font) = fonts.ui() else {
         return false;
@@ -9699,6 +11258,64 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
     };
     let screen_bounds = Rect::new(0, 0, frame.width() as i32, frame.height() as i32);
     let fade_alpha = screen_fade_alpha(state.screen_transition_at_ns, now);
+    // A settled app-switcher frame (many frosted buttons) never changes until
+    // the focus moves or the minute ticks, so the whole frame is replayed.
+    let panel_static = state.screen == Screen::Desktop
+        && state.overlay == Overlay::Apps
+        && !state.power_visible(now)
+        && !state.top_layers_active(now)
+        && !moving
+        && sliding_overlay.is_none()
+        && !opening
+        && !window_closing
+        && !state.clip_open
+        && !state.osk_open
+        && !state.music_visible(now)
+        && now >= state.volume_hud_until_ns + VOLUME_SLIDE_NS
+        && now >= state.shield_until_ns
+        && fade_alpha == 0
+        && !loading_animating(state)
+        && loading_overlay(state, now).is_none()
+        && state.overlay_motion.settled(now);
+    let screen_len = (frame_pixels(screen_bounds)).min(screen_capacity());
+    // Windows behind it are blurred and hold still while it is open: the
+    // picture is then good for this opening only.
+    let behind = if state.app == DesktopApp::None && !state.seamless.enabled {
+        0
+    } else {
+        state.overlay_open_at_ns.rotate_left(9) | 1 << 8
+    };
+    let panel_key = dock_cache_key(layout, screen_bounds)
+        ^ ((if state.focus_visible {
+            state.app_focus as u64 + 1
+        } else {
+            0
+        }) << 8)
+        ^ ((state.focus_visible as u64) << 20)
+        ^ (((launcher_slot_of(state.app_focus) / LAUNCHER_PAGE) as u64) << 52)
+        ^ ((crate::store::get().count as u64) << 24)
+        ^ (text_hash(state.launcher_query.as_str()) ^ state.launcher_typing as u64).rotate_left(40)
+        ^ 0x9a7e_0000
+        ^ behind;
+    let panel_cache = panel_buffer();
+    if panel_static
+        && screen_len == frame_pixels(screen_bounds)
+        && frame.info().stride == frame.width()
+        && PANEL_CACHE_KEY.load(Ordering::Acquire) == panel_key
+    {
+        let mut painter = Painter::new(frame);
+        // Only the tiles the last frame painted over come from the picture:
+        // a full copy for every step of a growing icon held the pointer back.
+        if painter.show_base(&panel_cache[..screen_len], panel_key | 1) {
+            pump_cursor();
+            draw_launcher_lift(&mut painter, layout, ui_font, state, now);
+            return wallpaper;
+        }
+    }
+    let t_wall = crate::time::monotonic_nanoseconds();
+    draw_wallpaper(frame);
+    prof_add(PROF_WALLPAPER, t_wall);
+    breathe();
     let mut painter = Painter::new(frame);
     if state.screen != Screen::Desktop {
         let session = if scrolling {
@@ -9763,57 +11380,36 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         }
         return wallpaper && session;
     }
-    // A settled app-switcher frame (many frosted buttons) never changes until
-    // the focus moves or the minute ticks, so the whole frame is replayed.
-    let panel_static = state.overlay == Overlay::Apps
-        && !state.power_visible(now)
-        && !state.top_layers_active(now)
-        && !moving
-        && sliding_overlay.is_none()
-        && state.app == DesktopApp::None
-        && !window_closing
-        && !state.seamless.enabled
-        && !state.clip_open
-        && !state.osk_open
-        && !state.music_visible(now)
-        && now >= state.volume_hud_until_ns + VOLUME_SLIDE_NS
-        && now >= state.shield_until_ns
-        && fade_alpha == 0
-        && loading_overlay(state, now).is_none()
-        && state.overlay_motion.settled(now);
-    let screen_len = (frame_pixels(screen_bounds)).min(screen_capacity());
-    let panel_key = dock_cache_key(layout, screen_bounds)
-        ^ ((if state.focus_visible {
-            state.app_focus as u64 + 1
-        } else {
-            0
-        }) << 8)
-        ^ ((state.focus_visible as u64) << 20)
-        ^ (((launcher_slot_of(state.app_focus) / LAUNCHER_PAGE) as u64) << 52)
-        ^ ((crate::store::get().count as u64) << 24)
-        ^ (text_hash(state.launcher_query.as_str()) ^ state.launcher_typing as u64).rotate_left(40)
-        ^ 0x9a7e_0000;
-    let panel_cache = panel_buffer();
-    if panel_static
-        && screen_len == frame_pixels(screen_bounds)
-        && PANEL_CACHE_KEY.load(Ordering::Acquire) == panel_key
-        && painter.write_region(screen_bounds, &panel_cache[..screen_len])
-    {
-        draw_launcher_lift(&mut painter, layout, ui_font, state, now);
-        return wallpaper;
-    }
     if state.seamless.covering() == 0 {
-        icons::draw(&mut painter, layout, ui_font, state, wallpaper_region);
+        icons::draw(&mut painter, layout, ui_font, state);
     }
     let t_window = crate::time::monotonic_nanoseconds();
-    if state.seamless.enabled {
-        draw_seamless(&mut painter, layout, state);
-    }
-    for app in state.behind.iter().rev().copied() {
-        if app == DesktopApp::None || app == state.app {
+    // Without the list there is the loading overlay (see `loading_overlay`).
+    let linux = crate::svm::linux_windows();
+    let stack = state.stack();
+    for (index, (_, window)) in stack.iter().enumerate() {
+        let app = match *window {
+            StackedWindow::AerOs(app) => app,
+            StackedWindow::Linux(id) => {
+                if let Some(windows) = &linux {
+                    draw_seam_window(&mut painter, layout, state, windows, id);
+                }
+                continue;
+            }
+        };
+        // Nothing of it shows below a maximized window.
+        let place = layout.rect(window_base_rect(app));
+        let area = seam_max_rect(layout, false);
+        if stack.iter().skip(index + 1).any(|(_, window)| {
+            matches!(*window, StackedWindow::Linux(id)
+                if linux.is_some()
+                    && !state.seamless.is_minimized(id)
+                    && state.seamless.slot(id).is_some_and(|slot| slot.max && !slot.glide.moving(now)))
+        }) && place.intersect(area) == Some(place)
+        {
             continue;
         }
-        let mut back = *state;
+        let mut back = state.clone();
         back.app = app;
         back.window_open_at_ns = 0;
         back.app_closing = DesktopApp::None;
@@ -9822,7 +11418,7 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
     if state.app != DesktopApp::None {
         let _ = draw_window(&mut painter, layout, ui_font, mono_font, state, now, false);
     } else if window_closing {
-        let mut closing_state = *state;
+        let mut closing_state = state.clone();
         closing_state.app = state.app_closing;
         let _ = draw_window(
             &mut painter,
@@ -9895,15 +11491,22 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         && !state.clip_open;
     let dock_cacheable = dock_base_stable && dock_is_settled(state, now);
     let dock_region = {
-        let full = layout.rect(Rect::new(8, 350, 736, 108));
+        let full = layout.rect(DOCK_REGION);
         full.intersect(screen_bounds).unwrap_or(full)
     };
-    let dock_key = dock_cache_key(layout, dock_region)
-        ^ ((state.app as u64 + 1) << 8)
-        ^ ((state.focus_visible as u64) << 20)
-        ^ ((state.dock_focus as u64) << 24)
-        ^ ((is_maximized(state.app) as u64) << 30)
-        ^ ((state.hover_index.wrapping_add(1) as u64) << 34);
+    // Over Linux windows the glass shows what moves below it. What is kept
+    // here is for `seamless_fast_present`, which brings it up to date soon.
+    let over_linux = state.seamless.enabled
+        && state.app == DesktopApp::None
+        && state.overlay == Overlay::None
+        && sliding_overlay.is_none()
+        && !window_closing
+        && !opening
+        && !state.clip_open
+        && dock_is_settled(state, now);
+    LINUX_DOCK_KEY.store(0, Ordering::Release);
+    LINUX_DOCK_STALE_NS.store(0, Ordering::Release);
+    let dock_key = dock_key_of(layout, dock_region, state);
     let cache = unsafe { &mut *DOCK_CACHE.0.get() };
     let cache_len = (dock_region.width.max(0) as usize) * (dock_region.height.max(0) as usize);
     let (dock, controls) = if (state.seamless.enabled && state.seamless.fullscreen() != 0)
@@ -9921,7 +11524,7 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         // The cache keeps only what the dock changed, so a live wallpaper
         // keeps moving around it instead of freezing in the dock's rectangle.
         let base = unsafe { &mut *DOCK_BASE.0.get() };
-        let based = dock_cacheable
+        let based = (dock_cacheable || over_linux)
             && !moving
             && cache_len <= cache.len()
             && painter.read_region(dock_region, &mut base[..cache_len]);
@@ -9935,18 +11538,36 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
             now,
         );
         if based && painter.read_region(dock_region, &mut cache[..cache_len]) {
-            for (pixel, under) in cache[..cache_len].iter_mut().zip(&base[..cache_len]) {
-                if pixel == under {
+            let glass = layout.rect(dock_rect());
+            let row = dock_region.width.max(1) as usize;
+            let pixels = cache[..cache_len].iter_mut().zip(&base[..cache_len]);
+            for (index, (pixel, under)) in pixels.enumerate() {
+                // The glass itself stays whole: text moving below it must not
+                // show through where both happened to have one colour.
+                let covered = over_linux
+                    && in_capsule(
+                        glass,
+                        dock_region.x + (index % row) as i32,
+                        dock_region.y + (index / row) as i32,
+                    );
+                if pixel == under && !covered {
                     *pixel = DOCK_SKIP;
                 }
             }
-            DOCK_CACHE_KEY.store(dock_key, Ordering::Release);
+            if over_linux {
+                DOCK_CACHE_KEY.store(0, Ordering::Release);
+                LINUX_DOCK_KEY.store(dock_key, Ordering::Release);
+            } else {
+                DOCK_CACHE_KEY.store(dock_key, Ordering::Release);
+            }
         }
         result
     };
+    draw_dock_label(&mut painter, layout, ui_font, state, now);
     prof_add(PROF_DOCK, t_dock);
     if state.seamless.enabled {
         draw_pip(&mut painter, layout, state);
+        draw_seam_popups(&mut painter, layout, state);
     }
     if menu::corners_shown(state, sliding_overlay) {
         menu::draw_corners(&mut painter, layout, state);
@@ -9962,6 +11583,9 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
             state.usb_confirm_focus,
         );
     }
+    if let Some(clash) = &state.clash {
+        clash::draw(&mut painter, layout, ui_font, clash, state.clash_focus);
+    }
     // The keyboard sits over everything, dock included.
     if state.osk_open {
         draw_osk(&mut painter, layout, ui_font, state);
@@ -9971,11 +11595,14 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
             &mut painter,
             layout,
             ui_font,
-            mono_font,
-            screen_bounds,
             &view,
+            pill_top(state, now),
             alpha,
         );
+    } else {
+        draw_opening(&mut painter, layout, ui_font, pill_top(state, now), now);
+        draw_file_work(&mut painter, layout, ui_font, state, now);
+        drag::draw_held(&mut painter, layout, ui_font, state);
     }
     if panel_static
         && screen_len == frame_pixels(screen_bounds)
@@ -9987,6 +11614,7 @@ fn draw_desktop_base(frame: &mut FrameBuffer, fonts: &FontCatalog, state: &Deskt
         && sliding_overlay.is_none()
         && !state.osk_open
         && !state.power_visible(now)
+        && !loading_animating(state)
         && loading_overlay(state, now).is_none()
     {
         draw_launcher_lift(&mut painter, layout, ui_font, state, now);
@@ -10022,14 +11650,6 @@ fn shift_layout_y(layout: Layout, logical_dy: i32) -> Layout {
         .y
         .saturating_add(layout.scale.logical(logical_dy));
     shifted
-}
-
-fn overlay_panel_rect(overlay: Overlay) -> Rect {
-    if overlay == Overlay::Apps {
-        LAUNCHER_PANEL
-    } else {
-        panels::QUICK_PANEL
-    }
 }
 
 /// 0 = fully hidden (before opening / end of closing), 1000 = fully shown
@@ -10085,24 +11705,6 @@ fn window_origin(app: DesktopApp, base: Rect) -> Rect {
         base.y + (base.height - height) / 2,
         width,
         height,
-    )
-}
-
-/// Everything a window covers while it morphs to or from its origin.
-fn window_motion_bounds(app: DesktopApp, morph_from: Rect) -> Rect {
-    let base = window_base_rect(app);
-    let from = if morph_from.width > 0 {
-        morph_from
-    } else {
-        window_origin(app, base)
-    };
-    let x = base.x.min(from.x) - 12;
-    let y = base.y.min(from.y) - 12;
-    Rect::new(
-        x,
-        y,
-        base.right().max(from.right()) + 12 - x,
-        base.bottom().max(from.bottom()) + 12 - y,
     )
 }
 
@@ -10239,7 +11841,7 @@ fn draw_dock(
 ) -> (bool, bool) {
     let moving = MOTION_CHEAP.load(Ordering::Relaxed);
     let region = {
-        let full = layout.rect(Rect::new(8, 350, 736, 108));
+        let full = layout.rect(DOCK_REGION);
         full.intersect(Rect::new(
             0,
             0,
@@ -10250,6 +11852,7 @@ fn draw_dock(
     };
     let base_len = (region.width.max(0) as usize) * (region.height.max(0) as usize);
     let base_key = dock_cache_key(layout, region)
+        ^ (u64::from(dock_slots_milli(now_ns)) << 44)
         ^ ((state.app as u64 + 1) << 8)
         ^ ((is_maximized(state.app) as u64) << 30)
         ^ ((state.overlay == Overlay::Apps) as u64) << 40
@@ -10263,8 +11866,8 @@ fn draw_dock(
         controls &= frost(
             painter,
             layout,
-            DOCK_CLOCK,
-            CornerRadii::all(DOCK_CLOCK.height / 2),
+            dock_clock(),
+            CornerRadii::all(dock_clock().height / 2),
             time_style(),
             0xaed0_0002,
         )
@@ -10284,8 +11887,8 @@ fn draw_dock(
         let capsule = frost(
             painter,
             layout,
-            DOCK_RECT,
-            CornerRadii::all(DOCK_RECT.height / 2),
+            dock_rect(),
+            CornerRadii::all(dock_rect().height / 2),
             dock_style(),
             0xaed0_0001,
         )
@@ -10293,8 +11896,8 @@ fn draw_dock(
         controls &= frost(
             painter,
             layout,
-            DOCK_CLOCK,
-            CornerRadii::all(DOCK_CLOCK.height / 2),
+            dock_clock(),
+            CornerRadii::all(dock_clock().height / 2),
             time_style(),
             0xaed0_0002,
         )
@@ -10314,6 +11917,9 @@ fn draw_dock(
         capsule
     };
     for (index, &kind) in DOCK_KINDS.iter().enumerate() {
+        if dock_off(index) {
+            continue;
+        }
         let press_at = state.dock_press_ns[index];
         let release_at = state.dock_release_ns[index];
         let held = press_at != 0 && now_ns < release_at;
@@ -10341,13 +11947,14 @@ fn draw_dock(
         let mut icon_rect = dock_icon_rect(index);
         icon_rect.y += fall_offset;
         let lit = (state.focus_visible && state.dock_focus == index)
-            || (opens != DesktopApp::None && state.app == opens);
+            || (opens != DesktopApp::None && state.app == opens)
+            || (index == DOCK_TRASH && over_trash(state));
         let tile = if held {
             icon_rect.expand(-2)
         } else {
             icon_rect
         };
-        draw_app_tile(painter, layout, tile);
+        draw_tile_for(painter, layout, Some(kind), tile);
         if lit {
             painter.stroke_rounded_rect(
                 layout.rect(tile.expand(3)),
@@ -10358,17 +11965,30 @@ fn draw_dock(
         }
         draw_icon(painter, layout, kind, tile);
         if opens != DesktopApp::None && state.app_is_open(opens) {
-            let center = icon_rect.x + DOCK_ICON_SIZE / 2;
-            painter.fill_rounded_rect(
-                layout.rect(Rect::new(
-                    center - 6,
-                    DOCK_ICON_Y + DOCK_ICON_SIZE + 1,
-                    12,
-                    4,
-                )),
-                layout.radii(CornerRadii::all(2)),
-                Rgba::new(40, 40, 40, 235),
-            );
+            draw_dock_dot(painter, layout, icon_rect);
+        }
+    }
+    let mut pinned = [0; crate::settings::DOCK_MAX];
+    let count = dock_pinned(&mut pinned);
+    dock_retarget(dock_icon_count(), now_ns);
+    for (slot, &index) in pinned[..count].iter().enumerate() {
+        let place = DOCK_BUTTONS.len() + slot;
+        let mut tile = dock_pinned_rect(slot);
+        tile.y -= state.dock_lift(place, now_ns);
+        if state.dock_press_ns[place] != 0 && now_ns < state.dock_release_ns[place] {
+            tile = tile.expand(-2);
+        }
+        draw_app_tile(painter, layout, tile);
+        draw_store_icon(
+            painter,
+            layout,
+            font,
+            tile.expand(-(tile.width * 9 / 65)),
+            launcher_name(index),
+            index,
+        );
+        if panels::linux_windows_of(index)[0].is_some() {
+            draw_dock_dot(painter, layout, tile);
         }
     }
     let time = time_text();
@@ -10377,19 +11997,19 @@ fn draw_dock(
         painter,
         layout,
         font,
-        Rect::new(DOCK_CLOCK.x, DOCK_CLOCK.y, 97, DOCK_CLOCK.height),
+        Rect::new(dock_clock().x, dock_clock().y, 80, dock_clock().height),
         time.as_str(),
-        15,
+        13,
         Color::rgb(255, 255, 255),
     );
-    let divider = DOCK_CLOCK.x + 97;
+    let divider = dock_clock().x + 80;
     painter.fill_rounded_rect(
-        layout.rect(Rect::new(divider, DOCK_CLOCK.y + 5, 6, 34)),
+        layout.rect(Rect::new(divider, dock_clock().y + 4, 6, 26)),
         layout.radii(CornerRadii::all(3)),
         Rgba::new(235, 247, 250, 120),
     );
     painter.fill_rounded_rect(
-        layout.rect(Rect::new(divider + 4, DOCK_CLOCK.y + 5, 2, 34)),
+        layout.rect(Rect::new(divider + 4, dock_clock().y + 4, 2, 26)),
         layout.radii(CornerRadii::all(1)),
         Rgba::new(32, 57, 66, 60),
     );
@@ -10399,27 +12019,58 @@ fn draw_dock(
         font,
         Rect::new(
             divider + 6,
-            DOCK_CLOCK.y,
-            DOCK_CLOCK.right() - divider - 6,
-            DOCK_CLOCK.height,
+            dock_clock().y,
+            dock_clock().right() - divider - 6,
+            dock_clock().height,
         ),
         date.as_str(),
-        14,
+        12,
         Color::rgb(255, 255, 255),
     );
-    // An open window has the keyboard, and the window would half cover it.
-    if state.focus_visible && outer && state.app == DesktopApp::None {
-        let center = dock_icon_rect(state.dock_focus).x + DOCK_ICON_SIZE / 2;
-        draw_hint_pill(
-            painter,
-            layout,
-            font,
-            Point::new(center, DOCK_RECT.y - 13),
-            DOCK_NAMES[state.dock_focus],
-        );
-    }
     controls &= dock_layout_valid();
     (surface, controls)
+}
+
+/// The mark under a dock icon whose app is open.
+fn draw_dock_dot(painter: &mut Painter<'_>, layout: Layout, icon: Rect) {
+    let center = icon.x + icon.width / 2;
+    painter.fill_rounded_rect(
+        layout.rect(Rect::new(
+            center - 6,
+            DOCK_ICON_Y + DOCK_ICON_SIZE + 1,
+            12,
+            4,
+        )),
+        layout.radii(CornerRadii::all(2)),
+        Rgba::new(40, 40, 40, 235),
+    );
+}
+
+/// The name of the dock icon the pointer rests on. It sits above the part of
+/// the screen the dock is kept for, so it is drawn with every frame.
+fn draw_dock_label(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    state: &DesktopState,
+    now: u64,
+) {
+    let Some(index) = state.dock_label(now) else {
+        return;
+    };
+    let name = dock_place_name(index);
+    if name.is_empty() {
+        return;
+    }
+    let icon = dock_place_rect(index);
+    let center = icon.x + icon.width / 2;
+    draw_hint_pill(
+        painter,
+        layout,
+        font,
+        Point::new(center, dock_rect().y - 13),
+        name,
+    );
 }
 
 fn draw_hint_pill(
@@ -10545,6 +12196,7 @@ fn draw_app_switcher_tiles(
     let mut shown = [0; LAUNCHER_PAGE];
     let count = launcher_shown(state, &mut shown);
     for (slot, &index) in shown[..count].iter().enumerate() {
+        pump_cursor();
         let fall = if opening {
             app_icon_fall_offset(panel_opened_at_ns, index, now_ns)
         } else {
@@ -10552,7 +12204,12 @@ fn draw_app_switcher_tiles(
         };
         let icon_layout = shift_layout_y(layout, fall);
         let tile = launcher_tile(slot);
-        draw_app_tile(painter, icon_layout, tile);
+        draw_tile_for(
+            painter,
+            icon_layout,
+            LAUNCHER_BUILTINS.get(index).map(|&(_, kind)| kind),
+            tile,
+        );
         if state.focus_visible && state.app_focus == index {
             painter.stroke_rounded_rect(
                 icon_layout.rect(tile.expand(3)),
@@ -10563,12 +12220,20 @@ fn draw_app_switcher_tiles(
         }
         let label = Rect::new(tile.x - 8, tile.bottom() + 2, tile.width + 16, 14);
         let shadow = Rect::new(label.x + 1, label.y + 1, label.width, label.height);
+        let mut room = [0u8; 96];
+        let name = fit_label(
+            font,
+            launcher_name(index),
+            icon_layout.scale.logical(11),
+            icon_layout.rect(label).width,
+            &mut room,
+        );
         centered_text(
             painter,
             icon_layout,
             font,
             shadow,
-            launcher_name(index),
+            name,
             11,
             Color::rgb(0, 0, 0),
         );
@@ -10577,7 +12242,7 @@ fn draw_app_switcher_tiles(
             icon_layout,
             font,
             label,
-            launcher_name(index),
+            name,
             11,
             Color::rgb(245, 248, 250),
         );
@@ -10718,7 +12383,12 @@ fn draw_lifted_tile(
         Point::new(tile.x + tile.width / 2, tile.bottom()),
         milli,
     );
-    draw_app_tile(painter, grown, tile);
+    draw_tile_for(
+        painter,
+        grown,
+        LAUNCHER_BUILTINS.get(index).map(|&(_, kind)| kind),
+        tile,
+    );
     if state.focus_visible && state.app_focus == index {
         painter.stroke_rounded_rect(
             grown.rect(tile.expand(3)),
@@ -10754,6 +12424,10 @@ fn draw_app_tile(painter: &mut Painter<'_>, layout: Layout, tile: Rect) {
 }
 
 fn draw_icon(painter: &mut Painter<'_>, layout: Layout, kind: usize, bounds: Rect) {
+    if let Some(art) = app_icon(kind) {
+        painter.draw_rgba_scaled(layout.rect(bounds), art, APP_ICON_SIZE, APP_ICON_SIZE);
+        return;
+    }
     // Atlas art for every app; a blank tile falls back to the glyphs below.
     let icon_index = match kind {
         0 => Some(0),
@@ -10762,7 +12436,7 @@ fn draw_icon(painter: &mut Painter<'_>, layout: Layout, kind: usize, bounds: Rec
         3 => Some(2),
         4 => Some(3),
         5 => Some(4),
-        6 => Some(if trash_has_items() { 28 } else { 5 }),
+        6 => Some(if trash::holds_items() { 28 } else { 5 }),
         7 => Some(6),
         8 => Some(29),
         9 => Some(32),
@@ -10847,6 +12521,7 @@ fn can_maximize(app: DesktopApp) -> bool {
             | DesktopApp::Linux
             | DesktopApp::Files
             | DesktopApp::Notes
+            | DesktopApp::Web
     )
 }
 
@@ -10863,8 +12538,8 @@ fn terminal_tab(window: Rect) -> Rect {
 /// black tab pill and a "+".
 /// Screen time this session: milliseconds each app was in front while the
 /// user was active (input in the last five minutes), by `DesktopApp`.
-static SCREEN_TIME_MS: [core::sync::atomic::AtomicU64; 10] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 10];
+static SCREEN_TIME_MS: [core::sync::atomic::AtomicU64; 11] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 11];
 /// The daily limit in minutes (0 = none) and whether its reminder was shown.
 static SCREEN_LIMIT_MINUTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SCREEN_LIMIT_WARNED: core::sync::atomic::AtomicBool =
@@ -10877,7 +12552,7 @@ const SCREEN_TIME_APPS: [(DesktopApp, &str); 8] = [
     (DesktopApp::Files, "Files"),
     (DesktopApp::Notes, "Notes"),
     (DesktopApp::Trash, "Trash"),
-    (DesktopApp::Terminal, "Terminal"),
+    (DesktopApp::Terminal, "AerOS Terminal"),
     (DesktopApp::Linux, "Linux"),
     (DesktopApp::Store, "Store"),
 ];
@@ -11189,7 +12864,7 @@ fn draw_terminal_chrome(painter: &mut Painter<'_>, layout: Layout, font: RasterF
         layout,
         font,
         Point::new(tab.x + 24, tab.y + 11),
-        "Terminal",
+        "AerOS Terminal",
         14,
         Color::rgb(theme.label.0, theme.label.1, theme.label.2),
     );
@@ -11225,7 +12900,11 @@ fn draw_terminal_chrome(painter: &mut Painter<'_>, layout: Layout, font: RasterF
 /// maximize, close), as touch-sized hit boxes.
 fn window_control_rects(app: DesktopApp, window: Rect) -> (Rect, Rect, Rect) {
     let (close_x, centre_y, spacing) = window_controls_anchor(app, window);
-    let box_at = |steps: i32| Rect::new(close_x - steps * spacing - 12, centre_y - 12, 24, 24);
+    let half = (spacing / 2).min(12);
+    let box_at = |steps: i32| {
+        let x = close_x - steps * spacing - half;
+        Rect::new(x, centre_y - 12, half * 2, 24)
+    };
     (box_at(2), box_at(1), box_at(0))
 }
 
@@ -11240,6 +12919,8 @@ fn window_controls_anchor(app: DesktopApp, window: Rect) -> (i32, i32, i32) {
         DesktopApp::Files => (window.right() - 22, window.y + 22, 24),
         // Left of the pencil, which sits in the title's right end.
         DesktopApp::Photos => (window.right() - 50, window.y + 14, 24),
+        // At the left, where its design has them: a web page fills the rest.
+        DesktopApp::Web => (window.x + 51, window.y + 14, 18),
         _ => (window.right() - 20, window.y + 14, 26),
     }
 }
@@ -11273,7 +12954,7 @@ fn window_shift(app: DesktopApp) -> Point {
 fn move_window(app: DesktopApp, at: Point) {
     let home = window_home_rect(app);
     let x = at.x.clamp(60 - home.width, DESIGN_WIDTH - 60);
-    let y = at.y.clamp(0, 330);
+    let y = at.y.clamp(0, DOCK_TOP - 46);
     let (dx, dy) = (
         (x - home.x) as i16 as u16 as u32,
         (y - home.y) as i16 as u16 as u32,
@@ -11286,7 +12967,12 @@ fn move_window(app: DesktopApp, at: Point) {
 /// Where a window can be dragged from: its top edge, left of its buttons
 /// (none while it fills the screen).
 fn window_handle(app: DesktopApp) -> Option<Rect> {
-    if app == DesktopApp::None || app == DesktopApp::Browser || is_maximized(app) {
+    // The new browser says itself where it is held.
+    if matches!(
+        app,
+        DesktopApp::None | DesktopApp::Browser | DesktopApp::Web
+    ) || is_maximized(app)
+    {
         return None;
     }
     let window = window_base_rect(app);
@@ -11340,26 +13026,36 @@ fn window_base_rect(app: DesktopApp) -> Rect {
         return Rect::new(0, 0, 752, 458);
     }
     if is_maximized(app) {
-        return Rect::new(10, 10, 732, 354);
+        return Rect::new(10, 10, 732, DOCK_TOP - 22);
     }
     let home = window_home_rect(app);
     let shift = window_shift(app);
     Rect::new(home.x + shift.x, home.y + shift.y, home.width, home.height)
 }
 
-/// A window's usual place.
+/// A window's usual place: in the middle of the space above the dock.
 fn window_home_rect(app: DesktopApp) -> Rect {
-    match app {
+    let place = match app {
         DesktopApp::Terminal => Rect::new(121, 31, 510, 320),
         DesktopApp::Files => Rect::new(70, 36, 610, 300),
         DesktopApp::Notes => Rect::new(233, 29, 286, 305),
         DesktopApp::Trash => Rect::new(256, 90, 336, 260),
         // 602x320 of content: the guest screen is scaled down to fit.
         DesktopApp::Linux => Rect::new(65, 10, 622, 364),
-        DesktopApp::Store => Rect::new(80, 18, 592, 346),
+        DesktopApp::Store => Rect::new(60, 12, 632, 370),
         DesktopApp::Photos => photos::window_rect(),
+        DesktopApp::Web => Rect::new(56, 14, 640, 374),
         DesktopApp::Settings => Rect::new(91, 29, 570, 330),
         _ => Rect::new(113, 32, 531, 303),
+    };
+    match app {
+        DesktopApp::Photos | DesktopApp::Trash => place,
+        _ => Rect::new(
+            place.x,
+            (DOCK_TOP - place.height) / 2,
+            place.width,
+            place.height,
+        ),
     }
 }
 
@@ -11522,10 +13218,17 @@ fn draw_window(
     let layout = window_morph_layout(layout, state, now_ns, closing);
     let outer = base;
     let opening = !closing && now_ns.saturating_sub(state.window_open_at_ns) < WINDOW_MORPH_NS;
-    let blur_off = opening || closing || state.app == DesktopApp::Browser;
+    let covered = matches!(state.app, DesktopApp::Browser | DesktopApp::Web);
+    let blur_off = opening || closing || covered;
     // A settled window's frosted body only depends on the wallpaper, so it is
     // rendered once and replayed (every keystroke used to re-blur it).
-    let cacheable = !opening && !closing && !blur_off && !state.seamless.enabled;
+    // The switcher's small pictures are drawn at another scale and not kept.
+    let own_scale = layout.scale
+        == Layout::full_scale(
+            painter.frame_width().max(0) as usize,
+            painter.frame_height().max(0) as usize,
+        );
+    let cacheable = own_scale && !opening && !closing && !blur_off && !state.seamless.enabled;
     let margin = layout.scale.logical(36);
     let region = {
         let physical = layout.rect(outer);
@@ -11559,11 +13262,13 @@ fn draw_window(
             painter,
             layout,
             outer,
-            CornerRadii::all(if state.app == DesktopApp::Photos {
-                18
-            } else {
-                30
-            }),
+            CornerRadii::all(
+                if matches!(state.app, DesktopApp::Photos | DesktopApp::Web) {
+                    18
+                } else {
+                    30
+                },
+            ),
             window_style_for(state.app),
             0xaec5_0001,
             blur_off,
@@ -11597,6 +13302,18 @@ fn draw_window(
             layout.radii(CornerRadii::all(46)),
             Rgba::new(255, 251, 0, 130),
         );
+    } else if state.app == DesktopApp::Store {
+        painter.fill_rounded_rect(
+            layout.rect(outer),
+            layout.radii(CornerRadii::all(26)),
+            Rgba::opaque(10, 10, 10),
+        );
+        painter.stroke_rounded_rect(
+            layout.rect(outer),
+            layout.radii(CornerRadii::all(26)),
+            1,
+            Rgba::new(255, 255, 255, 45),
+        );
     } else if state.app == DesktopApp::Files {
         painter.fill_rounded_rect(
             layout.rect(outer),
@@ -11611,6 +13328,10 @@ fn draw_window(
         );
     } else if state.app == DesktopApp::Photos {
         photos::draw(painter, layout, ui_font, state, outer);
+        draw_window_controls(painter, layout, state.app, outer);
+        return captured;
+    } else if state.app == DesktopApp::Web {
+        webui::draw(painter, layout, outer);
         draw_window_controls(painter, layout, state.app, outer);
         return captured;
     } else if state.app == DesktopApp::Browser {
@@ -11637,8 +13358,8 @@ fn draw_window(
             DesktopApp::Trash => "Trash",
             DesktopApp::Terminal => "",
             DesktopApp::Linux => "Linux",
-            DesktopApp::Store => "App Store",
-            DesktopApp::Photos => "",
+            DesktopApp::Store => "",
+            DesktopApp::Photos | DesktopApp::Web => "",
             DesktopApp::None => "AerOS",
         },
         13,
@@ -11678,7 +13399,7 @@ fn draw_window(
         return captured;
     }
     if state.app == DesktopApp::Trash {
-        draw_trash(painter, layout, ui_font, mono_font, state, outer);
+        trash::draw(painter, layout, ui_font, mono_font, state, outer);
         return captured;
     }
     if state.app == DesktopApp::Linux {
@@ -12631,26 +14352,60 @@ fn pixel_to_logical(layout: Layout, physical_x: i32) -> i32 {
     ((physical_x - layout.offset.x) as i64 * 1000 / per_thousand) as i32
 }
 
+/// A rectangle of the Figma App Store frame (1243x751) placed in the window.
+fn store_fig(base: Rect, x: i32, y: i32, width: i32, height: i32) -> Rect {
+    let (w, h) = (base.width.max(1), base.height.max(1));
+    Rect::new(
+        base.x + x * w / 1243,
+        base.y + y * h / 751,
+        width * w / 1243,
+        height * h / 751,
+    )
+}
+
+/// Moved left of the design's spot so the window buttons have room.
 fn store_search_rect(base: Rect) -> Rect {
-    Rect::new(base.x + (base.width - 220) / 2, base.y + 40, 220, 26)
+    store_fig(base, 860, 28, 206, 43)
 }
 
-fn store_toggle_rect(base: Rect) -> Rect {
-    Rect::new(base.x + 22, base.y + 40, 84, 26)
+fn store_sidebar_rect(base: Rect) -> Rect {
+    store_fig(base, 20, 28, 270, 695)
 }
 
-/// Column and row spacing of the app grid (it grows with the window).
-fn store_grid_pitch(base: Rect) -> (i32, i32) {
-    ((base.width - 24) / 3, (base.height - 98) / 4)
+/// One of the sidebar's lists (Trending, Popular, New, Updated).
+fn store_tab_rect(base: Rect, slot: usize) -> Rect {
+    store_fig(base, 38, 64 + slot as i32 * 98, 234, 66)
+}
+
+fn store_installed_rect(base: Rect) -> Rect {
+    store_fig(base, 42, 560, 226, 64)
+}
+
+fn store_command_button(base: Rect) -> Rect {
+    store_fig(base, 42, 645, 226, 48)
+}
+
+fn store_command_box(base: Rect) -> Rect {
+    store_fig(base, 334, 282, 585, 187)
 }
 
 fn store_cell_rect(base: Rect, column: usize, row: usize) -> Rect {
-    let (across, down) = store_grid_pitch(base);
+    store_fig(
+        base,
+        387 + column as i32 * 430,
+        114 + row as i32 * 150,
+        304,
+        124,
+    )
+}
+
+/// The Get / Open / Update button on a card.
+fn store_card_button(cell: Rect) -> Rect {
     Rect::new(
-        base.x + 12 + column as i32 * across,
-        base.y + 80 + row as i32 * down,
-        across - 4,
-        down - 4,
+        cell.x + cell.width * 142 / 304,
+        cell.y + cell.height * 81 / 124,
+        cell.width * 63 / 304,
+        cell.height * 27 / 124,
     )
 }
 
@@ -12776,9 +14531,9 @@ fn draw_store_icon(
     }
 }
 
-/// The app store (styled after the mockup): a search grid of apps, and a
-/// page per app with Get, size, age rating and similar apps. It sits directly
-/// on the window's glass (no backdrop of its own), like the Shell window.
+/// The app store (the Figma design): a sidebar of lists, a 2 x 4 grid of
+/// app cards and the package-manager box; a page per app with Get, size,
+/// age rating and similar apps.
 fn draw_store(
     painter: &mut Painter<'_>,
     layout: Layout,
@@ -12786,19 +14541,27 @@ fn draw_store(
     _mono_font: RasterFont,
     _state: &DesktopState,
 ) {
-    use crate::store::{CATALOG, GRID_COLUMNS, GRID_ROWS, StoreTab};
+    use crate::store::{CATALOG, StoreTab};
     let base = window_base_rect(DesktopApp::Store);
     let store = crate::store::get();
-    let ink = Color::rgb(18, 23, 26);
-    let muted = Color::rgb(66, 82, 94);
-    let link = Color::rgb(28, 104, 186);
-    let accent = Rgba::opaque(64, 140, 205);
-    // Frosted white cards on the glass.
-    let card = Rgba::new(255, 255, 255, 120);
-    let pill = Rgba::new(255, 255, 255, 175);
-    let edge = Rgba::new(255, 255, 255, 170);
+    let ink = Color::rgb(255, 255, 255);
+    let muted = Color::rgb(140, 140, 140);
+    let link = Color::rgb(110, 175, 255);
+    let accent = Rgba::opaque(30, 144, 255);
+    let (glass_ink, glass_muted) = (ink, muted);
+    let card = Rgba::opaque(38, 38, 38);
+    let pill = Rgba::opaque(60, 60, 60);
+    let edge = Rgba::new(255, 255, 255, 28);
     let running = crate::svm::linux_agent_ready();
     let stroke = layout.scale.logical(1).max(1) as u8;
+    let fitted = |value: &str, size: i32, width: i32| {
+        fitted_text(
+            ui_font,
+            value,
+            layout.scale.logical(size),
+            layout.scale.logical(width),
+        )
+    };
 
     if let Some(index) = store.detail {
         let entry = &CATALOG[index];
@@ -12826,26 +14589,13 @@ fn draw_store(
             Point::new(base.x + 98, base.y + 58),
             entry.name,
             20,
-            ink,
+            glass_ink,
         );
         if entry.verified {
             let name_width = ui_font.text_width(entry.name, layout.scale.logical(20));
             let badge_x = base.x + 98 + pixel_to_logical(layout, layout.offset.x + name_width) + 8;
             let badge = Rect::new(badge_x, base.y + 62, 16, 16);
-            painter.fill_rounded_rect(
-                layout.rect(badge),
-                layout.radii(CornerRadii::all(8)),
-                Rgba::opaque(58, 150, 230),
-            );
-            centered_text(
-                painter,
-                layout,
-                ui_font,
-                badge,
-                "v",
-                11,
-                Color::rgb(255, 255, 255),
-            );
+            draw_store_badge(painter, layout, badge);
         }
         text(
             painter,
@@ -12854,7 +14604,7 @@ fn draw_store(
             Point::new(base.x + 98, base.y + 84),
             entry.blurb,
             12,
-            muted,
+            glass_muted,
         );
         let installing = store.installing == Some(index);
         let have = store.installed_index(entry).is_some();
@@ -12862,9 +14612,9 @@ fn draw_store(
         let (label, fill, tone) = if have {
             ("Open", accent, Color::rgb(255, 255, 255))
         } else if installing {
-            ("Installing", Rgba::new(255, 255, 255, 200), link)
+            ("Installing", Rgba::opaque(60, 60, 60), link)
         } else {
-            ("Get", Rgba::opaque(44, 52, 62), Color::rgb(245, 247, 249))
+            ("Get", accent, Color::rgb(255, 255, 255))
         };
         painter.fill_rounded_rect(layout.rect(get), layout.radii(CornerRadii::all(12)), fill);
         centered_text(painter, layout, ui_font, get, label, 12, tone);
@@ -12912,11 +14662,7 @@ fn draw_store(
             ink,
         );
         let mut y = about.y + 14 + used as i32 * 15 + 8;
-        for (label, value) in [
-            ("Category", entry.category),
-            ("From", "Flathub (Flatpak)"),
-            ("ID", entry.flatpak),
-        ] {
+        for (label, value) in [("Category", entry.category), ("From", entry.origin())] {
             text(
                 painter,
                 layout,
@@ -12977,7 +14723,7 @@ fn draw_store(
                 layout,
                 ui_font,
                 Point::new(cell.x + 52, cell.y + 12),
-                clip_text(entry.name, 11),
+                fitted(entry.name, 11, cell.width - 54).as_str(),
                 11,
                 ink,
             );
@@ -12986,118 +14732,243 @@ fn draw_store(
                 layout,
                 ui_font,
                 Point::new(cell.x + 52, cell.y + 28),
-                clip_text(entry.blurb, 16),
+                fitted(entry.blurb, 9, cell.width - 54).as_str(),
                 9,
                 muted,
             );
         }
-        draw_store_status(painter, layout, ui_font, base, store.install, muted, false);
+        draw_store_status(
+            painter,
+            layout,
+            ui_font,
+            base,
+            store.install,
+            glass_muted,
+            false,
+        );
         return;
     }
 
-    // Grid: toggle, search pill, status.
-    let toggle = store_toggle_rect(base);
+    // Text sizes follow the window (it is drawn for 370 units tall).
+    let size = |figma: i32| (figma * base.height / 370).max(6);
+    let white = Color::rgb(255, 255, 255);
+    let dim = Color::rgb(165, 165, 165);
+
+    // Sidebar: the lists, Installed apps and the package-manager button.
+    let sidebar = store_sidebar_rect(base);
+    let sidebar_radius = CornerRadii::all(sidebar.width / 7);
     painter.fill_rounded_rect(
-        layout.rect(toggle),
-        layout.radii(CornerRadii::all(13)),
-        pill,
+        layout.rect(sidebar),
+        layout.radii(sidebar_radius),
+        Rgba::opaque(15, 15, 15),
     );
     painter.stroke_rounded_rect(
-        layout.rect(toggle),
-        layout.radii(CornerRadii::all(13)),
+        layout.rect(sidebar),
+        layout.radii(sidebar_radius),
         stroke,
-        edge,
+        Rgba::new(255, 255, 255, 30),
+    );
+    for (slot, tab) in StoreTab::SIDEBAR.into_iter().enumerate() {
+        let row = store_tab_rect(base, slot);
+        let chosen = store.tab == tab;
+        let hover = hover_amount(5, 100 + slot);
+        if chosen || hover > 0 {
+            let alpha = if chosen {
+                22
+            } else {
+                (hover * 14 / 1_000) as u8
+            };
+            painter.fill_rounded_rect(
+                layout.rect(row),
+                layout.radii(CornerRadii::all(row.height / 2)),
+                Rgba::new(255, 255, 255, alpha),
+            );
+        }
+        let side = row.height * 50 / 66;
+        let icon = Rect::new(
+            row.x + row.height / 6,
+            row.y + (row.height - side) / 2,
+            side,
+            side,
+        );
+        painter.draw_rgba_scaled(
+            layout.rect(icon),
+            desktop_icon(34 + slot),
+            DESKTOP_ICON_SIZE,
+            DESKTOP_ICON_SIZE,
+        );
+        let label = size(14);
+        text(
+            painter,
+            layout,
+            ui_font,
+            Point::new(
+                icon.right() + side / 3,
+                row.y + (row.height - label) / 2 - 1,
+            ),
+            tab.title(),
+            label,
+            if chosen { white } else { dim },
+        );
+    }
+    let installed = store_installed_rect(base);
+    if store.tab == StoreTab::Installed || hover_amount(5, 104) > 0 {
+        painter.fill_rounded_rect(
+            layout.rect(installed),
+            layout.radii(CornerRadii::all(installed.height / 2)),
+            Rgba::new(255, 255, 255, 18),
+        );
+    }
+    centered_text(
+        painter,
+        layout,
+        ui_font,
+        installed,
+        "Installed apps",
+        size(14),
+        if store.tab == StoreTab::Installed {
+            white
+        } else {
+            dim
+        },
+    );
+    let button = store_command_button(base);
+    painter.fill_rounded_rect(
+        layout.rect(button),
+        layout.radii(CornerRadii::all(button.height / 2)),
+        if hover_amount(5, 105) > 0 {
+            Rgba::opaque(44, 44, 44)
+        } else {
+            Rgba::opaque(30, 30, 30)
+        },
     );
     centered_text(
         painter,
         layout,
         ui_font,
-        toggle,
-        if store.tab == StoreTab::Installed {
-            "Installed"
-        } else {
-            "Discover"
-        },
-        12,
-        ink,
+        button,
+        fitted("Install via Packet Manager", size(8), button.width - 10).as_str(),
+        size(8),
+        white,
     );
-    let search = store_search_rect(base);
-    painter.fill_rounded_rect(
-        layout.rect(search),
-        layout.radii(CornerRadii::all(13)),
-        Rgba::opaque(248, 249, 251),
+
+    // Header: title, status and the search pill.
+    let title = store_fig(base, 406, 40, 300, 40);
+    text(
+        painter,
+        layout,
+        ui_font,
+        Point::new(title.x, title.y),
+        "Apps",
+        size(17),
+        white,
     );
-    let query = store.query();
-    if query.is_empty() {
-        centered_text(
-            painter,
-            layout,
-            ui_font,
-            search,
-            "Search for an App",
-            11,
-            Color::rgb(120, 126, 134),
-        );
-    } else {
-        text(
-            painter,
-            layout,
-            ui_font,
-            Point::new(search.x + 14, search.y + 6),
-            query,
-            13,
-            Color::rgb(28, 32, 38),
-        );
-    }
     draw_store_status(
         painter,
         layout,
         ui_font,
         base,
         store.install,
-        muted,
+        glass_muted,
         !running,
     );
+    let search = store_search_rect(base);
+    painter.fill_rounded_rect(
+        layout.rect(search),
+        layout.radii(CornerRadii::all(search.height / 2)),
+        Rgba::opaque(217, 217, 217),
+    );
+    let query = store.query();
+    let typed = size(9);
+    let search_text = Point::new(
+        search.x + search.width * 31 / 206,
+        search.y + (search.height - typed) / 2 - 1,
+    );
+    if query.is_empty() {
+        text(
+            painter,
+            layout,
+            ui_font,
+            search_text,
+            "Search",
+            typed,
+            Color::rgb(128, 128, 128),
+        );
+    } else {
+        text(
+            painter,
+            layout,
+            ui_font,
+            search_text,
+            fitted(query, typed, search.width * 160 / 206).as_str(),
+            typed,
+            Color::rgb(20, 20, 20),
+        );
+    }
 
+    let content = store_fig(base, 387, 114, 734, 574);
     let shown = store.shown();
-    if store.tab == StoreTab::Installed && !running {
-        centered_text(
-            painter,
-            layout,
-            ui_font,
-            Rect::new(base.x, base.y + 130, base.width, 24),
+    let message = if store.tab == StoreTab::Installed && !running {
+        Some((
             "Your apps are starting",
-            17,
-            ink,
-        );
-        centered_text(
-            painter,
-            layout,
-            ui_font,
-            Rect::new(base.x, base.y + 158, base.width, 20),
             "They show up here in a minute or so.",
-            12,
-            muted,
-        );
-        return;
-    }
-    if shown == 0 {
+        ))
+    } else if shown == 0 && !query.is_empty() {
+        Some(("No apps match your search", ""))
+    } else if shown == 0 && store.tab == StoreTab::Updated {
+        Some((
+            "Nothing from the store installed yet",
+            "Apps you Get show up here; Update gets their newest version.",
+        ))
+    } else if shown == 0 {
+        Some(("No apps found yet", ""))
+    } else {
+        None
+    };
+    if let Some((headline, detail)) = message {
         centered_text(
             painter,
             layout,
             ui_font,
-            Rect::new(base.x, base.y + 160, base.width, 22),
-            if query.is_empty() {
-                "No apps found yet"
-            } else {
-                "No apps match your search"
-            },
-            15,
-            muted,
+            Rect::new(content.x, content.y + content.height / 3, content.width, 24),
+            headline,
+            size(15),
+            white,
         );
-        return;
+        centered_text(
+            painter,
+            layout,
+            ui_font,
+            Rect::new(
+                content.x,
+                content.y + content.height / 3 + 28,
+                content.width,
+                20,
+            ),
+            detail,
+            size(10),
+            dim,
+        );
+    } else {
+        draw_store_cards(painter, layout, ui_font, _state, base);
     }
-    // The grid cascades in whenever the tab, the page or the search changes.
+    if store.command_open {
+        draw_store_command(painter, layout, ui_font, base);
+    }
+}
+
+/// The 2 x 4 app cards of the current list.
+fn draw_store_cards(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    ui_font: RasterFont,
+    state: &DesktopState,
+    base: Rect,
+) {
+    use crate::store::{CATALOG, GRID_COLUMNS, GRID_ROWS, InstallState, StoreTab};
+    let store = crate::store::get();
+    let size = |figma: i32| (figma * base.height / 370).max(6);
+    // The cards cascade in whenever the list, the page or the search changes.
     let view = (store.tab as i32) << 24
         ^ (store.scroll as i32) << 16
         ^ store.query().bytes().fold(0x811c_9dc5u32, |hash, byte| {
@@ -13106,7 +14977,7 @@ fn draw_store(
             & 0xffff;
     let arriving = motion::entrance(
         motion::tween_key(8, 0),
-        view ^ _state.window_launch_at_ns as i32,
+        view ^ state.window_launch_at_ns as i32,
         crate::time::monotonic_nanoseconds(),
     );
     for slot in 0..GRID_COLUMNS * GRID_ROWS {
@@ -13122,58 +14993,248 @@ fn draw_store(
         let mut cell = store_cell_rect(base, column, row);
         cell.y += (1_000 - shown) * 14 / 1_000;
         let lift = hover_amount(5, slot);
-        cell.y -= lift * 3 / 1_000 - press_amount(5, slot) * 3 / 1_000;
-        if lift > 0 {
-            painter.fill_rounded_rect(
-                layout.rect(cell),
-                layout.radii(CornerRadii::all(12)),
-                Rgba::new(255, 255, 255, (lift * 70 / 1_000) as u8),
-            );
-        }
-        let (name, sub) = match store.tab {
+        let level = 38 + (lift * 14 / 1_000) as u8;
+        let selected = position == store.selected && !store.query().is_empty();
+        let radius = CornerRadii::all(cell.height * 45 / 124);
+        painter.fill_rounded_rect(
+            layout.rect(cell),
+            layout.radii(radius),
+            if selected {
+                Rgba::opaque(58, 58, 58)
+            } else {
+                Rgba::opaque(level, level, level)
+            },
+        );
+        let (name, sub, verified, button) = match store.tab {
             StoreTab::Installed => {
                 let app = store.app(index);
                 (
                     app.map_or("", |app| app.name_str()),
                     app.map_or("", |app| app.category_str()),
+                    false,
+                    "Open",
                 )
             }
-            StoreTab::Discover => (CATALOG[index].name, CATALOG[index].blurb),
+            tab => {
+                let entry = &CATALOG[index];
+                let label = if store.installing == Some(index)
+                    && store.install == InstallState::Installing
+                {
+                    "..."
+                } else if tab == StoreTab::Updated {
+                    "Update"
+                } else if store.installed_index(entry).is_some() {
+                    "Open"
+                } else {
+                    "Get"
+                };
+                (entry.name, entry.blurb, entry.verified, label)
+            }
         };
-        if position == store.selected && !store.query().is_empty() {
-            painter.fill_rounded_rect(
-                layout.rect(cell),
-                layout.radii(CornerRadii::all(12)),
-                Rgba::new(255, 255, 255, 90),
-            );
-        }
+        let side = cell.height * 104 / 124;
         draw_store_icon(
             painter,
             layout,
             ui_font,
-            Rect::new(cell.x + 6, cell.y + 7, 44, 44),
+            Rect::new(
+                cell.x + cell.width * 9 / 304,
+                cell.y + cell.height * 10 / 124,
+                side,
+                side,
+            ),
             name,
             index + name.len(),
         );
-        text(
-            painter,
-            layout,
+        let left = cell.x + cell.width * 135 / 304;
+        let room = cell.right() - left - cell.height / 3;
+        let name_size = size(11);
+        let badge = if verified { name_size + 4 } else { 0 };
+        let shown_name = fitted_text(
             ui_font,
-            Point::new(cell.x + 58, cell.y + 12),
-            clip_text(name, 16),
-            14,
-            ink,
+            name,
+            layout.scale.logical(name_size),
+            layout.scale.logical(room - badge),
         );
+        let name_y = cell.y + cell.height * 20 / 124;
         text(
             painter,
             layout,
             ui_font,
-            Point::new(cell.x + 58, cell.y + 31),
-            clip_text(sub, 26),
-            10,
-            muted,
+            Point::new(left, name_y),
+            shown_name.as_str(),
+            name_size,
+            Color::rgb(255, 255, 255),
+        );
+        if verified {
+            let width = ui_font.text_width(shown_name.as_str(), layout.scale.logical(name_size));
+            let x = left + pixel_to_logical(layout, layout.offset.x + width) + 4;
+            draw_store_badge(painter, layout, Rect::new(x, name_y, name_size, name_size));
+        }
+        let sub_size = size(8);
+        text(
+            painter,
+            layout,
+            ui_font,
+            Point::new(left, cell.y + cell.height * 46 / 124),
+            fitted_text(
+                ui_font,
+                sub,
+                layout.scale.logical(sub_size),
+                layout.scale.logical(room),
+            )
+            .as_str(),
+            sub_size,
+            Color::rgb(140, 140, 140),
+        );
+        let get = store_card_button(cell);
+        let pressed = press_amount(5, slot) > 0;
+        painter.fill_rounded_rect(
+            layout.rect(get),
+            layout.radii(CornerRadii::all(get.height / 2)),
+            if pressed {
+                Rgba::opaque(20, 115, 215)
+            } else {
+                Rgba::opaque(30, 144, 255)
+            },
+        );
+        centered_text(
+            painter,
+            layout,
+            ui_font,
+            get,
+            button,
+            size(7),
+            Color::rgb(255, 255, 255),
         );
     }
+}
+
+/// The verified mark from the design (white seal, see-through tick).
+fn draw_store_badge(painter: &mut Painter<'_>, layout: Layout, bounds: Rect) {
+    painter.draw_rgba_scaled(
+        layout.rect(bounds),
+        desktop_icon(38),
+        DESKTOP_ICON_SIZE,
+        DESKTOP_ICON_SIZE,
+    );
+}
+
+/// "Install via Packet Manager": the store blurs behind a black box where
+/// a command is typed; Enter runs it in the Linux terminal.
+fn draw_store_command(painter: &mut Painter<'_>, layout: Layout, ui_font: RasterFont, base: Rect) {
+    let store = crate::store::get();
+    let size = |figma: i32| (figma * base.height / 370).max(6);
+    let radii = CornerRadii::all(26);
+    painter.frosted_rounded_rect_stepped(
+        layout.rect(base),
+        layout.radii(radii),
+        FrostStyle {
+            blur_radius: 22,
+            tint: Rgba::new(0, 0, 0, 70),
+            ..window_style()
+        },
+        0xaec5_0077,
+        3,
+    );
+    painter.fill_rounded_rect(
+        layout.rect(base),
+        layout.radii(radii),
+        Rgba::new(0, 0, 0, 90),
+    );
+    let card = store_command_box(base);
+    let card_radii = CornerRadii::all(card.height * 45 / 187);
+    painter.fill_rounded_rect(
+        layout.rect(card),
+        layout.radii(card_radii),
+        Rgba::opaque(5, 5, 5),
+    );
+    painter.stroke_rounded_rect(
+        layout.rect(card),
+        layout.radii(card_radii),
+        layout.scale.logical(1).max(1) as u8,
+        Rgba::new(255, 255, 255, 215),
+    );
+    centered_text(
+        painter,
+        layout,
+        ui_font,
+        Rect::new(
+            card.x,
+            card.y + card.height * 22 / 187,
+            card.width,
+            size(9) + 4,
+        ),
+        "Type or paste your download command",
+        size(9),
+        Color::rgb(128, 128, 128),
+    );
+    let typed = size(10);
+    let left = card.x + card.width * 33 / 585;
+    let top = card.y + card.height * 60 / 187;
+    let per_line = ((card.width - 2 * (left - card.x)) * 2 / typed.max(1)).max(10) as usize;
+    let command = store.command();
+    let lines = draw_wrapped(
+        painter,
+        layout,
+        ui_font,
+        Point::new(left, top),
+        per_line,
+        3,
+        command,
+        typed,
+        Color::rgb(235, 235, 235),
+    )
+    .max(1);
+    // Caret after the last character, blinking like the terminal's.
+    let line_y = top + (lines as i32 - 1) * (typed + 4);
+    let caret_x =
+        left + pixel_to_logical(
+            layout,
+            layout.offset.x
+                + ui_font.text_width(
+                    last_wrapped_line(command, per_line),
+                    layout.scale.logical(typed),
+                ),
+        ) + if command.is_empty() { 0 } else { 2 };
+    if (crate::time::monotonic_nanoseconds() / 530_000_000).is_multiple_of(2) {
+        painter.fill_rounded_rect(
+            layout.rect(Rect::new(caret_x, line_y, 1.max(typed / 8), typed + 2)),
+            layout.radii(CornerRadii::all(0)),
+            Rgba::opaque(40, 220, 90),
+        );
+    }
+    centered_text(
+        painter,
+        layout,
+        ui_font,
+        Rect::new(
+            card.x,
+            card.bottom() - card.height * 40 / 187,
+            card.width,
+            size(7) + 4,
+        ),
+        "Enter runs it in the AerDeb Terminal  -  Esc closes",
+        size(7),
+        Color::rgb(105, 105, 105),
+    );
+}
+
+/// The text of the line `draw_wrapped` would put last.
+fn last_wrapped_line(value: &str, width_chars: usize) -> &str {
+    let mut rest = value;
+    let mut line = "";
+    while !rest.is_empty() {
+        let mut cut = rest.len().min(width_chars);
+        if cut < rest.len()
+            && let Some(space) = rest[..cut].rfind(' ')
+        {
+            cut = space;
+        }
+        let (head, tail) = rest.split_at(cut);
+        line = head;
+        rest = tail.trim_start();
+    }
+    line
 }
 
 /// The one-line install status at the top right of the store.
@@ -13187,10 +15248,14 @@ fn draw_store_status(
     linux_off: bool,
 ) {
     use crate::store::InstallState;
+    let mut progress: shell::Text<40> = shell::Text::new();
     let message = match install {
-        InstallState::Installing => "Installing... this can take a while",
+        InstallState::Installing => {
+            let _ = write!(progress, "Installing... {}%", crate::store::get().percent());
+            progress.as_str()
+        }
         InstallState::Done => "Done - see it under Installed",
-        InstallState::Failed => "Install failed - check the network",
+        InstallState::Failed => "Not installed - see the notification",
         InstallState::Idle if linux_off => "Linux is off - Get starts it",
         InstallState::Idle => "",
     };
@@ -13198,9 +15263,12 @@ fn draw_store_status(
         painter,
         layout,
         ui_font,
-        Point::new(base.x + base.width - 178, base.y + 47),
+        Point::new(
+            store_fig(base, 500, 52, 0, 0).x,
+            store_fig(base, 500, 52, 0, 0).y,
+        ),
         message,
-        10,
+        (8 * base.height / 370).max(6),
         muted,
     );
 }
@@ -13442,47 +15510,52 @@ fn draw_entry_icon(
     }
 }
 
-fn draw_entry_icon_large(
+/// A file in Files: a small picture for photos, else a page with the tag of
+/// its kind.
+fn draw_file_icon(
     painter: &mut Painter<'_>,
     layout: Layout,
+    ui_font: RasterFont,
     origin: Point,
-    is_dir: bool,
-    picture: bool,
+    name: &str,
 ) {
-    if picture && !is_dir {
+    if wallpaper::is_picture(name) {
         draw_picture_icon(painter, layout, Rect::new(origin.x + 1, origin.y, 24, 19));
         return;
     }
-    if is_dir {
+    let page = layout.rect(Rect::new(origin.x + 2, origin.y - 4, 22, 27));
+    let radii = layout.radii(CornerRadii::all(3));
+    painter.fill_rounded_rect(page, radii, Rgba::new(255, 255, 255, 235));
+    painter.stroke_rounded_rect(
+        page,
+        radii,
+        layout.scale.logical(1).max(1) as u8,
+        Rgba::new(150, 170, 178, 220),
+    );
+    let tag = opener::tag_of(name);
+    for row in 0..if tag.is_some() { 2 } else { 4 } {
         painter.fill_rounded_rect(
-            layout.rect(Rect::new(origin.x, origin.y, 26, 20)),
-            layout.radii(CornerRadii::new(3, 7, 7, 7)),
-            Rgba::new(76, 163, 224, 235),
+            layout.rect(Rect::new(origin.x + 6, origin.y + row * 5, 14, 2)),
+            layout.radii(CornerRadii::all(1)),
+            Rgba::new(160, 178, 186, 220),
         );
+    }
+    if let Some((label, colour)) = tag {
+        let bounds = Rect::new(origin.x - 1, origin.y + 10, 28, 10);
         painter.fill_rounded_rect(
-            layout.rect(Rect::new(origin.x, origin.y - 4, 12, 6)),
-            layout.radii(CornerRadii::new(3, 3, 0, 0)),
-            Rgba::new(76, 163, 224, 235),
-        );
-    } else {
-        painter.fill_rounded_rect(
-            layout.rect(Rect::new(origin.x + 3, origin.y - 2, 20, 24)),
+            layout.rect(bounds),
             layout.radii(CornerRadii::all(3)),
-            Rgba::new(255, 255, 255, 235),
+            colour,
         );
-        painter.stroke_rounded_rect(
-            layout.rect(Rect::new(origin.x + 3, origin.y - 2, 20, 24)),
-            layout.radii(CornerRadii::all(3)),
-            layout.scale.logical(1).max(1) as u8,
-            Rgba::new(150, 170, 178, 220),
+        centered_text(
+            painter,
+            layout,
+            ui_font,
+            bounds,
+            label.as_str(),
+            8,
+            Color::rgb(255, 255, 255),
         );
-        for row in 0..3 {
-            painter.fill_rounded_rect(
-                layout.rect(Rect::new(origin.x + 7, origin.y + 3 + row * 5, 12, 2)),
-                layout.radii(CornerRadii::all(1)),
-                Rgba::new(160, 178, 186, 220),
-            );
-        }
     }
 }
 
@@ -13499,6 +15572,8 @@ struct FilesLayout {
 
 const FILES_HEADER: i32 = 44;
 const FILES_SIDEBAR: i32 = 112;
+/// What a dragged item would go into.
+const DROP_LIGHT: Rgba = Rgba::new(0, 157, 255, 120);
 const FILES_BUTTONS: [&str; 4] = ["New folder", "New file", "Rename", "Delete"];
 
 fn files_layout(outer: Rect) -> FilesLayout {
@@ -13535,14 +15610,22 @@ fn files_layout(outer: Rect) -> FilesLayout {
     }
 }
 
+/// Item `index` before scrolling.
 fn files_cell(grid: Rect, index: usize) -> Rect {
-    let width = grid.width / FILES_GRID_COLUMNS;
-    let height = grid.height / FILES_GRID_ROWS;
+    let (width, height) = files_pitch(grid);
     Rect::new(
         grid.x + (index as i32 % FILES_GRID_COLUMNS) * width,
         grid.y + (index as i32 / FILES_GRID_COLUMNS) * height,
         width - 6,
         height - 6,
+    )
+}
+
+/// From one item to the next, across and down.
+fn files_pitch(grid: Rect) -> (i32, i32) {
+    (
+        grid.width / FILES_GRID_COLUMNS,
+        grid.height / FILES_GRID_ROWS,
     )
 }
 
@@ -13761,6 +15844,13 @@ fn draw_files(
         },
     );
 
+    if state.files_over(drag::Onto::Above) {
+        painter.fill_rounded_rect(
+            layout.rect(parts.back),
+            layout.radii(CornerRadii::all(11)),
+            DROP_LIGHT,
+        );
+    }
     let rows = files_sidebar_rows(outer);
     for (row_index, (bounds, place)) in rows.into_iter().enumerate() {
         if !files_place_shown(state, place) {
@@ -13778,6 +15868,13 @@ fn draw_files(
                 layout.rect(bounds),
                 layout.radii(CornerRadii::all(7)),
                 Rgba::new(255, 255, 255, 30),
+            );
+        }
+        if state.files_over(drag::Onto::Place(place)) {
+            painter.fill_rounded_rect(
+                layout.rect(bounds),
+                layout.radii(CornerRadii::all(7)),
+                DROP_LIGHT,
             );
         }
         let small = matches!(place, FilesPlace::Recent(_));
@@ -13819,7 +15916,7 @@ fn draw_files(
             },
         );
     }
-    for divider in [outer.y + FILES_HEADER + 100, outer.y + FILES_HEADER + 192] {
+    for divider in [outer.y + FILES_HEADER + 100, outer.y + FILES_HEADER + 173] {
         painter.fill_rounded_rect(
             layout.rect(Rect::new(outer.x, divider, FILES_SIDEBAR, 1)),
             square,
@@ -13844,28 +15941,53 @@ fn draw_files(
         folder as i32 ^ state.window_launch_at_ns as i32,
         now,
     );
-    if state.files_selected < state.files_entry_count {
+    let count = state.files_entries.len();
+    let drawn = state
+        .files_scroll
+        .drawn(layout, folder::list_id(state.files_path.as_str()), now);
+    let mut moved = layout;
+    moved.offset.y -= drawn;
+    let columns = FILES_GRID_COLUMNS as usize;
+    let row_height = layout.scale.logical(files_pitch(parts.grid).1).max(1);
+    let first = (drawn / row_height).max(0) as usize * columns;
+    let last = count.min(first + (FILES_GRID_ROWS as usize + 2) * columns);
+    let several = state.files_picked_count() > 0;
+    if state.files_selected < count && !several {
         let target = layout.rect(files_cell(parts.grid, state.files_selected));
         let x = motion::tween(motion::tween_key(7, 0), target.x, motion::QUICK, now);
         let y = motion::tween(motion::tween_key(7, 1), target.y, motion::QUICK, now);
         painter.fill_rounded_rect(
-            Rect::new(x, y, target.width, target.height),
+            Rect::new(x, y - drawn, target.width, target.height),
             layout.radii(CornerRadii::all(10)),
             Rgba::new(255, 255, 255, 34),
         );
     }
-    for index in 0..state.files_entry_count {
+    for index in first..last {
         let row = state.files_entries[index];
-        let shown = motion::stagger(arriving, index);
+        let shown = motion::stagger(arriving, index - first);
         if shown == 0 {
             continue;
         }
         let mut bounds = files_cell(parts.grid, index);
         bounds.y += (1_000 - shown) * 12 / 1_000;
-        hover_glow(painter, layout, 2, index, bounds, 10, 18);
+        if row.picked {
+            painter.fill_rounded_rect(
+                moved.rect(bounds),
+                layout.radii(CornerRadii::all(10)),
+                Rgba::new(0, 157, 255, 64),
+            );
+        }
+        hover_glow(painter, moved, 2, index, bounds, 10, 18);
+        if state.files_over(drag::Onto::Item(index)) {
+            painter.fill_rounded_rect(
+                moved.rect(bounds),
+                layout.radii(CornerRadii::all(10)),
+                DROP_LIGHT,
+            );
+        }
         if row.is_dir {
             painter.draw_rgba_scaled_alpha(
-                layout.rect(Rect::new(
+                moved.rect(Rect::new(
                     bounds.x + bounds.width / 2 - 16,
                     bounds.y + 4,
                     32,
@@ -13877,18 +15999,18 @@ fn draw_files(
                 (shown * 255 / 1_000) as u8,
             );
         } else {
-            draw_entry_icon_large(
+            draw_file_icon(
                 painter,
-                layout,
+                moved,
+                ui_font,
                 Point::new(bounds.x + bounds.width / 2 - 13, bounds.y + 10),
-                false,
-                wallpaper::is_picture(row.name_str()),
+                row.name_str(),
             );
         }
         if state.files_mode == FilesMode::Renaming && index == state.files_selected {
             draw_name_editor(
                 painter,
-                layout,
+                moved,
                 ui_font,
                 Rect::new(bounds.x - 2, bounds.y + 39, bounds.width + 4, 17),
                 state.name_input.as_str(),
@@ -13897,30 +16019,40 @@ fn draw_files(
             );
             continue;
         }
-        let mut label: shell::Text<20> = shell::Text::new();
-        let full = row.name_str();
-        if full.len() > 13 {
-            let mut end = 12;
-            while !full.is_char_boundary(end) {
-                end -= 1;
-            }
-            let _ = label.push_str_checked(&full[..end]);
-            let _ = label.push_str_checked(".");
-        } else {
-            let _ = label.push_str_checked(full);
-        }
+        let mut room = [0u8; 96];
+        let label = fit_label(
+            ui_font,
+            row.name_str(),
+            layout.scale.logical(11),
+            layout.scale.logical(bounds.width - 4),
+            &mut room,
+        );
         centered_text(
             painter,
-            layout,
+            moved,
             ui_font,
             Rect::new(bounds.x, bounds.y + 40, bounds.width, 16),
-            label.as_str(),
+            label,
             11,
             white,
         );
     }
+    if let Some(area) = state.files_box() {
+        let area = layout.rect(area);
+        let radii = layout.radii(CornerRadii::all(3));
+        painter.fill_rounded_rect(area, radii, Rgba::new(0, 157, 255, 26));
+        painter.stroke_rounded_rect(area, radii, 1, Rgba::new(0, 157, 255, 255));
+    }
     painter.set_clip(previous_clip);
-    if state.files_entry_count == 0 {
+    folder::draw_scrollbar(
+        painter,
+        layout,
+        Rect::new(outer.right() - 8, parts.grid.y, 3, parts.grid.height),
+        state.files_extent().0,
+        drawn,
+        Rgba::new(255, 255, 255, 90),
+    );
+    if count == 0 {
         text(
             painter,
             layout,
@@ -13936,28 +16068,48 @@ fn draw_files(
         );
     }
 
-    let mut status: shell::Text<96> = shell::Text::new();
+    // The end of the line (a size) stays; a long name in front is cut short.
+    let mut name = "";
+    let mut detail: shell::Text<96> = shell::Text::new();
+    let mut size: shell::Text<24> = shell::Text::new();
     if !state.files_status.as_str().is_empty() {
-        let _ = status.push_str_checked(state.files_status.as_str());
-    } else if let Some(row) = state.files_entries.get(state.files_selected).copied() {
+        let _ = detail.push_str_checked(state.files_status.as_str());
+    } else if several {
+        let (items, bytes) = state.files_picked_size();
+        format_bytes(bytes, &mut size);
+        let _ = write!(detail, "{items} items selected  -  {}", size.as_str());
+    } else if let Some(row) = state.files_entries.get(state.files_selected) {
+        name = row.name_str();
         if row.is_dir {
-            let _ = write!(status, "{}  -  folder", row.name_str());
+            let _ = write!(detail, "  -  folder");
         } else {
-            let mut size: shell::Text<24> = shell::Text::new();
             format_bytes(row.size, &mut size);
-            let _ = write!(status, "{}  -  {}", row.name_str(), size.as_str());
+            let _ = write!(detail, "  -  {}", size.as_str());
         }
     } else if state.files_overflow {
-        let _ = write!(status, "first {} items shown", state.files_entry_count);
+        let _ = write!(detail, "the first {count} items");
     } else {
-        let _ = write!(status, "{} items", state.files_entry_count);
+        let _ = write!(detail, "{count} item{}", if count == 1 { "" } else { "s" });
+    }
+    let height = layout.scale.logical(11);
+    let width = layout.scale.logical(parts.status.width);
+    let mut room = [0u8; 96];
+    let mut line: shell::Text<256> = shell::Text::new();
+    let _ = line.push_str_checked(if name.is_empty() {
+        fit_label(ui_font, detail.as_str(), height, width, &mut room)
+    } else {
+        let left = width - ui_font.text_width(detail.as_str(), height);
+        fit_label(ui_font, name, height, left, &mut room)
+    });
+    if !name.is_empty() {
+        let _ = line.push_str_checked(detail.as_str());
     }
     text(
         painter,
         layout,
-        mono_font,
+        ui_font,
         Point::new(parts.status.x, parts.status.y + 4),
-        status.as_str(),
+        line.as_str(),
         11,
         Color::rgb(170, 170, 170),
     );
@@ -13978,6 +16130,20 @@ fn name_extension(name: &str) -> &str {
     match name.rfind('.') {
         Some(0) | None => "",
         Some(at) => &name[at..],
+    }
+}
+
+/// What a typed letter becomes in a file name, or nothing if it can't be in
+/// one: separators, control characters and characters that are invisible or
+/// turn the text around, which would make a name look like another one.
+fn name_letter(letter: char, short: bool) -> Option<char> {
+    let hidden = crate::font::is_invisible(letter) || u32::from(letter) > 0xffff;
+    if letter.is_control() || hidden || matches!(letter, '/' | '\\') {
+        return None;
+    }
+    match short {
+        true => letter.is_ascii().then(|| letter.to_ascii_uppercase()),
+        false => Some(letter),
     }
 }
 
@@ -14034,6 +16200,33 @@ fn draw_name_editor(
             Rgba::new(20, 20, 24, 230),
         );
     }
+}
+
+/// `name` as it fits in `width` physical pixels: whole, or its start and
+/// "..." (built in `room`), so a long app name stays under its own icon.
+fn fit_label<'a>(
+    font: RasterFont,
+    name: &'a str,
+    height: i32,
+    width: i32,
+    room: &'a mut [u8; 96],
+) -> &'a str {
+    if font.text_width(name, height) <= width {
+        return name;
+    }
+    let space = width.saturating_sub(font.text_width("...", height));
+    let mut end = 0;
+    for (index, _) in name.char_indices() {
+        if index > room.len() - 3 || font.text_width(&name[..index], height) > space {
+            break;
+        }
+        end = index;
+    }
+    let start = name[..end].trim_end();
+    let len = start.len();
+    room[..len].copy_from_slice(start.as_bytes());
+    room[len..len + 3].copy_from_slice(b"...");
+    core::str::from_utf8(&room[..len + 3]).unwrap_or(name)
 }
 
 /// The end of `name` that fits in `width` physical pixels (the end is where
@@ -14177,6 +16370,17 @@ fn draw_spelling(
     }
 }
 
+/// Where the notes are listed (design units).
+fn notes_list(outer: Rect) -> Rect {
+    let top = outer.y + 102;
+    Rect::new(
+        outer.x + 14,
+        top,
+        outer.width - 28,
+        outer.bottom() - 34 - top,
+    )
+}
+
 fn draw_notes(
     painter: &mut Painter<'_>,
     layout: Layout,
@@ -14276,15 +16480,11 @@ fn draw_notes(
         Rect::new(content_x, content_y, content_right - content_x, 28),
         "+ New note",
     );
-    let list_top = content_y + 38;
     let status_y = content_bottom - 4;
-    let row_height = ((status_y - 16) - list_top) / NOTES_MAX_ENTRIES as i32;
-    let list_bounds = Rect::new(
-        content_x,
-        list_top,
-        content_right - content_x,
-        (status_y - 16) - list_top,
-    );
+    let list_bounds = notes_list(outer);
+    let list_top = list_bounds.y;
+    let row_height = list_bounds.height / NOTES_ROWS;
+    let count = state.notes_entries.len();
     painter.fill_rounded_rect(
         layout.rect(list_bounds),
         layout.radii(CornerRadii::all(10)),
@@ -14299,7 +16499,13 @@ fn draw_notes(
         state.notes_mode as i32 ^ state.window_launch_at_ns as i32,
         now,
     );
-    if state.notes_selected < state.notes_entry_count {
+    let drawn = state
+        .notes_scroll
+        .drawn(layout, folder::list_id("Notes"), now);
+    let mut moved = layout;
+    moved.offset.y -= drawn;
+    let first = (drawn / layout.scale.logical(row_height).max(1)).max(0) as usize;
+    if state.notes_selected < count {
         let target = layout.rect(Rect::new(
             content_x,
             list_top + state.notes_selected as i32 * row_height,
@@ -14308,15 +16514,16 @@ fn draw_notes(
         ));
         let y = motion::tween(motion::tween_key(10, 1), target.y, motion::QUICK, now);
         painter.stroke_rounded_rect(
-            Rect::new(target.x, y, target.width, target.height).expand(layout.scale.logical(2)),
+            Rect::new(target.x, y - drawn, target.width, target.height)
+                .expand(layout.scale.logical(2)),
             layout.radii(CornerRadii::new(5, 11, 11, 5)),
             2,
             Rgba::new(46, 120, 232, 255),
         );
     }
-    for index in 0..state.notes_entry_count {
+    for index in first..count.min(first + NOTES_ROWS as usize + 2) {
         let row = state.notes_entries[index];
-        let shown = motion::stagger(arriving, index);
+        let shown = motion::stagger(arriving, index - first);
         if shown == 0 {
             continue;
         }
@@ -14327,21 +16534,27 @@ fn draw_notes(
             row_height - 6,
         );
         painter.fill_rounded_rect(
-            layout.rect(bounds),
+            moved.rect(bounds),
             layout.radii(CornerRadii::new(4, 10, 10, 4)),
             Rgba::new(255, 248, 232, 210),
         );
         painter.fill_rounded_rect(
-            layout.rect(Rect::new(bounds.x, bounds.y, 5, bounds.height)),
+            moved.rect(Rect::new(bounds.x, bounds.y, 5, bounds.height)),
             layout.radii(CornerRadii::new(4, 0, 0, 4)),
             Rgba::new(224, 168, 60, 230),
         );
         text(
             painter,
-            layout,
+            moved,
             ui_font,
             Point::new(bounds.x + 16, bounds.y + 6),
-            row.name_str(),
+            fit_label(
+                ui_font,
+                row.name_str(),
+                layout.scale.logical(13),
+                layout.scale.logical(bounds.width - 54),
+                &mut [0u8; 96],
+            ),
             13,
             Color::rgb(70, 50, 20),
         );
@@ -14349,7 +16562,7 @@ fn draw_notes(
         format_bytes(row.size, &mut size);
         text(
             painter,
-            layout,
+            moved,
             mono_font,
             Point::new(bounds.x + 16, bounds.y + 24),
             size.as_str(),
@@ -14358,13 +16571,13 @@ fn draw_notes(
         );
         let close = Rect::new(bounds.x + bounds.width - 30, bounds.y + 10, 20, 20);
         painter.fill_rounded_rect(
-            layout.rect(close),
+            moved.rect(close),
             layout.radii(CornerRadii::all(10)),
             Rgba::new(210, 120, 100, 200),
         );
         centered_text(
             painter,
-            layout,
+            moved,
             ui_font,
             close,
             "X",
@@ -14372,8 +16585,21 @@ fn draw_notes(
             Color::rgb(255, 250, 246),
         );
     }
+    folder::draw_scrollbar(
+        painter,
+        layout,
+        Rect::new(
+            list_bounds.right() - 3,
+            list_top + 4,
+            2,
+            list_bounds.height - 8,
+        ),
+        count as i32 * row_height,
+        drawn,
+        Rgba::new(120, 90, 40, 130),
+    );
     painter.set_clip(previous_clip);
-    if state.notes_entry_count == 0 {
+    if count == 0 {
         text(
             painter,
             layout,
@@ -14386,11 +16612,7 @@ fn draw_notes(
     }
     if state.notes_overflow {
         let mut line: shell::Text<96> = shell::Text::new();
-        let _ = write!(
-            line,
-            "showing first {} notes - more exist on disk",
-            state.notes_entry_count
-        );
+        let _ = write!(line, "the first {count} notes");
         text(
             painter,
             layout,
@@ -14409,177 +16631,6 @@ fn draw_notes(
             state.notes_status.as_str(),
             11,
             Color::rgb(90, 62, 20),
-        );
-    }
-}
-
-fn draw_trash(
-    painter: &mut Painter<'_>,
-    layout: Layout,
-    ui_font: RasterFont,
-    mono_font: RasterFont,
-    state: &DesktopState,
-    outer: Rect,
-) {
-    let content_x = outer.x + 14;
-    let content_y = outer.y + 36;
-    let content_right = outer.x + outer.width - 14;
-    let content_bottom = outer.y + outer.height - 14;
-    text(
-        painter,
-        layout,
-        ui_font,
-        Point::new(content_x, content_y),
-        "Deleted items",
-        13,
-        Color::rgb(250, 248, 248),
-    );
-    small_button(
-        painter,
-        layout,
-        ui_font,
-        Rect::new(content_right - 90, content_y - 4, 90, 24),
-        "Empty all",
-    );
-    let list_top = content_y + 30;
-    let status_y = content_bottom - 4;
-    let row_height = ((status_y - 16) - list_top) / TRASH_MAX_ENTRIES as i32;
-    let list_bounds = Rect::new(
-        content_x,
-        list_top,
-        content_right - content_x,
-        (status_y - 16) - list_top,
-    );
-    painter.fill_rounded_rect(
-        layout.rect(list_bounds),
-        layout.radii(CornerRadii::all(10)),
-        Rgba::opaque(248, 244, 244),
-    );
-    let list_clip = layout.rect(list_bounds);
-    let previous_clip = painter.clip();
-    painter.set_clip(list_clip);
-    let arriving = motion::entrance(
-        motion::tween_key(13, 0),
-        state.trash_entry_count as i32 ^ state.window_launch_at_ns as i32,
-        crate::time::monotonic_nanoseconds(),
-    );
-    for index in 0..state.trash_entry_count {
-        let row = state.trash_entries[index];
-        let shown = motion::stagger(arriving, index);
-        if shown == 0 {
-            continue;
-        }
-        let bounds = Rect::new(
-            content_x + (1_000 - shown) * 18 / 1_000,
-            list_top + index as i32 * row_height,
-            content_right - content_x,
-            row_height - 4,
-        );
-        painter.fill_rounded_rect(
-            layout.rect(bounds),
-            layout.radii(CornerRadii::all(8)),
-            Rgba::opaque(255, 255, 255),
-        );
-        if index == state.trash_selected {
-            painter.stroke_rounded_rect(
-                layout.rect(bounds),
-                layout.radii(CornerRadii::all(8)),
-                2,
-                Rgba::new(46, 120, 232, 255),
-            );
-        }
-        draw_entry_icon(
-            painter,
-            layout,
-            Point::new(bounds.x, bounds.y + 4),
-            row.is_dir,
-            wallpaper::is_picture(row.name_str()),
-        );
-        let mut label: shell::Text<28> = shell::Text::new();
-        let full = row.name_str();
-        if full.len() > 16 {
-            let _ = label.push_str_checked(&full[..14]);
-            let _ = label.push_str_checked(".");
-        } else {
-            let _ = label.push_str_checked(full);
-        }
-        text(
-            painter,
-            layout,
-            ui_font,
-            Point::new(bounds.x + 22, bounds.y + 3),
-            label.as_str(),
-            12,
-            Color::rgb(80, 65, 65),
-        );
-        let restore = Rect::new(bounds.x + bounds.width - 52, bounds.y, 24, 22);
-        let delete = Rect::new(bounds.x + bounds.width - 24, bounds.y, 24, 22);
-        painter.fill_rounded_rect(
-            layout.rect(restore),
-            layout.radii(CornerRadii::all(6)),
-            Rgba::new(150, 190, 160, 180),
-        );
-        centered_text(
-            painter,
-            layout,
-            ui_font,
-            restore,
-            "R",
-            11,
-            Color::rgb(30, 55, 35),
-        );
-        painter.fill_rounded_rect(
-            layout.rect(delete),
-            layout.radii(CornerRadii::all(6)),
-            Rgba::new(200, 130, 120, 190),
-        );
-        centered_text(
-            painter,
-            layout,
-            ui_font,
-            delete,
-            "X",
-            12,
-            Color::rgb(60, 20, 15),
-        );
-    }
-    painter.set_clip(previous_clip);
-    if state.trash_entry_count == 0 {
-        text(
-            painter,
-            layout,
-            mono_font,
-            Point::new(content_x, list_top + 6),
-            "Trash is empty",
-            12,
-            Color::rgb(130, 115, 115),
-        );
-    }
-    if state.trash_overflow {
-        let mut line: shell::Text<96> = shell::Text::new();
-        let _ = write!(
-            line,
-            "showing first {} items - more exist on disk",
-            state.trash_entry_count
-        );
-        text(
-            painter,
-            layout,
-            mono_font,
-            Point::new(content_x, status_y),
-            line.as_str(),
-            10,
-            Color::rgb(150, 90, 90),
-        );
-    } else if !state.trash_status.as_str().is_empty() {
-        text(
-            painter,
-            layout,
-            mono_font,
-            Point::new(content_x, status_y),
-            state.trash_status.as_str(),
-            11,
-            Color::rgb(90, 70, 70),
         );
     }
 }
@@ -14844,9 +16895,8 @@ fn draw_cursor_at(frame: &mut FrameBuffer, x: i32, y: i32) {
     let zoom = cursor_zoom(frame);
     // A light halo outside the outline keeps the pointer visible on dark
     // wallpapers.
-    for row in 0..CURSOR_SIZE {
-        for col in 0..CURSOR_SIZE {
-            let stroke = CURSOR_STROKE[row][col];
+    for (row, strokes) in CURSOR_STROKE.iter().enumerate() {
+        for (col, &stroke) in strokes.iter().enumerate() {
             if stroke == 0 {
                 continue;
             }
@@ -14971,9 +17021,8 @@ fn render_cursor_image(image: &mut [u32], size: usize, zoom: i32) -> i32 {
             cursor_over(&mut image[py as usize * size + px as usize], color, alpha);
         }
     };
-    for row in 0..CURSOR_SIZE {
-        for col in 0..CURSOR_SIZE {
-            let stroke = CURSOR_STROKE[row][col];
+    for (row, strokes) in CURSOR_STROKE.iter().enumerate() {
+        for (col, &stroke) in strokes.iter().enumerate() {
             if stroke == 0 {
                 continue;
             }
@@ -15273,13 +17322,21 @@ impl CursorSprite {
 }
 
 /// Saves the screen as a picture in `/home/Pictures` and says so.
-fn save_screenshot(frame: &FrameBuffer) {
-    match crate::screenshot::save(frame) {
+fn save_screenshot(frame: &FrameBuffer, part: Option<Rect>) {
+    match crate::screenshot::save(frame, part) {
         Ok(path) => {
             serial::format(format_args!("AEROS_SCREENSHOT_SAVED {}\n", path.as_str()));
             crate::notify::push(3, "Screenshot", "Saved to your Pictures folder");
         }
-        Err(_) => serial::line("AEROS_SCREENSHOT_FAILED"),
+        Err(failure) => {
+            serial::line("AEROS_SCREENSHOT_FAILED");
+            let why = if failure == crate::screenshot::ScreenshotError::NoStorage {
+                "There is no disk to keep it on."
+            } else {
+                "It could not be saved. Is the disk full?"
+            };
+            crate::notify::push(1, "Screenshot", why);
+        }
     }
 }
 
@@ -15314,6 +17371,27 @@ fn extract_html_element(
     let length = length.min(output.len());
     output[..length].copy_from_slice(&document[start..start + length]);
     length
+}
+
+/// `text` cut to what fits in `width` pixels, with dots where it was cut.
+fn fitted_text(font: RasterFont, text: &str, size: i32, width: i32) -> shell::Text<96> {
+    let mut shown: shell::Text<96> = shell::Text::new();
+    if font.text_width(text, size) <= width && shown.push_str_checked(text) {
+        return shown;
+    }
+    let room = width - font.text_width("...", size);
+    let mut end = text.len().min(90);
+    while end > 0
+        && (!text.is_char_boundary(end)
+            || text
+                .get(..end)
+                .is_none_or(|start| font.text_width(start, size) > room))
+    {
+        end -= 1;
+    }
+    let mut cut: shell::Text<96> = shell::Text::new();
+    let _ = write!(cut, "{}...", text.get(..end).unwrap_or("").trim_end());
+    cut
 }
 
 fn centered_text(
@@ -15724,7 +17802,7 @@ static WALLPAPER_CACHE_KEY: AtomicU64 = AtomicU64::new(0);
 /// of the full screen. Only safe to use once the wallpaper is already on
 /// screen from a prior full paint (e.g. mid-animation) — a cold cache always
 /// repaints everything regardless of `region`.
-fn draw_wallpaper(frame: &mut FrameBuffer, region: Option<Rect>) {
+fn draw_wallpaper(frame: &mut FrameBuffer) {
     if !wallpaper_valid() || frame.width() == 0 || frame.height() == 0 {
         frame.vertical_gradient(Color::rgb(91, 174, 216), Color::rgb(17, 66, 76));
         return;
@@ -15749,20 +17827,10 @@ fn draw_wallpaper(frame: &mut FrameBuffer, region: Option<Rect>) {
             }
         }
         let cache = wallpaper_buffer();
-        if was_cached && let Some(clip) = region {
-            let screen = Rect::new(0, 0, info.width as i32, info.height as i32);
-            if let Some(area) = screen.intersect(clip) {
-                let _ = frame.blit_packed_region(
-                    &cache[..required],
-                    area.x as usize,
-                    area.y as usize,
-                    area.width as usize,
-                    area.height as usize,
-                );
-                return;
-            }
-        }
-        let _ = frame.blit_packed(&cache[..required]);
+        // The same key always means the same picture in the same buffer.
+        let shown =
+            WALLPAPER_CACHE_KEY.load(Ordering::Acquire) ^ (cache.as_ptr() as u64).rotate_left(17);
+        let _ = frame.restore_wallpaper(&cache[..required], shown);
         return;
     }
     render_wallpaper_direct(frame);
@@ -16227,14 +18295,16 @@ fn live_wallpaper_tick(frame: &FrameBuffer, state: &mut DesktopState) -> bool {
     let affordable = info.width * info.height <= 2_400_000
         || crate::virtio_gpu::cursor_active()
         || SCREEN.wallpaper_back.load(Ordering::Acquire) != 0;
+    let now = crate::time::monotonic_nanoseconds();
     let active = affordable
         && state.screen == Screen::Desktop
         && state.app == DesktopApp::None
         && state.overlay == Overlay::None
         && !state.bg_open
         && wallpaper::live_enabled()
-        && wallpaper::current() < wallpaper::VALLEY;
-    let now = crate::time::monotonic_nanoseconds();
+        && wallpaper::current() < wallpaper::VALLEY
+        // Nice to look at, not worth battery time.
+        && !crate::battery::in_use(now);
     let moved = wallpaper::live_step(active, mouse, par, now, picture_height as i64);
     if moved {
         state.motion_until_ns = state.motion_until_ns.max(now + 120_000_000);
@@ -16357,6 +18427,54 @@ fn wallpaper_valid() -> bool {
             != source_color(WALLPAPER_WIDTH / 2, WALLPAPER_HEIGHT - 1)
 }
 
+/// A Linux window between two AerOS ones: each comes over the other when it is
+/// chosen, and has the keyboard then.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+fn linux_stack_self_test() -> bool {
+    use StackedWindow::{AerOs, Linux};
+    let order = |state: &DesktopState| -> Vec<StackedWindow> {
+        state.stack().iter().map(|(_, window)| *window).collect()
+    };
+    let mut state = DesktopState::new();
+    state.screen = Screen::Desktop;
+    state.seamless.enabled = true;
+    state.set_app(DesktopApp::Notes);
+    state.seamless.slots[0].id = 7;
+    state.linux_to_front(7);
+    let over = state.app == DesktopApp::None
+        && state.seamless.focus == 7
+        && order(&state) == [AerOs(DesktopApp::Notes), Linux(7)];
+    state.set_app(DesktopApp::Files);
+    let under = state.seamless.focus == 0
+        && order(&state) == [AerOs(DesktopApp::Notes), Linux(7)]
+        && state.app == DesktopApp::Files;
+    let files = window_base_rect(DesktopApp::Files);
+    // One to one, so a place in the design is one on the screen.
+    let layout = Layout {
+        scale: Scale::ONE,
+        offset: Point::new(0, 0),
+    };
+    let middle = Point::new(files.x + files.width / 2, files.y + files.height / 2);
+    let linux = |state: &DesktopState| state.seamless.slot(7).map_or(0, |slot| slot.height);
+    let kept = state.height_at(layout, middle) > linux(&state);
+    state.app_close();
+    let next = state.app == DesktopApp::None && state.seamless.focus == 7;
+    state.set_app(DesktopApp::Notes);
+    let forward = state.app == DesktopApp::Notes && order(&state) == [Linux(7)];
+    state.linux_to_front(7);
+    let away = state.height_at(layout, middle) < linux(&state);
+    let before = order(&state);
+    state.toggle_desktop();
+    let hidden = state.app == DesktopApp::None
+        && state.behind == [DesktopApp::None; BEHIND_MAX]
+        && state.seamless.is_minimized(7)
+        && state.seamless.focus == 0;
+    state.toggle_desktop();
+    let back =
+        !state.seamless.is_minimized(7) && state.seamless.focus == 7 && order(&state) == before;
+    over && under && kept && next && forward && away && hidden && back
+}
+
 /// Two apps at once: opening a second stacks the first behind it, a click on
 /// the one behind brings it forward, its top edge drags it, and closing the
 /// front window brings the next forward.
@@ -16385,12 +18503,13 @@ fn windows_self_test() -> bool {
     move_window(DesktopApp::Files, Point::new(home.x, home.y));
     state.app_close();
     let closed = state.app == DesktopApp::Notes && state.behind[0] == DesktopApp::None;
+    let with_linux = linux_stack_self_test();
     serial::format(format_args!(
-        "AEROS_WINDOWS_MULTI stacked={stacked} focus_behind={focused} top_edge_drag={dragged} close_brings_next={closed} verified={}
+        "AEROS_WINDOWS_MULTI stacked={stacked} focus_behind={focused} top_edge_drag={dragged} close_brings_next={closed} with_linux={with_linux} verified={}
 ",
-        stacked && focused && dragged && closed
+        stacked && focused && dragged && closed && with_linux
     ));
-    stacked && focused && dragged && closed
+    stacked && focused && dragged && closed && with_linux
 }
 
 #[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
@@ -16399,13 +18518,24 @@ fn input_self_test() -> bool {
     let tab = decoder.feed(0x0f) == Some(DesktopKey::Tab);
     let prefix = decoder.feed(0xe0).is_none();
     let right = decoder.feed(0x4d) == Some(DesktopKey::Right);
-    let terminal = decoder.feed(0x14) == Some(DesktopKey::Terminal);
+    let letter = decoder.feed(0x14) == Some(DesktopKey::Character('t'));
     let mut state = DesktopState::new();
     state.screen = Screen::Desktop;
     let redraw =
         state.handle(DesktopKey::Apps) == DesktopAction::Redraw && state.overlay == Overlay::Apps;
     let launch = state.handle(DesktopKey::Activate) == DesktopAction::Redraw
         && state.app == DesktopApp::Terminal;
+    // Enter opens what the dock has marked, and nothing when nothing is.
+    let mut plain = DesktopState::new();
+    plain.screen = Screen::Desktop;
+    let launch = launch
+        && plain.handle(DesktopKey::Activate) == DesktopAction::Idle
+        && plain.overlay == Overlay::None;
+    // Super+E shows a folder, as the dock's Files does.
+    let launch = launch
+        && super_shortcut(&mut plain, 0x12) == Some(true)
+        && plain.app == DesktopApp::Files
+        && !plain.files_path.as_str().is_empty();
     let mut windows = DesktopState::new();
     windows.screen = Screen::Desktop;
     windows.set_app(DesktopApp::Terminal);
@@ -16431,7 +18561,7 @@ fn input_self_test() -> bool {
         && prefs.settings_cursor == before + 1;
     let settings = paged && listed;
     let flags = [
-        tab && prefix && right && terminal && redraw && launch && switcher && settings,
+        tab && prefix && right && letter && redraw && launch && switcher && settings,
         files_ui::files_self_test(),
         files_ui::files_create_self_test(),
         windows_self_test(),
@@ -16452,6 +18582,28 @@ fn input_self_test() -> bool {
                 seed
             };
             let (file, desktop) = icons::self_test(&mut next);
+            let desktop = webui::self_test(&mut next) && desktop;
+            let desktop = webpages::self_test(&mut next) && desktop;
+            let desktop = snap::self_test()
+                && idle::self_test()
+                && crate::battery::self_test()
+                && opener::self_test()
+                && crate::font::missing_letters_self_test()
+                && folder::self_test()
+                && drag::self_test()
+                && jobs::self_test()
+                && index::self_test()
+                && typing::self_test()
+                && snip::self_test()
+                && timers::self_test(&mut next)
+                && crate::rtc::self_test()
+                && crate::scheduler::interrupts_self_test()
+                && search::units_self_test()
+                && clash::self_test()
+                && zips::self_test()
+                && undo::self_test()
+                && trash::self_test()
+                && desktop;
             file && desktop
         },
         url_parse_self_test(),
@@ -16552,11 +18704,64 @@ fn pointer_self_test() -> bool {
     let scale = Scale::from_milli(1_700).unwrap_or(Scale::ONE);
     let round_trip = (scale.invert(scale.logical(200)) - 200).abs() <= 1;
     let corner = corner_self_test();
-    let flags = [terminal, opened, ignored, advanced, round_trip, corner];
+    let label = dock_label_self_test(centre(1), centre(2)) && dock_pinned_self_test();
+    let flags = [
+        terminal, opened, ignored, advanced, round_trip, corner, label,
+    ];
     if flags.contains(&false) {
         serial::format(format_args!("AEROS_DESKTOP_POINTER_FAILED {flags:?}\n"));
     }
     !flags.contains(&false)
+}
+
+/// A dock icon's name comes after the pointer rested on it, never from the
+/// keyboard's highlight, and that highlight ends when the pointer moves.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+fn dock_label_self_test(first: Point, second: Point) -> bool {
+    let start = 10_000_000_000;
+    let mut state = DesktopState::new();
+    state.screen = Screen::Desktop;
+    state.handle(DesktopKey::Tab);
+    let keyboard = state.focus_visible && state.dock_label(start).is_none();
+    state.hover_dock(first, start);
+    let waits = !state.focus_visible && state.dock_label(start + DOCK_LABEL_NS - 1).is_none();
+    let shows = state.dock_label(start + DOCK_LABEL_NS) == Some(1);
+    let moved = start + 2 * DOCK_LABEL_NS;
+    state.hover_dock(second, moved);
+    let restarts =
+        state.dock_label(moved).is_none() && state.dock_label(moved + DOCK_LABEL_NS) == Some(2);
+    state.hover_dock(Point::new(120, 120), moved);
+    let leaves = state.dock_label(moved + 2 * DOCK_LABEL_NS).is_none();
+    state.handle(DesktopKey::Apps);
+    state.set_overlay(Overlay::None);
+    let launcher = !state.focus_visible;
+    keyboard && waits && shows && restarts && leaves && launcher
+}
+
+/// An app kept in the dock is found under the pointer, floats up with its
+/// neighbours and gets its name, as the built-in icons do.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+fn dock_pinned_self_test() -> bool {
+    let icon = dock_pinned_rect(1);
+    let at = Point::new(icon.x + icon.width / 2, icon.y + icon.height / 2);
+    let second = DOCK_BUTTONS.len() + 1;
+    let found = dock_place_at(at, 2) == Some(second) && dock_place_at(at, 0).is_none();
+    let start = 10_000_000_000;
+    let mut state = DesktopState::new();
+    state.screen = Screen::Desktop;
+    state.hover_index = second;
+    state.hover_at_ns = start;
+    let risen = start + 1_000_000_000;
+    let (own, beside) = (
+        state.dock_lift(second, risen),
+        state.dock_lift(second - 1, risen),
+    );
+    let lifts = state.dock_lift(second, start) == 0
+        && own == search::DOCK_LIFT
+        && (1..own).contains(&beside)
+        && state.dock_lift(1, risen) == 0;
+    let named = state.dock_label(start + DOCK_LABEL_NS) == Some(second);
+    found && lifts && named
 }
 
 /// The feather menu, the Parcel panel and the gear.
@@ -16567,7 +18772,7 @@ fn corner_self_test() -> bool {
     let feather = Point::new(20, 20);
     let opens = state.click(feather) == DesktopAction::Redraw && state.menu_open;
     let closes = state.click(feather) == DesktopAction::Redraw && !state.menu_open;
-    state.handle(DesktopKey::Menu);
+    state.toggle_menu();
     state.handle(DesktopKey::Down);
     let by_key = state.menu_open && state.menu_focus == 0;
     state.handle(DesktopKey::Activate);
@@ -16585,7 +18790,7 @@ fn corner_self_test() -> bool {
     // "Quit all apps" is the sixth row (the menu opens with no row chosen, so
     // the first Down picks the first); Notes is still open behind the desktop.
     let still_open = state.open_apps != 0;
-    state.handle(DesktopKey::Menu);
+    state.toggle_menu();
     for _ in 0..6 {
         state.handle(DesktopKey::Down);
     }
@@ -16645,7 +18850,7 @@ fn session_self_test() -> bool {
         && walk.screen == Screen::Password
         && walk.setup_password_len == 0;
     let hotkey_blocked =
-        walk.handle(DesktopKey::Browser) == DesktopAction::Idle && walk.screen == Screen::Password;
+        walk.handle(DesktopKey::Apps) == DesktopAction::Idle && walk.screen == Screen::Password;
 
     // Full setup with a mismatching confirmation, then a matching one.
     let mut real = DesktopState::new();
@@ -16724,9 +18929,9 @@ fn session_self_test() -> bool {
 
     let mut hotkey = DesktopState::new();
     hotkey.screen = Screen::Desktop;
-    let dismissed = hotkey.handle(DesktopKey::Browser) == DesktopAction::Redraw
+    let dismissed = hotkey.handle(DesktopKey::Apps) == DesktopAction::Redraw
         && hotkey.screen == Screen::Desktop
-        && hotkey.app == DesktopApp::Browser;
+        && hotkey.overlay == Overlay::Apps;
     let no_account_no_lock = !hotkey.lock_session();
     let flags = [
         language_done,
@@ -16970,10 +19175,11 @@ fn date_text() -> ClockBuffer {
 }
 
 fn dock_layout_valid() -> bool {
-    let dock = DOCK_RECT;
-    let clock = DOCK_CLOCK;
+    let dock = dock_rect();
+    let clock = dock_clock();
+    let now = crate::time::monotonic_nanoseconds();
     let first = dock_icon_rect(0);
-    let last = dock_icon_rect(DOCK_BUTTONS.len() - 1);
+    let last = dock_slot_rect(dock_slots_milli(now).saturating_sub(1000), now);
     dock.contains(Point::new(first.x, first.y))
         && dock.contains(Point::new(last.right() - 1, last.bottom() - 1))
         && dock.contains(Point::new(clock.x, clock.y))
@@ -17072,7 +19278,6 @@ const MUSIC_COLORS: [(u8, u8, u8); 4] = [
     (222, 158, 56),
 ];
 const MUSIC_EXPAND_NS: u64 = 4_500_000_000;
-const MUSIC_SLIDE_NS: u64 = 520_000_000;
 const MUSIC_PAUSE_LINGER_NS: u64 = 2_500_000_000;
 const VOLUME_HUD_NS: u64 = 1_900_000_000;
 const VOLUME_SLIDE_NS: u64 = 380_000_000;
@@ -17385,9 +19590,7 @@ impl DesktopState {
     }
 
     fn music_visible(&self, now: u64) -> bool {
-        self.music_active
-            && (self.music_playing
-                || now < self.music_pause_ns.saturating_add(MUSIC_PAUSE_LINGER_NS))
+        self.music_out || !self.music_slide.settled(now)
     }
 
     fn music_expanded(&self, now: u64) -> bool {
@@ -17410,15 +19613,15 @@ impl DesktopState {
 
     fn music_toggle(&mut self) {
         let now = crate::time::monotonic_nanoseconds();
+        if self.song_button("playpause", now) {
+            return;
+        }
         if self.music_playing {
             self.music_elapsed_ns = now.saturating_sub(self.music_started_ns);
             self.music_playing = false;
             self.music_pause_ns = now;
             crate::audio::stop();
         } else {
-            if !self.music_visible(now) {
-                self.music_shown_ns = now;
-            }
             self.music_active = true;
             self.music_playing = true;
             self.music_started_ns = now.saturating_sub(self.music_elapsed_ns);
@@ -17434,8 +19637,8 @@ impl DesktopState {
 
     fn music_skip(&mut self, step: i32) {
         let now = crate::time::monotonic_nanoseconds();
-        if !self.music_visible(now) {
-            self.music_shown_ns = now;
+        if self.song_button(if step > 0 { "next" } else { "previous" }, now) {
+            return;
         }
         let count = MUSIC_TRACKS.len() as i32;
         self.music_track = (self.music_track as i32 + step).rem_euclid(count) as u8;
@@ -17485,6 +19688,15 @@ impl DesktopState {
         lerp_i32(self.volume_prev as i32, target, t as i32).clamp(0, 100) as u8
     }
 
+    /// A card asks something: keys and clicks are for it, not for the window
+    /// behind it.
+    fn card_open(&self) -> bool {
+        self.permission.is_some()
+            || self.secret.is_some()
+            || self.tasks.is_some()
+            || self.snip.is_some()
+    }
+
     /// Something floating above the desktop is on screen or moving, so the
     /// whole frame is repainted (no partial-region shortcuts).
     fn top_layers_active(&self, now: u64) -> bool {
@@ -17492,7 +19704,7 @@ impl DesktopState {
             || self.notify_center_visible(now)
             || self.search_visible(now)
             || self.aero_visible(now)
-            || self.permission.is_some()
+            || self.card_open()
             || self.preview_wanted()
             || self.ctx_open
             || self.menu_open
@@ -17531,18 +19743,8 @@ impl DesktopState {
         .clamp(-120, 1120);
         let width = 192;
         let height = lerp_i32(27, 95, morph).max(20);
-        let appear = ease_out_back_milli(progress_of(now, self.music_shown_ns, MUSIC_SLIDE_NS));
-        let leave = if self.music_playing {
-            0
-        } else {
-            ease_in_out_milli(progress_of(
-                now,
-                (self.music_pause_ns + MUSIC_PAUSE_LINGER_NS).saturating_sub(400_000_000),
-                400_000_000,
-            ))
-        };
-        let rise = (1000 - appear.min(1000)) + leave;
-        let y = -(height * rise.clamp(0, 1200) / 1000);
+        let rise = 1_000 - self.music_slide.value(now);
+        let y = -(height * rise.clamp(0, 1_200) / 1_000);
         (
             Rect::new(376 - width / 2, y, width, height),
             morph.clamp(0, 1000),
@@ -17601,6 +19803,9 @@ fn eq_level(playing: bool, now: u64, bar: u64) -> i32 {
     }
 }
 
+/// The folded island's black.
+const ISLAND: Rgba = Rgba::opaque(4, 6, 8);
+
 fn draw_music_hub(
     painter: &mut Painter<'_>,
     layout: Layout,
@@ -17634,10 +19839,9 @@ fn draw_music_hub(
             bounds.height + 8,
         )),
         layout.radii(CornerRadii::new(0, 0, bottom, bottom)),
-        Rgba::new(4, 6, 8, 248),
+        ISLAND,
     );
-    let (r, g, b) = MUSIC_COLORS[state.music_track as usize % MUSIC_COLORS.len()];
-    let track = MUSIC_TRACKS[state.music_track as usize % MUSIC_TRACKS.len()];
+    let (title, _, (r, g, b)) = state.music_track();
     let since_track = now.saturating_sub(state.music_track_ns);
     // Track changes make the art square pop.
     let pop = if since_track < 420_000_000 {
@@ -17647,38 +19851,37 @@ fn draw_music_hub(
     };
     if morph < 500 {
         let art = 14 + pop / 120;
-        painter.fill_rounded_rect(
-            layout.rect(Rect::new(
-                bounds.x + 9 - (art - 14) / 2,
-                bounds.y + 10 - (art - 14) / 2,
-                art,
-                art,
-            )),
-            layout.radii(CornerRadii::all(4)),
+        let square = layout.rect(Rect::new(
+            bounds.x + 9 - (art - 14) / 2,
+            bounds.y + 7 - (art - 14) / 2,
+            art,
+            art,
+        ));
+        media::draw_art(
+            painter,
+            state,
+            (square.x as i64 * 64, square.y as i64 * 64),
+            (square.right() as i64 * 64, square.bottom() as i64 * 64),
+            layout.scale.logical(4) as i64 * 64,
+            0,
             Rgba::new(r, g, b, 255),
+        );
+        let shown = fitted_text(
+            font,
+            title,
+            layout.scale.logical(9),
+            layout.scale.logical(bounds.width - 30 - 40),
         );
         text(
             painter,
             layout,
             font,
-            Point::new(bounds.x + 30, bounds.y + 11),
-            track.0,
+            Point::new(bounds.x + 30, bounds.y + 9),
+            shown.as_str(),
             9,
             Color::rgb(232, 236, 240),
         );
-        for bar in 0..4u64 {
-            let h = 3 + 10 * eq_level(state.music_playing, now, bar) / 1000;
-            painter.fill_rounded_rect(
-                layout.rect(Rect::new(
-                    bounds.x + bounds.width - 30 + bar as i32 * 5,
-                    bounds.y + 19 - h,
-                    3,
-                    h,
-                )),
-                layout.radii(CornerRadii::all(1)),
-                Rgba::new(r, g, b, 255),
-            );
-        }
+        media::draw_bars(painter, layout, state, bounds, now);
     } else {
         draw_music_expanded(painter, layout, font, state, bounds, morph, pop);
     }
@@ -17767,39 +19970,6 @@ fn music_triangle(
     }
 }
 
-/// The art square: a rounded square in `fill` with a white border, both
-/// edges anti-aliased from the signed distance (all sizes in 1/64 pixels).
-fn music_art(
-    painter: &mut Painter<'_>,
-    from: (i64, i64),
-    to: (i64, i64),
-    radius: i64,
-    border: i64,
-    fill: Rgba,
-) {
-    let centre = ((from.0 + to.0) / 2, (from.1 + to.1) / 2);
-    let half = ((to.0 - from.0) / 2, (to.1 - from.1) / 2);
-    let white = Color::rgb(255, 255, 255);
-    for y in (from.1 / 64) as i32..=(to.1 / 64) as i32 {
-        for x in (from.0 / 64) as i32..=(to.0 / 64) as i32 {
-            let qx = (x as i64 * 64 + 32 - centre.0).abs() - (half.0 - radius);
-            let qy = (y as i64 * 64 + 32 - centre.1).abs() - (half.1 - radius);
-            let outside = panels::isqrt(qx.max(0) * qx.max(0) + qy.max(0) * qy.max(0));
-            let distance = outside + qx.max(qy).min(0) - radius;
-            let outer = (32 - distance).clamp(0, 64);
-            if outer == 0 {
-                continue;
-            }
-            painter.blend_pixel(x, y, white, (255 * outer / 64) as u8);
-            let inner = (32 - (distance + border)).clamp(0, 64);
-            if inner > 0 {
-                let alpha = (fill.alpha as i64 * inner / 64) as u8;
-                painter.blend_pixel(x, y, fill.color(), alpha);
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn draw_music_expanded(
     painter: &mut Painter<'_>,
@@ -17810,8 +19980,7 @@ fn draw_music_expanded(
     morph: i32,
     pop: i32,
 ) {
-    let (r, g, b) = MUSIC_COLORS[state.music_track as usize % MUSIC_COLORS.len()];
-    let track = MUSIC_TRACKS[state.music_track as usize % MUSIC_TRACKS.len()];
+    let (title, artist, (r, g, b)) = state.music_track();
     let origin = layout.point(Point::new(bounds.x, bounds.y));
     let shape = layout.rect(Rect::new(
         bounds.x,
@@ -17888,8 +20057,9 @@ fn draw_music_expanded(
     let grow = pop / 2;
     let ox = origin.x as i64 * 64;
     let oy = origin.y as i64 * 64;
-    music_art(
+    media::draw_art(
         painter,
+        state,
         (
             ox + figma_px64(layout, 260 - grow / 2),
             oy + figma_px64(layout, 90 - grow / 2),
@@ -17906,8 +20076,11 @@ fn draw_music_expanded(
     let white = Color::rgb(255, 255, 255);
     let size =
         |figma: i32| (figma as i64 * 760 * layout.scale.logical(1_000) as i64 / 1_000_000) as i32;
-    painter.text(font, at(1_400, 200), track.0, size(15), white);
-    painter.text(font, at(1_420, 400), track.1, size(10), white);
+    let room = figma_px(layout, 1_600) as i32;
+    let title = fitted_text(font, title, size(15), room);
+    let artist = fitted_text(font, artist, size(10), room);
+    painter.text(font, at(1_400, 200), title.as_str(), size(15), white);
+    painter.text(font, at(1_420, 400), artist.as_str(), size(10), white);
 
     // Controls: grey rounded triangles, the front ones of each pair
     // outlined in black, centred 76.8 px down.
@@ -18204,6 +20377,38 @@ static DOCK_CACHE: DockCache = DockCache(UnsafeCell::new([0; DOCK_CACHE_PIXELS])
 static DOCK_BASE: DockCache = DockCache(UnsafeCell::new([0; DOCK_CACHE_PIXELS]));
 const DOCK_SKIP: u32 = 0x5a01_02a5;
 static DOCK_CACHE_KEY: AtomicU64 = AtomicU64::new(0);
+/// The same for the dock over Linux windows, and since when its glass shows
+/// an older picture of them (0: it is up to date).
+static LINUX_DOCK_KEY: AtomicU64 = AtomicU64::new(0);
+static LINUX_DOCK_STALE_NS: AtomicU64 = AtomicU64::new(0);
+/// The glass follows once the window is still for this long, or at the
+/// latest after the other.
+const LINUX_DOCK_REST_NS: u64 = 200_000_000;
+const LINUX_DOCK_MOST_NS: u64 = 2_000_000_000;
+
+/// Whether a pixel is inside a rectangle with half-round ends.
+fn in_capsule(bounds: Rect, x: i32, y: i32) -> bool {
+    if !bounds.contains(Point::new(x, y)) {
+        return false;
+    }
+    let radius = bounds.height / 2;
+    let dx = (bounds.x + radius - x)
+        .max(x - (bounds.right() - 1 - radius))
+        .max(0);
+    let dy = y - (bounds.y + radius);
+    dx * dx + dy * dy <= radius * radius
+}
+
+fn dock_key_of(layout: Layout, region: Rect, state: &DesktopState) -> u64 {
+    dock_cache_key(layout, region)
+        ^ ((state.app as u64 + 1) << 8)
+        ^ ((state.focus_visible as u64) << 20)
+        ^ ((over_trash(state) as u64) << 21)
+        ^ ((state.dock_focus as u64) << 24)
+        ^ ((is_maximized(state.app) as u64) << 30)
+        ^ ((state.hover_index.wrapping_add(1) as u64) << 34)
+        ^ (u64::from(dock_slots_milli(crate::time::monotonic_nanoseconds())) << 42)
+}
 static DOCK_BASE_CACHE: DockCache = DockCache(UnsafeCell::new([0; DOCK_CACHE_PIXELS]));
 static DOCK_UNDER: DockCache = DockCache(UnsafeCell::new([0; DOCK_CACHE_PIXELS]));
 static DOCK_BASE_KEY: AtomicU64 = AtomicU64::new(0);
@@ -18212,12 +20417,11 @@ const PROF_WALLPAPER: usize = 0;
 const PROF_WINDOW: usize = 1;
 const PROF_PANELS: usize = 2;
 const PROF_DOCK: usize = 3;
-static PROFILE_NS: [AtomicU64; 4] = [
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-    AtomicU64::new(0),
-];
+#[cfg_attr(not(feature = "linux-drivers"), allow(dead_code))]
+const PROF_VBLANK: usize = 4;
+const PROF_PRESENT: usize = 5;
+const PROF_BREATHE: usize = 6;
+static PROFILE_NS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Adds the time since `since` to one of the per-frame profile slots logged
 /// with `AEROS_DESKTOP_REDRAW`.
@@ -18275,6 +20479,18 @@ unsafe impl Sync for WindowCache {}
 
 static WINDOW_CACHE: WindowCache = WindowCache(UnsafeCell::new([0; 5_300_000]));
 static WINDOW_CACHE_KEY: AtomicU64 = AtomicU64::new(0);
+
+/// Drops every cached picture of the screen (respring).
+fn forget_drawn_caches() {
+    for key in [
+        &BACKDROP_KEY,
+        &WALLPAPER_CACHE_KEY,
+        &DOCK_CACHE_KEY,
+        &WINDOW_CACHE_KEY,
+    ] {
+        key.store(0, Ordering::Release);
+    }
+}
 
 static PANEL_CACHE_KEY: AtomicU64 = AtomicU64::new(0);
 

@@ -30,6 +30,8 @@ const APIC_BASE_BSP: u64 = 1 << 8;
 const APIC_BASE_EXTD: u64 = 1 << 10;
 const APIC_BASE_ENABLE: u64 = 1 << 11;
 const MSR_APIC_BASE: u32 = 0x1b;
+/// The time-stamp counter value the timer fires at, 0 for never.
+const MSR_TSC_DEADLINE: u32 = 0x6e0;
 
 #[derive(Clone, Copy)]
 struct Apic {
@@ -105,6 +107,12 @@ impl Apic {
         (self.tpr & 0xf0).max(in_service)
     }
 
+    /// The timer fires at a counter value the guest writes (LVT mode 2)
+    /// instead of after a count.
+    fn deadline_mode(&self) -> bool {
+        (self.lvt[1] >> 17) & 3 == 2
+    }
+
     fn enabled(&self) -> bool {
         self.sivr & 0x100 != 0
     }
@@ -138,10 +146,15 @@ struct Vcpu {
     /// The guest's TSC_AUX (its CPU number for RDTSCP); the host's own value
     /// goes back after every exit.
     tsc_aux: u64,
+    /// The PAT the guest set; it doesn't run with it (`GUEST_PAT`).
+    pat: u64,
     /// Exits this vCPU took on a core of its own, and STARTUP IPIs it got
     /// (for the boot log's per-vCPU report).
     exits: u32,
     sipis: u8,
+    /// The guest will stop by itself once it can take what waits for it
+    /// (`ask_for_window`), so it needs no signal.
+    window: bool,
     apic: Apic,
 }
 
@@ -157,15 +170,17 @@ impl Vcpu {
             nmi_pending: false,
             nmi_blocked: false,
             tsc_aux: 0,
+            pat: crate::svm::PAT_RESET,
             exits: 0,
             sipis: 0,
+            window: false,
             apic: Apic::new(id),
         }
     }
 }
 
 fn is_apic_msr(msr: u32) -> bool {
-    msr == MSR_APIC_BASE || (0x800..=0x8ff).contains(&msr)
+    matches!(msr, MSR_APIC_BASE | MSR_TSC_DEADLINE) || (0x800..=0x8ff).contains(&msr)
 }
 
 /// Intercept read+write of the APIC MSRs (0x1b and the x2APIC range): the
@@ -181,6 +196,7 @@ fn intercept_apic_msrs(msrpm: u64) {
         unsafe { write_u8(msrpm, byte, current | (3 << bit)) };
     };
     mark(MSR_APIC_BASE);
+    mark(MSR_TSC_DEADLINE);
     for msr in 0x800..=0x8ffu32 {
         mark(msr);
     }
@@ -241,6 +257,7 @@ impl Machine {
         let apic = &self.vcpus[self.cur].apic;
         match msr {
             MSR_APIC_BASE => apic.base,
+            MSR_TSC_DEADLINE if apic.deadline_mode() => apic.timer_deadline,
             0x802 => apic.id as u64,
             0x803 => 0x0005_0014,
             0x808 => apic.tpr as u64,
@@ -270,6 +287,14 @@ impl Machine {
         let index = self.cur;
         match msr {
             MSR_APIC_BASE => self.vcpus[index].apic.base = value,
+            MSR_TSC_DEADLINE => {
+                let apic = &mut self.vcpus[index].apic;
+                if apic.deadline_mode() {
+                    apic.timer_deadline = value;
+                    apic.timer_period = 0;
+                }
+            }
+            0x838 if self.vcpus[index].apic.deadline_mode() => {}
             0x808 => self.vcpus[index].apic.tpr = value as u32 & 0xff,
             0x80b => {
                 let apic = &mut self.vcpus[index].apic;
@@ -335,10 +360,7 @@ impl Machine {
         let Some(vector) = self.vcpus[self.cur].apic.deliverable() else {
             return false;
         };
-        let rflags = unsafe { read_u64(self.vmcb, 0x570) };
-        let int_state = unsafe { read_u64(self.vmcb, 0x068) };
-        let vintr = unsafe { read_u64(self.vmcb, 0x060) };
-        if rflags & (1 << 9) == 0 || int_state & 1 != 0 || vintr & (1 << 8) != 0 {
+        if !self.takes_interrupts() || self.event_queued() {
             return false;
         }
         let apic = &mut self.vcpus[self.cur].apic;
@@ -358,9 +380,7 @@ impl Machine {
     /// IRET intercept is armed so the exit at its IRET unblocks NMIs again.
     fn inject_nmi(&mut self) -> bool {
         let int_state = unsafe { read_u64(self.vmcb, 0x068) };
-        // SAFETY: a field of this VM's own VMCB page.
-        let queued = unsafe { read_u32(self.vmcb, 0x0a8) };
-        if self.vcpus[self.cur].nmi_blocked || int_state & 1 != 0 || queued & (1 << 31) != 0 {
+        if self.vcpus[self.cur].nmi_blocked || int_state & 1 != 0 || self.event_queued() {
             return false;
         }
         unsafe { write_u32(self.vmcb, 0x0a8, (1 << 31) | (2 << 8) | 2) };
@@ -454,7 +474,7 @@ impl Machine {
             write_u64(vmcb, 0x060, 1 << 24); // V_INTR_MASKING, nothing pending
             write_u64(vmcb, 0x068, 0); // interrupt shadow
             write_u32(vmcb, 0x0c0, 0); // VMCB clean bits: reload everything
-            write_u64(vmcb, 0x668, 0x0007_0406_0007_0406); // guest PAT
+            write_u64(vmcb, 0x668, crate::svm::GUEST_PAT);
         }
         self.vcpus[index].gpr = [0; 14];
         self.vcpus[index].sipis = self.vcpus[index].sipis.saturating_add(1);
@@ -496,6 +516,40 @@ impl Machine {
                 }
             }
         }
+    }
+
+    /// Something waits for vCPU `index` that it could take as soon as its
+    /// interrupts are on.
+    fn interrupt_waits(&self, index: usize) -> bool {
+        self.vcpus.get(index).is_some_and(|vcpu| {
+            (vcpu.nmi_pending && !vcpu.nmi_blocked) || vcpu.apic.deliverable().is_some()
+        }) || (index == 0 && self.legacy_ready())
+    }
+
+    /// Signals every processor whose vCPU is inside the guest while an
+    /// interrupt waits for it. Without this it would only see the interrupt
+    /// at its next timer tick, up to a millisecond later.
+    fn kick_waiting(&self) {
+        for (index, inside) in IN_GUEST.iter().enumerate().take(active_vcpus()) {
+            if inside.load(core::sync::atomic::Ordering::SeqCst) != 0
+                && !self.vcpus[index].window
+                && self.interrupt_waits(index)
+            {
+                kick(index);
+            }
+        }
+    }
+
+    /// Cycles until vCPU `index` has to look again: its own timer, and never
+    /// longer than it takes the others to count on it for device work.
+    fn next_look(&self, index: usize, now: u64) -> u64 {
+        let hz = super::guest_tsc_hz();
+        let longest = if index == 0 { hz / 1_000 } else { hz / 250 };
+        let deadline = self.vcpus[index].apic.timer_deadline;
+        if deadline == 0 {
+            return longest;
+        }
+        deadline.saturating_sub(now).clamp(hz / 100_000, longest)
     }
 
     /// Picks the vCPU to run next. False when every vCPU is halted.

@@ -2,7 +2,7 @@
 //! ARP self-test they all run, and the facade the network stack uses to reach
 //! whichever NIC came up (`e1000` first, then the others).
 
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::{e1000, mt7921, rtl8139, rtl8168, virtio_net};
 
@@ -321,7 +321,129 @@ pub fn guest_transmit(packet: &[u8]) -> bool {
     let now = crate::time::monotonic_nanoseconds();
     note_guest_udp(packet, now);
     note_guest_syn(packet, now);
+    if let Some((8, key)) = echo_of(packet) {
+        PING_KEY.store(key, Ordering::Relaxed);
+        PING_AT[0].store(now, Ordering::Relaxed);
+        PING_AT[1].store(0, Ordering::Relaxed);
+    }
     transmit(packet)
+}
+
+/// Downloads to the guest, by sequence number: segments in order, gaps
+/// (data that never reached the card before later data did), the bytes
+/// missing in them, and segments older than what had arrived (resends or
+/// reordering).
+static DOWN_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+const DOWN_FLOWS: usize = 16;
+/// Per flow: peer address, peer port, guest port, next expected sequence.
+type DownFlow = ([u8; 4], u16, u16, u32);
+static DOWN_FLOWS_TABLE: crate::sync::TicketLock<[DownFlow; DOWN_FLOWS]> =
+    crate::sync::TicketLock::new([([0; 4], 0, 0, 0); DOWN_FLOWS]);
+
+fn note_guest_download(frame: &[u8]) {
+    if frame.get(12..14) != Some(&[0x08, 0x00][..]) || frame.get(23) != Some(&6) {
+        return;
+    }
+    let Some(&first) = frame.get(14) else {
+        return;
+    };
+    let ip_len = usize::from(first & 0x0f) * 4;
+    let Some(total) = frame
+        .get(16..18)
+        .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+    else {
+        return;
+    };
+    let tcp = 14 + ip_len;
+    let Some(header) = frame.get(tcp..tcp + 20) else {
+        return;
+    };
+    let tcp_len = usize::from(header[12] >> 4) * 4;
+    let payload = total.saturating_sub(ip_len + tcp_len) as u32;
+    let flags = header[13];
+    let peer: [u8; 4] = frame
+        .get(26..30)
+        .and_then(|b| b.try_into().ok())
+        .unwrap_or([0; 4]);
+    let from_port = u16::from_be_bytes([header[0], header[1]]);
+    let to_port = u16::from_be_bytes([header[2], header[3]]);
+    let seq = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let mut flows = DOWN_FLOWS_TABLE.lock();
+    let found = flows
+        .iter()
+        .position(|f| f.0 == peer && f.1 == from_port && f.2 == to_port);
+    if flags & 0x02 != 0 {
+        // SYN-ACK: data starts one after it.
+        let slot = found.unwrap_or_else(|| usize::from(to_port) % DOWN_FLOWS);
+        flows[slot] = (peer, from_port, to_port, seq.wrapping_add(1));
+        return;
+    }
+    let Some(slot) = found else {
+        return;
+    };
+    if payload == 0 {
+        return;
+    }
+    let next = flows[slot].3;
+    let ahead = seq.wrapping_sub(next) as i32;
+    let end = seq.wrapping_add(payload);
+    if ahead == 0 {
+        DOWN_STATS[0].fetch_add(1, Ordering::Relaxed);
+        flows[slot].3 = end;
+    } else if ahead > 0 {
+        DOWN_STATS[1].fetch_add(1, Ordering::Relaxed);
+        DOWN_STATS[2].fetch_add(ahead as u64, Ordering::Relaxed);
+        flows[slot].3 = end;
+    } else {
+        DOWN_STATS[3].fetch_add(1, Ordering::Relaxed);
+        if (end.wrapping_sub(next) as i32) > 0 {
+            flows[slot].3 = end;
+        }
+    }
+}
+
+/// The guest's newest ping: its id and sequence, when it left, when its
+/// answer reached the card. The stats: answers seen at the card, their
+/// network time (total, longest, us), answers handed to the guest, and how
+/// long they waited in AerOS (total, longest, us).
+static PING_KEY: AtomicU32 = AtomicU32::new(0);
+static PING_AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static PING_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// An IPv4 ICMP echo's type (8 asks, 0 answers) and its id and sequence.
+fn echo_of(frame: &[u8]) -> Option<(u8, u32)> {
+    if frame.get(12..14) != Some(&[0x08, 0x00][..]) || frame.get(23) != Some(&1) {
+        return None;
+    }
+    let at = 14 + usize::from(frame.get(14)? & 0x0f) * 4;
+    let icmp = frame.get(at..at.checked_add(8)?)?;
+    let key = u32::from_be_bytes([icmp[4], icmp[5], icmp[6], icmp[7]]);
+    (icmp[0] == 8 || icmp[0] == 0).then_some((icmp[0], key))
+}
+
+fn ping_answer(frame: &[u8], delivered: bool) {
+    let Some((0, key)) = echo_of(frame) else {
+        return;
+    };
+    if key == 0 || PING_KEY.load(Ordering::Relaxed) != key {
+        return;
+    }
+    let now = crate::time::monotonic_nanoseconds();
+    let note = |total: usize, from: u64| {
+        let us = now.saturating_sub(from) / 1000;
+        PING_STATS[total - 1].fetch_add(1, Ordering::Relaxed);
+        PING_STATS[total].fetch_add(us, Ordering::Relaxed);
+        PING_STATS[total + 1].fetch_max(us, Ordering::Relaxed);
+    };
+    if !delivered {
+        if PING_AT[1].load(Ordering::Relaxed) == 0 {
+            PING_AT[1].store(now, Ordering::Relaxed);
+            note(1, PING_AT[0].load(Ordering::Relaxed));
+        }
+    } else if PING_AT[1].load(Ordering::Relaxed) != 0 {
+        PING_KEY.store(0, Ordering::Relaxed);
+        note(4, PING_AT[1].load(Ordering::Relaxed));
+    }
 }
 
 /// A guest TCP connection's ports and peer, for timing its handshake.
@@ -334,8 +456,9 @@ struct TcpKey {
 
 const HANDSHAKE_SLOTS: usize = 32;
 
-/// Guest SYNs waiting for their SYN-ACK, with when they were first sent.
-static HANDSHAKES: crate::sync::TicketLock<[(TcpKey, u64); HANDSHAKE_SLOTS]> =
+/// Guest SYNs waiting for their SYN-ACK, with when they were first sent and
+/// how often again.
+static HANDSHAKES: crate::sync::TicketLock<[(TcpKey, u64, usize); HANDSHAKE_SLOTS]> =
     crate::sync::TicketLock::new(
         [(
             TcpKey {
@@ -344,6 +467,7 @@ static HANDSHAKES: crate::sync::TicketLock<[(TcpKey, u64); HANDSHAKE_SLOTS]> =
                 remote_port: 0,
             },
             0,
+            0,
         ); HANDSHAKE_SLOTS],
     );
 
@@ -351,6 +475,12 @@ static HANDSHAKES: crate::sync::TicketLock<[(TcpKey, u64); HANDSHAKE_SLOTS]> =
 /// max us, SYNs sent again).
 static HANDSHAKE_STATS: crate::sync::TicketLock<(u64, u64, u64, u64, u64)> =
     crate::sync::TicketLock::new((0, 0, u64::MAX, 0, 0));
+
+/// Handshakes by how many SYNs they took, and those whose slot was needed
+/// again before an answer came.
+static SYN_TRIES: [core::sync::atomic::AtomicU32; 4] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; 4];
+static SYN_UNANSWERED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 /// The TCP header of an IPv4 frame, if it is a first fragment.
 fn tcp_header(frame: &[u8]) -> Option<(&[u8], [u8; 4], [u8; 4])> {
@@ -384,20 +514,24 @@ fn note_guest_syn(frame: &[u8], now: u64) {
         remote_port: u16::from_be_bytes([tcp[2], tcp[3]]),
     };
     let mut table = HANDSHAKES.lock();
-    if table
-        .iter()
-        .any(|(known, stamp)| *known == key && *stamp != 0)
+    if let Some(entry) = table
+        .iter_mut()
+        .find(|(known, stamp, _)| *known == key && *stamp != 0)
     {
+        entry.2 += 1;
         HANDSHAKE_STATS.lock().4 += 1;
         return;
     }
     let slot = table
         .iter()
         .enumerate()
-        .min_by_key(|(_, (_, stamp))| *stamp)
+        .min_by_key(|(_, (_, stamp, _))| *stamp)
         .map(|(index, _)| index);
     if let Some(entry) = slot.and_then(|slot| table.get_mut(slot)) {
-        *entry = (key, now.max(1));
+        if entry.1 != 0 {
+            SYN_UNANSWERED.fetch_add(1, Ordering::Relaxed);
+        }
+        *entry = (key, now.max(1), 0);
     }
 }
 
@@ -417,12 +551,13 @@ fn note_guest_syn_ack(frame: &[u8], now: u64) {
     let mut table = HANDSHAKES.lock();
     let Some(entry) = table
         .iter_mut()
-        .find(|(known, stamp)| *known == key && *stamp != 0)
+        .find(|(known, stamp, _)| *known == key && *stamp != 0)
     else {
         return;
     };
     let micros = now.saturating_sub(entry.1) / 1000;
     entry.1 = 0;
+    SYN_TRIES[entry.2.min(3)].fetch_add(1, Ordering::Relaxed);
     drop(table);
     let mut stats = HANDSHAKE_STATS.lock();
     stats.0 += 1;
@@ -781,6 +916,7 @@ fn receive_for(side: Side, destination: &mut [u8]) -> Option<usize> {
         }
         for _ in 0..16 {
             let length = read_card(destination)?;
+            ping_answer(&destination[..length], false);
             if crate::firewall::blocks(&destination[..length]) {
                 continue;
             }
@@ -796,6 +932,10 @@ fn receive_for(side: Side, destination: &mut [u8]) -> Option<usize> {
         }
         return None;
     };
+    if side == Side::Guest {
+        ping_answer(&destination[..length], true);
+        note_guest_download(&destination[..length]);
+    }
     RX_PACKETS.fetch_add(1, Ordering::Relaxed);
     RX_BYTES.fetch_add(length as u64, Ordering::Relaxed);
     Some(length)
@@ -912,6 +1052,34 @@ pub fn sync_guest() {
                 QUEUE_DROPS[1].load(Ordering::Relaxed),
                 UDP_UNANSWERED.load(Ordering::Relaxed)
             ));
+            let [
+                polls,
+                fed,
+                gap,
+                no_buffer,
+                raised,
+                delivered,
+                waited,
+                longest,
+            ] = crate::svm::linux_net_timing();
+            crate::mt7921::note(format_args!(
+                "guest rx polls={polls} fed={fed} longest_gap_us={gap} no_buffer={no_buffer} irq raised={raised} delivered={delivered} wait_avg_us={} wait_max_us={longest}",
+                waited.checked_div(delivered).unwrap_or(0)
+            ));
+            let [seen, network, network_max, handed, waited, waited_max] = PING_STATS
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed));
+            crate::mt7921::note(format_args!(
+                "guest ping answers={seen} network_avg_us={} max={network_max} handed={handed} in_aeros_avg_us={} max={waited_max}",
+                network.checked_div(seen).unwrap_or(0),
+                waited.checked_div(handed).unwrap_or(0)
+            ));
+            let [in_order, gaps, missing, older] = DOWN_STATS
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed));
+            crate::mt7921::note(format_args!(
+                "guest tcp down in_order={in_order} gaps={gaps} gap_bytes={missing} older={older}"
+            ));
             let (done, total, min, max, resent) = *HANDSHAKE_STATS.lock();
             crate::mt7921::note(format_args!(
                 "guest tcp handshakes={done} avg_ms={} min_ms={} max_ms={max_ms} syn_resent={resent} egress_blocked={}",
@@ -919,6 +1087,17 @@ pub fn sync_guest() {
                 if done == 0 { 0 } else { min / 1000 },
                 GUEST_EGRESS_DROPPED.load(Ordering::Relaxed),
                 max_ms = max / 1000,
+            ));
+            let tries = SYN_TRIES
+                .each_ref()
+                .map(|count| count.load(Ordering::Relaxed));
+            crate::mt7921::note(format_args!(
+                "guest tcp answered at try 1/2/3/later={tries:?} never={}",
+                SYN_UNANSWERED.load(Ordering::Relaxed)
+            ));
+            let [alone, middle, last, first] = crate::mt7921::rx_fates();
+            crate::mt7921::note(format_args!(
+                "wifi rx damaged/plain/too_long/early/kept alone={alone:?} packed_first={first:?} middle={middle:?} last={last:?}"
             ));
             let (counted, resent, missing) = crate::mt7921::rx_air_stats();
             crate::mt7921::note(format_args!(
@@ -955,16 +1134,13 @@ pub fn sync_guest() {
             return;
         };
         GUEST_NET_EPOCH.store(epoch, Ordering::Relaxed);
-        guest_shell(format_args!(
-            "ls /sys/class/net|grep -v lo>/run/n;N=$(cat /run/n);busybox killall udhcpc;busybox ip l set $N up;busybox ip a flush dev $N"
-        ));
-        guest_shell(format_args!(
-            "sleep 1;N=$(cat /run/n);busybox ip a add {}/{prefix} dev $N;busybox ip r add default via {}",
-            Ip(ip),
-            Ip(gateway)
-        ));
         let dns = if dns == [0; 4] { gateway } else { dns };
-        guest_shell(format_args!("echo nameserver {}>/run/resolv.conf", Ip(dns)));
+        guest_shell(format_args!(
+            "aeros-net {}/{prefix} {} {}",
+            Ip(ip),
+            Ip(gateway),
+            Ip(dns)
+        ));
         crate::mt7921::note(format_args!(
             "guest net {}/{prefix} via {} dns {}",
             Ip(ip),

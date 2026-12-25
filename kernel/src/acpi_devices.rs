@@ -109,11 +109,9 @@ pub fn scan(aml: &mut Aml) -> Inventory {
     for index in 0..aml.node_count() {
         let node = index as u16;
         match aml.node_kind(node) {
-            NodeKind::ThermalZone => {
-                if inventory.zone_count < MAX_ZONES {
-                    inventory.zones[inventory.zone_count] = node;
-                    inventory.zone_count += 1;
-                }
+            NodeKind::ThermalZone if inventory.zone_count < MAX_ZONES => {
+                inventory.zones[inventory.zone_count] = node;
+                inventory.zone_count += 1;
             }
             NodeKind::Device => {
                 let mut id = [0u8; 8];

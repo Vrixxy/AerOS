@@ -74,6 +74,9 @@ const EXIT_MSR: u64 = 0x07c;
 const EXIT_VMMCALL: u64 = 0x081;
 #[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
 const EXIT_PAUSE: u64 = 0x077;
+/// The guest can take interrupts again (`ask_for_window`).
+#[cfg(feature = "linux-guest")]
+const EXIT_VINTR: u64 = 0x064;
 #[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
 const EXIT_SHUTDOWN: u64 = 0x07f;
 const EXIT_NPF: u64 = 0x400;
@@ -118,6 +121,8 @@ fn profile_line(
 
 #[cfg(feature = "linux-guest")]
 const INTERCEPT_INTR: u32 = 1 << 0;
+#[cfg(feature = "linux-guest")]
+const INTERCEPT_VINTR: u32 = 1 << 4;
 const INTERCEPT_HLT: u32 = 1 << 24;
 const INTERCEPT_IOIO_PROT: u32 = 1 << 27;
 const INTERCEPT_CPUID: u32 = 1 << 18;
@@ -437,11 +442,21 @@ fn save_start_record(record: LinuxStartRecord) {
     });
 }
 
+#[cfg(feature = "linux-guest")]
+static START_FAILING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether the guest failed to come up the last time.
+#[cfg(feature = "linux-guest")]
+fn linux_start_failing() -> bool {
+    START_FAILING.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 /// How many vCPUs to give the guest this boot, out of `full`, after its
 /// last starts; this start counts as failed until `linux_start_succeeded`.
 #[cfg(feature = "linux-guest")]
 pub fn linux_start_vcpus(full: usize) -> usize {
     let record = load_start_record();
+    START_FAILING.store(record.failures > 0, core::sync::atomic::Ordering::Relaxed);
     let (count, next) = linux_start_plan(record, full);
     save_start_record(next);
     crate::serial::format(format_args!(
@@ -573,15 +588,14 @@ pub fn cmos_clock_self_test() -> bool {
 const MSR_MAP_BYTES: usize = 0x1800;
 
 /// MSRs the Linux guest may write itself: the processor keeps the guest's own
-/// copy of each (VMRUN and #VMEXIT, VMLOAD and VMSAVE, the guest PAT under
-/// nested paging), so no such write reaches AerOS. PRED_CMD keeps no state:
+/// copy of each (VMRUN and #VMEXIT, VMLOAD and VMSAVE), so no such write
+/// reaches AerOS. PRED_CMD keeps no state:
 /// it only flushes branch predictors, the guest's own IBPB.
-const GUEST_WRITABLE_MSRS: [u32; 13] = [
+const GUEST_WRITABLE_MSRS: [u32; 12] = [
     0x49,
     0x174,
     0x175,
     0x176,
-    0x277,
     0xc000_0080,
     0xc000_0081,
     0xc000_0082,
@@ -601,6 +615,16 @@ const GUEST_UNREADABLE_MSRS: [u32; 6] = [
     0xc001_0117,
     0xc001_0118,
 ];
+
+const PAT_MSR: u32 = 0x277;
+/// The PAT after a reset, as the guest reads it until it sets its own.
+const PAT_RESET: u64 = 0x0007_0406_0007_0406;
+/// What the guest runs with whatever it sets: every type is write-back.
+/// All its memory is ordinary RAM, its devices are AerOS's code, and Linux
+/// maps a screen's memory uncached for apps, which made each picture take
+/// about fifty times as long. A mapping of real device memory stays uncached
+/// through its nested page.
+const GUEST_PAT: u64 = 0x0606_0606_0606_0606;
 
 /// Where `msr`'s two bits (read, write) sit in a permission map: the byte
 /// and the read bit's shift. `None` outside the map's ranges (those MSRs
@@ -628,7 +652,7 @@ fn build_msr_permissions(map: &mut [u8; MSR_MAP_BYTES]) {
             map[byte] &= !(2 << bit);
         }
     }
-    for msr in GUEST_UNREADABLE_MSRS {
+    for msr in GUEST_UNREADABLE_MSRS.into_iter().chain([PAT_MSR]) {
         if let Some((byte, bit)) = msr_slot(msr) {
             map[byte] |= 3 << bit;
         }
@@ -660,7 +684,8 @@ pub fn msr_permission_self_test() -> (bool, bool, bool) {
     .iter()
     .all(|&msr| bits(msr) & 2 != 0);
     let allowed = GUEST_WRITABLE_MSRS.iter().all(|&msr| bits(msr) == 0);
-    let reads = bits(0xc001_0117) == 3 && bits(0xda0) & 1 == 0 && bits(0x8b) & 1 == 0;
+    let reads =
+        bits(0xc001_0117) == 3 && bits(PAT_MSR) == 3 && bits(0xda0) & 1 == 0 && bits(0x8b) & 1 == 0;
     (denied, allowed, reads)
 }
 
@@ -705,8 +730,13 @@ pub(crate) fn linux_guest_cpuid(
     match leaf {
         0x0 if a < 0x16 => a = 0x16,
         // Single-thread cores: each vCPU reports its APIC id and the
-        // logical-processor count; the TSC-deadline timer is hidden (the
-        // guest uses the APIC timer this monitor emulates) and HTT is off.
+        // logical-processor count and HTT is off. The TSC-deadline timer is
+        // emulated and reported whatever the processor has: with only the
+        // counting timer Linux first checks it against the PIT, and when
+        // that check is disturbed it does without precise timers (every
+        // short sleep then takes up to 4 ms). Not when AerOS runs in a VM
+        // itself: an exit costs so much there that precise timers would
+        // take all of the guest's time.
         // x2APIC is reported whatever the host says: it is the only APIC
         // emulated (firmware that hides the host's left Linux on the
         // undecoded MMIO APIC: no IPIs, so no second CPU, and no timer).
@@ -716,7 +746,12 @@ pub(crate) fn linux_guest_cpuid(
             c |= 1 << 31;
             if smp {
                 b = (b & 0x0000_ffff) | (vcpu << 24) | (vcpus << 16);
-                c = (c | (1 << 21)) & !(1 << 24);
+                c |= 1 << 21;
+                if raw[2] & (1 << 31) == 0 {
+                    c |= 1 << 24;
+                } else {
+                    c &= !(1 << 24);
+                }
                 d &= !(1 << 28);
             }
         }
@@ -765,9 +800,9 @@ pub(crate) fn linux_guest_cpuid(
 }
 
 /// The guest's CPUID on a host whose firmware hides x2APIC and that is not
-/// itself a guest (the laptop's case): x2APIC and the hypervisor bit must be
-/// reported; the TSC-deadline timer, SVM, shadow stacks and supervisor
-/// XSAVE state hidden.
+/// itself a guest (the laptop's case): x2APIC, the TSC-deadline timer and the
+/// hypervisor bit must be reported; SVM, shadow stacks and supervisor XSAVE
+/// state hidden.
 pub fn cpuid_self_test() -> (bool, bool, bool, bool) {
     let host = [
         0x00a5_0f00,
@@ -777,7 +812,7 @@ pub fn cpuid_self_test() -> (bool, bool, bool, bool) {
     ];
     let [_, b, c, _] = linux_guest_cpuid(1, 0, host, 3, 8, 4, true, 3_293_870);
     let x2apic = c & (1 << 21) != 0 && b >> 24 == 3 && (b >> 16) & 0xff == 8;
-    let hypervisor = c & (1 << 31) != 0 && c & (1 << 24) == 0;
+    let hypervisor = c & (1 << 31) != 0 && c & (1 << 24) != 0;
     let [_, _, ext, _] = linux_guest_cpuid(
         0x8000_0001,
         0,
@@ -891,7 +926,10 @@ pub(crate) const GUEST_MESSAGE: &[u8] = b"AER-GUEST\n";
 pub(crate) const COM1_END: u16 = COM1 + 7;
 
 #[cfg(feature = "linux-guest")]
-pub fn boot_linux(frames: &mut FrameAllocator) {
+/// `screen` is AerOS's own size in pixels: Linux gets one just as large, so
+/// nothing of it has to be stretched.
+pub fn boot_linux(frames: &mut FrameAllocator, screen: (usize, usize)) {
+    linux::set_screen(screen);
     linux::boot(frames);
 }
 
@@ -907,11 +945,27 @@ pub struct GuestWindow {
     pub width: u32,
     pub height: u32,
     pub flags: u32,
-    pub title: [u8; 64],
+    pub title: [u8; 60],
+    /// Which app started it: `command_hash` of its start command (0 if
+    /// not known). The guest says so, so it is a label, never a permission.
+    pub app: u32,
+}
+
+/// The hash the agent gives a window of an app it started (FNV-1a of the
+/// command, never 0).
+pub fn command_hash(command: &[u8]) -> u32 {
+    command.iter().fold(2_166_136_261u32, |hash, &byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(16_777_619)
+    }) | 1
 }
 
 #[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
 impl GuestWindow {
+    /// Whether it is Linux's active window (the agent's flag 2).
+    pub fn in_front(&self) -> bool {
+        self.flags & 2 != 0
+    }
+
     pub const EMPTY: Self = Self {
         id: 0,
         x: 0,
@@ -919,7 +973,8 @@ impl GuestWindow {
         width: 0,
         height: 0,
         flags: 0,
-        title: [0; 64],
+        title: [0; 60],
+        app: 0,
     };
 }
 
@@ -973,6 +1028,88 @@ pub struct GuestWindows {
     /// Bumps whenever the agent republished the table.
     pub generation: u32,
     pub windows: [GuestWindow; GUEST_MAX_WINDOWS],
+    /// Open menus, drop-downs and tooltips, the newest last. They belong to
+    /// a window and get no frame or place in any list of windows.
+    pub popups: [GuestWindow; GUEST_MAX_POPUPS],
+    pub popup_count: usize,
+    /// The browser's page: AerOS's own browser window shows it, so it is in
+    /// no list of windows (see `linux_page_window`).
+    pub page: Option<GuestWindow>,
+}
+
+pub const GUEST_MAX_POPUPS: usize = 6;
+/// The agent's mark for a popup (`FLAG_POPUP` in tools/aeros-agent.c).
+const WINDOW_FLAG_POPUP: u32 = 4;
+
+/// Starts the browser's engine; its window stays out of sight until the
+/// engine has told which one it is.
+pub const PAGES_COMMAND: &[u8] = b"aeros-run aeros-web-pages.desktop";
+
+static PAGE_WINDOW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Says which X window the browser's engine shows its page in (0 for none).
+pub fn linux_page_window(id: u32) {
+    PAGE_WINDOW.store(id, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The most bytes of one message to the browser's engine, and of its reports.
+pub const PAGES_ORDER: usize = 4096;
+pub const PAGES_REPORT: usize = 22_000;
+
+impl GuestWindows {
+    /// Moves the popups out of the window list.
+    fn sort_popups(&mut self) {
+        let listed = self.windows;
+        let count = self.count.min(listed.len());
+        self.windows = [GuestWindow::EMPTY; GUEST_MAX_WINDOWS];
+        (self.count, self.popup_count) = (0, 0);
+        let page = PAGE_WINDOW.load(core::sync::atomic::Ordering::Relaxed);
+        for window in &listed[..count] {
+            let (list, used) = if window.flags & WINDOW_FLAG_POPUP != 0 {
+                (&mut self.popups[..], &mut self.popup_count)
+            } else if window.app == command_hash(PAGES_COMMAND) && page == 0 {
+                continue;
+            } else if window.id != 0 && window.id == page {
+                self.page = Some(*window);
+                continue;
+            } else {
+                (&mut self.windows[..], &mut self.count)
+            };
+            if let Some(slot) = list.get_mut(*used) {
+                *slot = *window;
+                *used += 1;
+            }
+        }
+    }
+
+    pub fn popups(&self) -> &[GuestWindow] {
+        self.popups.get(..self.popup_count).unwrap_or(&[])
+    }
+}
+
+/// A popup between two windows ends up in its own list and the windows keep
+/// their order; more popups than there is room for are left out.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+pub fn guest_popup_self_test() -> bool {
+    let mut table = GuestWindows {
+        count: GUEST_MAX_WINDOWS,
+        screen_width: 1,
+        screen_height: 1,
+        generation: 0,
+        windows: [GuestWindow::EMPTY; GUEST_MAX_WINDOWS],
+        popups: [GuestWindow::EMPTY; GUEST_MAX_POPUPS],
+        popup_count: 0,
+        page: None,
+    };
+    for (index, window) in table.windows.iter_mut().enumerate() {
+        window.id = index as u32 + 1;
+        window.flags = if index % 2 == 1 { WINDOW_FLAG_POPUP } else { 1 };
+    }
+    table.sort_popups();
+    table.count == GUEST_MAX_WINDOWS / 2
+        && table.windows[1].id == 3
+        && table.popups().len() == GUEST_MAX_POPUPS
+        && table.popups()[0].id == 2
 }
 /// What the desktop's Linux window needs from the hypervisor. Without the
 /// `linux-guest` feature the guest doesn't exist and these are inert.
@@ -1032,13 +1169,6 @@ pub fn linux_audio_app(out: &mut [u8; 31]) -> usize {
     linux::audio_app(out)
 }
 
-/// How far the guest's boot has got: 0 nothing yet, 1 kernel running,
-/// 2 kernel done, 3 init running, 4 input ready, 5 X server up.
-#[cfg(feature = "linux-guest")]
-pub fn linux_boot_stage() -> u8 {
-    linux::boot_stage()
-}
-
 /// Saves GUEST.LOG (the guest's console and a line per vCPU) on the boot
 /// partition, for machines without a serial port.
 #[cfg(feature = "screen-log")]
@@ -1051,6 +1181,39 @@ pub fn linux_save_console() {
 #[cfg(feature = "linux-guest")]
 pub fn linux_net_counters() -> (u64, u64, u64) {
     linux::net_counters()
+}
+
+/// How the guest's network card is serviced: receive polls, polls that
+/// delivered, longest gap between polls (us), polls that found frames but no
+/// buffer, interrupts raised and delivered, and the wait from raised to
+/// delivered (total and longest, us).
+static NET_TIMING: [core::sync::atomic::AtomicU64; 8] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn net_timing_add(index: usize, value: u64) {
+    if let Some(count) = NET_TIMING.get(index) {
+        count.fetch_add(value, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn net_timing_max(index: usize, value: u64) {
+    if let Some(count) = NET_TIMING.get(index) {
+        count.fetch_max(value, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "linux-guest")]
+pub fn linux_net_timing() -> [u64; 8] {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut values = NET_TIMING.each_ref().map(|count| count.load(Relaxed));
+    // The longest gap and wait are since the last report.
+    values[2] = NET_TIMING[2].swap(0, Relaxed);
+    values[7] = NET_TIMING[7].swap(0, Relaxed);
+    values
+}
+
+fn tsc_to_us(ticks: u64) -> u64 {
+    ticks.saturating_mul(1_000_000) / guest_tsc_hz().max(1)
 }
 
 /// Hands back the guest's boot-time reserve once the main allocator is in.
@@ -1108,7 +1271,9 @@ pub fn linux_surface(id: u32) -> Option<GuestSurface> {
     linux::surface(id)
 }
 
-/// Posts a command to the guest agent: 1 close(id), 2 focus(id), 3 spawn(text).
+/// Posts a command to the guest agent: 1 close(id), 2 focus(id), 3 spawn(text),
+/// 6 offer(file below the home folder), 7 whole desktop on show(0 or 1),
+/// 8 open a file(where this piece goes, bytes in all; "APP\nFILE" in pieces).
 #[cfg(feature = "linux-guest")]
 pub fn linux_command(op: u32, args: [u32; 4], text: &[u8]) {
     linux::command(op, args, text);
@@ -1149,6 +1314,197 @@ impl LinuxApp {
 }
 
 pub const LINUX_MAX_APPS: usize = 96;
+
+/// An app a Linux browser downloaded, and how an install goes. It comes from
+/// the guest, so it is only ever shown: the texts are cut to plain ASCII.
+#[derive(Clone, Copy)]
+pub struct LinuxOffer {
+    /// Goes up with every download; 0 is none.
+    pub number: u32,
+    /// 1 an app to install, 2 one for another system (`name` says which), 3 a
+    /// damaged file.
+    pub kind: u32,
+    pub megabytes: u32,
+    pub percent: u32,
+    /// Installs that are over, and whether the last one worked.
+    pub ended: u32,
+    pub good: bool,
+    name: [u8; 48],
+    file: [u8; 64],
+    result: [u8; 96],
+}
+
+impl LinuxOffer {
+    pub const BYTES: usize = 24 + 48 + 64 + 96;
+    pub const EMPTY: Self = Self {
+        number: 0,
+        kind: 0,
+        megabytes: 0,
+        percent: 0,
+        ended: 0,
+        good: false,
+        name: [0; 48],
+        file: [0; 64],
+        result: [0; 96],
+    };
+
+    /// Reads the agent's record (`struct offer` in tools/aeros-agent.c).
+    pub fn decode(bytes: &[u8; Self::BYTES]) -> Self {
+        let mut offer = Self::EMPTY;
+        let mut words = [0u32; 6];
+        for (word, part) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+            *word = part
+                .iter()
+                .rev()
+                .fold(0, |sum, byte| sum << 8 | u32::from(*byte));
+        }
+        let [number, kind, megabytes, percent, ended, good] = words;
+        offer.number = number;
+        offer.kind = kind;
+        offer.megabytes = megabytes.min(99_999);
+        offer.percent = percent.min(100);
+        offer.ended = ended;
+        offer.good = good == 1;
+        let mut rest = bytes.iter().skip(24);
+        for field in [
+            &mut offer.name[..],
+            &mut offer.file[..],
+            &mut offer.result[..],
+        ] {
+            plain_text(field, &mut rest);
+        }
+        offer
+    }
+
+    pub fn name_str(&self) -> &str {
+        LinuxApp::text(&self.name)
+    }
+
+    pub fn file_str(&self) -> &str {
+        LinuxApp::text(&self.file)
+    }
+
+    pub fn result_str(&self) -> &str {
+        LinuxApp::text(&self.result)
+    }
+}
+
+/// Takes the guest's text for `field`, up to the first byte that is not plain.
+fn plain_text<'a>(field: &mut [u8], from: &mut impl Iterator<Item = &'a u8>) {
+    let mut over = false;
+    for slot in field.iter_mut() {
+        let byte = from.next().copied().unwrap_or(0);
+        over |= !(byte == b' ' || byte.is_ascii_graphic());
+        *slot = if over { 0 } else { byte };
+    }
+}
+
+/// How many pixels wide and high a song's cover is.
+pub const SONG_COVER: usize = 256;
+
+/// The song a Linux music app plays.
+#[derive(Clone, Copy)]
+pub struct LinuxSong {
+    pub state: u32,
+    /// Another number for each song.
+    pub number: u32,
+    pub cover: bool,
+    title: [u8; 96],
+    artist: [u8; 96],
+}
+
+impl LinuxSong {
+    pub const NOTHING: u32 = 0;
+    pub const PLAYING: u32 = 1;
+    pub const PAUSED: u32 = 2;
+    pub const BYTES: usize = 24 + 96 + 96;
+    pub const EMPTY: Self = Self {
+        state: Self::NOTHING,
+        number: 0,
+        cover: false,
+        title: [0; 96],
+        artist: [0; 96],
+    };
+
+    /// Reads the guest's record after its magic and sequence number
+    /// (`struct record` in tools/aeros-media.c).
+    pub fn decode(bytes: &[u8; Self::BYTES]) -> Self {
+        let mut song = Self::EMPTY;
+        let word = |at: usize| {
+            bytes
+                .iter()
+                .skip(at)
+                .take(4)
+                .rev()
+                .fold(0, |sum, byte| sum << 8 | u32::from(*byte))
+        };
+        song.state = match word(0) {
+            state @ (Self::PLAYING | Self::PAUSED) => state,
+            _ => Self::NOTHING,
+        };
+        song.number = word(4);
+        song.cover = word(8) == 1;
+        let mut rest = bytes.iter().skip(24);
+        plain_text(&mut song.title, &mut rest);
+        plain_text(&mut song.artist, &mut rest);
+        song
+    }
+
+    pub fn title_str(&self) -> &str {
+        LinuxApp::text(&self.title)
+    }
+
+    pub fn artist_str(&self) -> &str {
+        LinuxApp::text(&self.artist)
+    }
+}
+
+/// See `linux::pages_send`.
+#[cfg(feature = "linux-guest")]
+pub fn linux_pages_send(orders: &[u8]) -> bool {
+    linux::pages_send(orders)
+}
+
+#[cfg(not(feature = "linux-guest"))]
+pub fn linux_pages_send(_orders: &[u8]) -> bool {
+    false
+}
+
+/// See `linux::pages_take`.
+#[cfg(feature = "linux-guest")]
+pub fn linux_pages_take(seen: &mut u32, out: &mut [u8]) -> Option<(bool, usize)> {
+    linux::pages_take(seen, out)
+}
+
+#[cfg(not(feature = "linux-guest"))]
+pub fn linux_pages_take(_seen: &mut u32, _out: &mut [u8]) -> Option<(bool, usize)> {
+    None
+}
+
+/// The song playing in Linux and its cover, when they changed since `seen`.
+#[cfg(feature = "linux-guest")]
+pub fn linux_song(seen: &mut u32, cover: &mut [u32; SONG_COVER * SONG_COVER]) -> Option<LinuxSong> {
+    linux::song_take(seen, cover)
+}
+
+#[cfg(not(feature = "linux-guest"))]
+pub fn linux_song(
+    _seen: &mut u32,
+    _cover: &mut [u32; SONG_COVER * SONG_COVER],
+) -> Option<LinuxSong> {
+    None
+}
+
+/// The newest offer and install result, when they changed since `seen`.
+#[cfg(feature = "linux-guest")]
+pub fn linux_offer(seen: &mut u32) -> Option<LinuxOffer> {
+    linux::offer_take(seen)
+}
+
+#[cfg(not(feature = "linux-guest"))]
+pub fn linux_offer(_seen: &mut u32) -> Option<LinuxOffer> {
+    None
+}
 
 /// Asks the guest to fetch `url` and render it as text `cols` characters wide.
 #[cfg(feature = "linux-guest")]
@@ -1194,6 +1550,58 @@ pub fn linux_apps(_seen: &mut u32, _out: &mut [LinuxApp; LINUX_MAX_APPS]) -> Opt
 
 #[cfg(not(feature = "linux-guest"))]
 pub fn linux_agent_ready() -> bool {
+    false
+}
+
+/// Whether the guest has started and read its apps in, or won't: it isn't
+/// there or has stopped.
+#[cfg(feature = "linux-guest")]
+pub fn linux_loaded() -> bool {
+    linux::loaded()
+}
+
+#[cfg(not(feature = "linux-guest"))]
+pub fn linux_loaded() -> bool {
+    true
+}
+
+/// The guest's "AEROS_LINUX_APP_END app=NAME code=N after_s=N" (or signal=N):
+/// whether the app failed, and after how many seconds.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn app_end_of(line: &[u8]) -> Option<(bool, u32)> {
+    let line = core::str::from_utf8(line).ok()?;
+    let fields = line.strip_prefix("AEROS_LINUX_APP_END ")?;
+    let field = |name: &str| {
+        fields.split_ascii_whitespace().find_map(|word| {
+            let (key, value) = word.split_once('=')?;
+            (key == name).then(|| value.parse::<u32>().ok())?
+        })
+    };
+    let failed = field("code").map_or(field("signal").is_some(), |code| code != 0);
+    Some((failed, field("after_s")?.min(86_400)))
+}
+
+/// Seconds the app that failed since the last call had run.
+#[cfg(feature = "linux-guest")]
+pub fn linux_app_failed() -> Option<u32> {
+    linux::APP_FAILED
+        .swap(0, core::sync::atomic::Ordering::Relaxed)
+        .checked_sub(1)
+}
+
+#[cfg(not(feature = "linux-guest"))]
+pub fn linux_app_failed() -> Option<u32> {
+    None
+}
+
+/// An app of the guest ended since the last call: GUEST.LOG is due.
+#[cfg(all(feature = "linux-guest", feature = "screen-log"))]
+pub fn linux_app_ended() -> bool {
+    linux::APP_ENDED.swap(false, core::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(not(feature = "linux-guest"), feature = "screen-log"))]
+pub fn linux_app_ended() -> bool {
     false
 }
 
@@ -1245,11 +1653,6 @@ pub fn linux_memory_bytes() -> u64 {
 pub fn linux_release_early() {}
 
 #[cfg(not(feature = "linux-guest"))]
-pub fn linux_boot_stage() -> u8 {
-    0
-}
-
-#[cfg(not(feature = "linux-guest"))]
 pub fn linux_ready() -> bool {
     false
 }
@@ -1283,6 +1686,24 @@ pub fn linux_framebuffer() -> Option<(*const u32, usize, usize, usize)> {
     None
 }
 
+#[cfg(all(feature = "linux-guest", feature = "linux-drivers"))]
+pub fn guest_user_copy(
+    cr3: u64,
+    address: u64,
+    buffer: *mut u8,
+    length: usize,
+    to_guest: bool,
+) -> Result<(), u64> {
+    linux::guest_user_copy(cr3, address, buffer, length, to_guest)
+}
+
+#[cfg_attr(
+    not(all(feature = "linux-guest", feature = "linux-drivers")),
+    allow(dead_code)
+)]
+#[path = "svm_gpu_space.rs"]
+pub mod gpu_space;
+
 #[cfg(feature = "linux-guest")]
 mod linux {
     use super::*;
@@ -1308,12 +1729,29 @@ mod linux {
     /// from the MP table (`acpi=off`) and the TSC is trusted, which skips the
     /// cross-CPU TSC synchronisation test.
     #[cfg(feature = "linux-smp")]
-    const CMDLINE_TEXT: &[u8] =
-        b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 keep_bootcon nokaslr no5lvl noapic acpi=off no_timer_check nmi_watchdog=0 tsc=reliable reboot=t panic=-1 debug ignore_loglevel video=vesafb:vremap:80 sysctl.net.ipv4.ip_local_port_range=\"32768 49151\" root=/dev/vda ro rootwait\0";
+    const CMDLINE_VERBOSE: &[u8] =
+        b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 keep_bootcon nokaslr no5lvl noapic acpi=off no_timer_check nmi_watchdog=0 tsc=reliable reboot=t panic=-1 debug ignore_loglevel video=vesafb:vremap:160 sysctl.net.ipv4.ip_local_port_range=\"32768 49151\" root=/dev/vda ro rootwait\0";
+    /// The same without the kernel's running commentary. Every character on
+    /// the console stops the guest, and printing took most of its start.
+    #[cfg(feature = "linux-smp")]
+    const CMDLINE_QUIET: &[u8] =
+        b"console=ttyS0,115200 loglevel=4 nokaslr no5lvl noapic acpi=off no_timer_check nmi_watchdog=0 tsc=reliable reboot=t panic=-1 video=vesafb:vremap:160 sysctl.net.ipv4.ip_local_port_range=\"32768 49151\" root=/dev/vda ro rootwait\0";
     #[cfg(not(feature = "linux-smp"))]
-    const CMDLINE_TEXT: &[u8] =
-        b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 keep_bootcon nokaslr no5lvl nolapic nosmp acpi=off no_timer_check nmi_watchdog=0 reboot=t panic=-1 debug ignore_loglevel video=vesafb:vremap:80 sysctl.net.ipv4.ip_local_port_range=\"32768 49151\" root=/dev/vda ro rootwait\0";
+    const CMDLINE_VERBOSE: &[u8] =
+        b"console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 keep_bootcon nokaslr no5lvl nolapic nosmp acpi=off no_timer_check nmi_watchdog=0 reboot=t panic=-1 debug ignore_loglevel video=vesafb:vremap:160 sysctl.net.ipv4.ip_local_port_range=\"32768 49151\" root=/dev/vda ro rootwait\0";
+    #[cfg(not(feature = "linux-smp"))]
+    const CMDLINE_QUIET: &[u8] = CMDLINE_VERBOSE;
     const SMP: bool = cfg!(feature = "linux-smp");
+
+    /// The guest's command line: it says everything in the test that reads
+    /// it, and after a start in which Linux never came up.
+    fn command_line() -> &'static [u8] {
+        if cfg!(feature = "linux-headless") || super::linux_start_failing() {
+            CMDLINE_VERBOSE
+        } else {
+            CMDLINE_QUIET
+        }
+    }
 
     const EFER_NXE: u64 = 1 << 11;
     const CR0_LINUX: u64 = 0x8001_0031;
@@ -1367,7 +1805,7 @@ mod linux {
     // ---- Asynchronous disk reads -------------------------------------------
     // With a raw root disk and a second host CPU, virtio-blk reads are done by
     // that CPU: the request is parsed here, queued in `BLK_RING`, and the
-    // worker (`blk_worker`, run from the work IPI on logical CPU 1) performs
+    // worker (`blk_worker`, run from the work IPI on `BLK_CPU`) performs
     // the AHCI transfer straight into guest memory while the guest keeps
     // running. `blk_poll` completes finished requests in order. A synchronous
     // read blocked every vCPU for its whole duration (a big one for tens of
@@ -1414,6 +1852,8 @@ mod linux {
     static BLK_PRODUCED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     static BLK_DONE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     static BLK_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    /// The processor whose job the worker is.
+    const BLK_CPU: usize = 1;
     static BLK_OK: [core::sync::atomic::AtomicBool; BLK_SLOTS] =
         [const { core::sync::atomic::AtomicBool::new(false) }; BLK_SLOTS];
     static BLK_DISK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -1422,28 +1862,81 @@ mod linux {
     static BLK_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
 
     fn root_read(lba: u64, sectors: u32, phys: u64) -> bool {
-        use core::sync::atomic::Ordering::Acquire;
-        match BLK_BASE.load(Acquire) {
-            u64::MAX => crate::ahci::read_disk(BLK_DISK.load(Acquire), lba, sectors, phys),
-            base => crate::blockdev::read_into(base + lba, sectors, phys),
-        }
+        root_transfer(lba, sectors, phys, false)
     }
 
     fn root_write(lba: u64, sectors: u32, phys: u64) -> bool {
+        root_transfer(lba, sectors, phys, true)
+    }
+
+    /// Reads or writes the Linux disk, whose end may lie in files on the data
+    /// partition.
+    fn root_transfer(lba: u64, sectors: u32, phys: u64, write: bool) -> bool {
+        let mut done = 0;
+        while done < sectors {
+            let at = lba + u64::from(done);
+            let Some((place, count)) = crate::linuxspace::locate(at, sectors - done) else {
+                return false;
+            };
+            let phys = phys + u64::from(done) * 512;
+            let ok = match place {
+                crate::linuxspace::Place::Own => own_transfer(at, count, phys, write),
+                crate::linuxspace::Place::File(lba) => boot_transfer(lba, count, phys, write),
+            };
+            if !ok {
+                return false;
+            }
+            done += count;
+        }
+        true
+    }
+
+    fn own_transfer(lba: u64, sectors: u32, phys: u64, write: bool) -> bool {
         use core::sync::atomic::Ordering::Acquire;
         match BLK_BASE.load(Acquire) {
             u64::MAX => {
                 let disk = BLK_DISK.load(Acquire);
+                if !write {
+                    return crate::ahci::read_disk(disk, lba, sectors, phys);
+                }
                 crate::block::invalidate(crate::block::Disk::Ahci(disk), lba, sectors as u64);
                 crate::ahci::write_disk(disk, lba, sectors, phys)
             }
-            base => {
-                if let Some(disk) = crate::blockdev::boot_disk() {
-                    crate::block::invalidate(disk, base + lba, sectors as u64);
-                }
-                crate::blockdev::write_from(base + lba, sectors, phys)
-            }
+            base => boot_transfer(base + lba, sectors, phys, write),
         }
+    }
+
+    fn boot_transfer(lba: u64, sectors: u32, phys: u64, write: bool) -> bool {
+        if !write {
+            return crate::blockdev::read_into(lba, sectors, phys);
+        }
+        if let Some(disk) = crate::blockdev::boot_disk() {
+            crate::block::invalidate(disk, lba, sectors as u64);
+        }
+        crate::blockdev::write_from(lba, sectors, phys)
+    }
+
+    /// Joins the files on the data partition to the Linux disk of `bytes`
+    /// bytes, and returns its new size.
+    fn with_more_space(bytes: u64) -> u64 {
+        let start = DATA_START.load(core::sync::atomic::Ordering::Acquire);
+        let mut superblock = [0u8; 512];
+        if start == u64::MAX || !bytes.is_multiple_of(4096) || !start.is_multiple_of(4096) {
+            return bytes;
+        }
+        let at = start / 512 + 2;
+        let read = match BLK_BASE.load(core::sync::atomic::Ordering::Acquire) {
+            u64::MAX => crate::ahci::read_disk_sector(
+                BLK_DISK.load(core::sync::atomic::Ordering::Acquire),
+                at,
+                &mut superblock,
+            ),
+            base => crate::blockdev::read_sector(base + at, &mut superblock),
+        };
+        if !read {
+            return bytes;
+        }
+        bytes + crate::linuxspace::attach(bytes / 512, start / 512, &superblock) * 512
     }
 
     /// Runs on the second host CPU: performs queued reads until none are left.
@@ -1479,7 +1972,8 @@ mod linux {
                     }
                 }
                 BLK_OK[index].store(ok, Release);
-                BLK_DONE.store(done.wrapping_add(1), Release);
+                BLK_DONE.store(done.wrapping_add(1), SeqCst);
+                kick(0);
             }
             // Going idle: a request queued right now must not be missed.
             BLK_ACTIVE.store(false, SeqCst);
@@ -1507,7 +2001,6 @@ mod linux {
     static CHUNKS: [core::sync::atomic::AtomicU64; CHUNK_COUNT] =
         [const { core::sync::atomic::AtomicU64::new(0) }; CHUNK_COUNT];
     static RESIDENT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    static BOOT_STAGE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     /// The program the guest says is playing sound (`AEROS_LINUX_AUDIO
     /// app=NAME` on its console): up to 31 plain characters, empty if none.
     static AUDIO_APP: crate::sync::TicketLock<([u8; 31], usize)> =
@@ -1542,19 +2035,52 @@ mod linux {
     fn low_bytes(ram_bytes: u64) -> u64 {
         FB_BASE + fb_reserved(ram_bytes)
     }
-    /// 12 MiB holds the screen and the agent's mailboxes; with RAM to spare
-    /// the region grows to 80 MiB so the agent has a pool (from 16 MiB in)
-    /// for each window's own pixels.
+    /// The screen, the agent's mailboxes and, with RAM to spare, a pool for
+    /// each window's own pixels: room for seven windows as large as the
+    /// screen (the kernel's `vremap` must cover it all).
     fn fb_reserved(ram_bytes: u64) -> u64 {
-        if ram_bytes >= 512 * MIB {
+        if ram_bytes < 512 * MIB {
+            0xC0_0000
+        } else if fb_shift() == 0 {
             0x500_0000
         } else {
-            0xC0_0000
+            0xA00_0000
         }
     }
-    const FB_WIDTH: u64 = 2048;
-    const FB_HEIGHT: u64 = 1152;
-    const FB_PITCH: u64 = FB_WIDTH * 4;
+    /// The guest's screen: width and height in pixels (`set_screen`).
+    static FB_SIDES: [core::sync::atomic::AtomicU64; 2] = [
+        core::sync::atomic::AtomicU64::new(2048),
+        core::sync::atomic::AtomicU64::new(1152),
+    ];
+    /// Bytes of a screen that end below the mailboxes' usual place.
+    const FB_PLAIN: u64 = 0xA0_0000;
+
+    /// Before `boot`. Sizes outside what the region holds keep the usual one.
+    pub fn set_screen((width, height): (usize, usize)) {
+        if (800..=3840).contains(&width) && (600..=2400).contains(&height) {
+            FB_SIDES[0].store(width as u64, core::sync::atomic::Ordering::Relaxed);
+            FB_SIDES[1].store(height as u64, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn fb_width() -> u64 {
+        FB_SIDES[0].load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn fb_height() -> u64 {
+        FB_SIDES[1].load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn fb_pitch() -> u64 {
+        fb_width() * 4
+    }
+
+    /// How far the mailboxes and the pool move up behind a large screen. The
+    /// agent works it out the same way (`layout_shift` in aeros-agent.c).
+    fn fb_shift() -> u64 {
+        let beyond = (fb_pitch() * fb_height()).saturating_sub(FB_PLAIN);
+        beyond.next_multiple_of(PAGE_2M)
+    }
     const UART_RX_SIZE: usize = 64;
     const VIRTIO_QUEUE_SIZE: u16 = 32;
     const NET_IO_BASE: u32 = 0xc040;
@@ -1681,6 +2207,12 @@ mod linux {
         /// Requests already completed towards the guest (cursor into the
         /// monotonic BLK_PRODUCED/BLK_DONE counters).
         blk_finalized: u32,
+        /// Since when the request after `blk_waits_for` has waited (0: none
+        /// does), and how often that was reported.
+        blk_waits_tsc: u64,
+        blk_waits_for: u32,
+        blk_stalls: u32,
+        blk_rescues: u32,
         kbd_irq_injected: bool,
         kbd_dev_arg: u8,
         kbd_scanning: bool,
@@ -1715,6 +2247,7 @@ mod linux {
         net_tx_frames: u64,
         net_tx_dropped: u64,
         last_net_poll_tsc: u64,
+        net_irq_since: u64,
         p9_bar_raw: u32,
         p9_pci_command: u16,
         p9_status: u8,
@@ -1729,6 +2262,9 @@ mod linux {
         tablet: super::virtio::Tablet,
         /// Modern virtio sound card at 00:05.0 (svm_snd.rs).
         sound: super::snd::Sound,
+        /// A graphics call to run once the shared lock is let go.
+        #[cfg(feature = "linux-drivers")]
+        gpu: Option<GpuCall>,
         last_sound_poll_tsc: u64,
         last_sound_log_tsc: u64,
         sound_log_lines: u32,
@@ -1758,6 +2294,25 @@ mod linux {
     /// Per vCPU core: a host save area page and a host VMCB page after it.
     static VCPU_CORE_PAGES: [core::sync::atomic::AtomicU64; NUM_VCPUS] =
         [const { core::sync::atomic::AtomicU64::new(0) }; NUM_VCPUS];
+
+    /// Per vCPU with a core of its own: that core's APIC id + 1 while it runs
+    /// the guest, 0 while it doesn't or has been signalled already.
+    static IN_GUEST: [core::sync::atomic::AtomicU32; NUM_VCPUS] =
+        [const { core::sync::atomic::AtomicU32::new(0) }; NUM_VCPUS];
+    /// How many signals were sent, for GUEST.LOG.
+    static KICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    /// Makes vCPU `index` leave the guest now; nothing if it isn't in it.
+    fn kick(index: usize) {
+        use core::sync::atomic::Ordering::{Relaxed, SeqCst};
+        let core = IN_GUEST.get(index).map_or(0, |core| core.swap(0, SeqCst));
+        if core != 0 {
+            KICKS.fetch_add(1, Relaxed);
+            // The command register takes two writes on older controllers.
+            let _off = crate::arch::InterruptsOff::new();
+            crate::arch::apic::send_fixed(core - 1, crate::arch::apic::GUEST_KICK);
+        }
+    }
 
     pub fn vcpu_count() -> usize {
         active_vcpus()
@@ -1796,6 +2351,7 @@ mod linux {
         unsafe { write_msr(VM_HSAVE_PA_MSR, hsave) };
         crate::arch::interrupts::TICK_ONLY_CPUS.fetch_or(1 << cpu, AcqRel);
         let ticking = crate::arch::apic::start_timer(1000);
+        let core = crate::arch::apic::current_id().wrapping_add(1);
         let swap_aux = __cpuid_count(0x8000_0001, 0).edx & (1 << 27) != 0;
         let host_aux = if swap_aux { read_msr(TSC_AUX_MSR) } else { 0 };
         {
@@ -1807,6 +2363,16 @@ mod linux {
             unsafe { crate::arch::fpu::restore_context(machine.vcpus[index].fpu as *const u8) };
             if index == 0 && machine.last_tick_tsc == 0 {
                 machine.last_tick_tsc = rdtsc();
+            }
+            // A vCPU that spins waits for one on another core: stopping it
+            // at every turn of the loop only slows both down.
+            // SAFETY: a field of this vCPU's own VMCB page.
+            unsafe {
+                let vmcb = machine.vcpus[index].vmcb;
+                write_u32(vmcb, 0x00c, read_u32(vmcb, 0x00c) & !INTERCEPT_PAUSE);
+                // New to this processor: the first entry starts from an
+                // empty TLB (`after_exit` keeps it from then on).
+                write_u8(vmcb, 0x05c, 1);
             }
         }
         DEDICATED.store(true, Release);
@@ -1849,8 +2415,34 @@ mod linux {
                         machine.mouse_flush();
                     }
                     machine.maybe_tick();
+                    // From here a signal has to stop the guest, even one that
+                    // comes before it runs: off until `vmentry`, where a
+                    // waiting one ends the run at once.
+                    crate::arch::disable_interrupts();
+                    if let Some(slot) = IN_GUEST.get(index) {
+                        slot.store(core, core::sync::atomic::Ordering::SeqCst);
+                    }
+                    #[cfg(feature = "linux-drivers")]
+                    {
+                        use core::sync::atomic::Ordering::SeqCst;
+                        GUEST_RUNS[index].store(true, SeqCst);
+                        if FORGET[index].swap(false, SeqCst) {
+                            // SAFETY: a field of this vCPU's own VMCB page.
+                            unsafe { write_u8(machine.vmcb, 0x05c, 1) };
+                        }
+                    }
+                    machine.kick_waiting();
+                    crate::arch::apic::arm_timer(
+                        machine.next_look(index, rdtsc()),
+                        super::guest_tsc_hz(),
+                    );
+                    if index == 0 && machine.blk_finished() {
+                        // A read finished after `blk_poll` looked.
+                        kick(0);
+                    }
                     Some((machine.vmcb, machine.gpr, machine.vcpus[index].tsc_aux))
                 } else {
+                    machine.kick_waiting();
                     None
                 }
             };
@@ -1870,7 +2462,12 @@ mod linux {
                 unsafe { write_msr(TSC_AUX_MSR, guest_aux) };
             }
             // SAFETY: this vCPU's own VMCB, host-save page and registers (see `vmentry`).
-            unsafe { vmentry(vmcb, host_vmcb, gpr.as_mut_ptr()) };
+            unsafe { vmentry(vmcb, host_vmcb, gpr.as_mut_ptr(), true) };
+            if let Some(slot) = IN_GUEST.get(index) {
+                slot.store(0, core::sync::atomic::Ordering::SeqCst);
+            }
+            #[cfg(feature = "linux-drivers")]
+            GUEST_RUNS[index].store(false, core::sync::atomic::Ordering::SeqCst);
             let aux = if swap_aux { read_msr(TSC_AUX_MSR) } else { 0 };
             if swap_aux {
                 // SAFETY: puts back the host's TSC_AUX, read before the run.
@@ -1878,7 +2475,7 @@ mod linux {
             }
             // 3. Under the lock again: why it stopped.
             let asked = rdtsc();
-            let _engine = ENGINE.lock();
+            let engine = ENGINE.lock();
             let Some(machine) = guest() else {
                 break;
             };
@@ -1890,6 +2487,7 @@ mod linux {
             machine.vcpus[index].tsc_aux = aux;
             machine.exits += 1;
             machine.vcpus[index].exits = machine.vcpus[index].exits.wrapping_add(1);
+            machine.after_exit();
             let now = rdtsc();
             if machine.tick_pending
                 && now.wrapping_sub(machine.last_tick_tsc) > 20 * machine.tick_period()
@@ -1907,10 +2505,35 @@ mod linux {
                 *ticks = ticks.wrapping_add(rdtsc().wrapping_sub(now));
             }
             machine.vcpus[index].gpr = machine.gpr;
+            machine.kick_waiting();
             if let Flow::Stop = flow {
                 machine.dead = true;
                 break;
             }
+            #[cfg(feature = "linux-drivers")]
+            if let Some(call) = machine.gpu.take() {
+                let (npt, scratch) = (machine.vmcb_read(0x0b0), machine.scratch);
+                let fpu = machine.vcpus[index].fpu;
+                drop(engine);
+                // SAFETY: this vCPU's own FPU save area; its registers are
+                // the guest's, and the driver uses them for itself.
+                unsafe {
+                    crate::arch::fpu::save_context(fpu as *mut u8);
+                    crate::arch::fpu::reset_context();
+                }
+                let (result, extra) = gpu_call(call, npt, scratch);
+                // SAFETY: as above.
+                unsafe { crate::arch::fpu::restore_context(fpu as *const u8) };
+                let _engine = ENGINE.lock();
+                // SAFETY: a field of this vCPU's own VMCB page.
+                unsafe { write_u64(vmcb, 0x5f8, result) };
+                if let Some(machine) = guest() {
+                    machine.vcpus[index].gpr[0] = extra;
+                }
+                continue;
+            }
+            #[cfg(not(feature = "linux-drivers"))]
+            drop(engine);
         }
         crate::serial::format(format_args!(
             "AEROS_VM_VCPU_CORE vcpu={index} stopped=true\n"
@@ -2085,7 +2708,7 @@ mod linux {
 
     // Above the 2048x1152x4 pixels (0x90_0000) at the top of the 12 MiB region.
     // The agent's mailboxes (window table, commands, clipboard, web, apps,
-    // surfaces) all lie in guest RAM below `FB_BASE + 0xC0_0000`, inside the
+    // surfaces) all lie in guest RAM right behind the screen, inside the
     // contiguous host block `machine.ram ..+ low_bytes` that backs low guest
     // RAM from the start. Every access below relies on that. The guest can
     // change these bytes at any time, so each is read once (volatile) and
@@ -2102,7 +2725,7 @@ mod linux {
     /// written), retrying a few times if a publish races the copy.
     pub fn windows() -> Option<GuestWindows> {
         let machine = guest()?;
-        let base = machine.ram + FB_BASE + TABLE_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + TABLE_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != TABLE_MAGIC {
@@ -2120,6 +2743,9 @@ mod linux {
                 screen_height: super::guest_side(word(16), 1),
                 generation: before,
                 windows: [GuestWindow::EMPTY; GUEST_MAX_WINDOWS],
+                popups: [GuestWindow::EMPTY; super::GUEST_MAX_POPUPS],
+                popup_count: 0,
+                page: None,
             };
             for (index, slot) in result.windows.iter_mut().take(count).enumerate() {
                 let at = 32 + index as u64 * 88;
@@ -2135,9 +2761,11 @@ mod linux {
                         core::ptr::read_volatile((base + at + 24 + i as u64) as *const u8)
                     };
                 }
-                slot.title[63] = 0;
+                slot.title[59] = 0;
+                slot.app = word(at + 84);
             }
             if word(4) == before {
+                result.sort_popups();
                 return Some(result);
             }
         }
@@ -2152,7 +2780,7 @@ mod linux {
     /// like the window table), checked to lie inside the pool.
     pub fn surface(id: u32) -> Option<super::GuestSurface> {
         let machine = guest()?;
-        let base = machine.ram + FB_BASE + SURFACE_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + SURFACE_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != SURFACE_MAGIC {
@@ -2184,7 +2812,7 @@ mod linux {
                 if width == 0
                     || height == 0
                     || width > stride
-                    || offset < SURFACE_POOL
+                    || offset < SURFACE_POOL + fb_shift()
                     || !offset.is_multiple_of(4)
                     || end.is_none_or(|end| end > limit)
                 {
@@ -2270,7 +2898,7 @@ mod linux {
         let Some(machine) = guest() else {
             return false;
         };
-        let base = machine.ram + FB_BASE + COMMAND_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + COMMAND_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != COMMAND_MAGIC {
@@ -2306,6 +2934,8 @@ mod linux {
     const WEB_REQ_MAGIC: u32 = 0x5157_4541;
     const WEB_RES_MAGIC: u32 = 0x5357_4541;
     const APPS_MAGIC: u32 = 0x5041_4541;
+    const OFFER_OFFSET: u64 = 0xA5_8000;
+    const OFFER_MAGIC: u32 = 0x464f_4541;
     const WEB_MAX: usize = 64_000;
 
     /// The agent has created its mailboxes (it is running).
@@ -2313,7 +2943,7 @@ mod linux {
         let Some(machine) = guest() else {
             return false;
         };
-        let base = machine.ram + FB_BASE + WEB_REQ_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + WEB_REQ_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         unsafe { core::ptr::read_volatile(base as *const u32) == WEB_REQ_MAGIC }
     }
@@ -2323,7 +2953,7 @@ mod linux {
         let Some(machine) = guest() else {
             return false;
         };
-        let base = machine.ram + FB_BASE + WEB_REQ_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + WEB_REQ_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         if unsafe { core::ptr::read_volatile(base as *const u32) } != WEB_REQ_MAGIC {
             return false;
@@ -2348,7 +2978,7 @@ mod linux {
     pub fn web_take(seen: &mut u32, out: &mut [u8]) -> Option<(u32, usize)> {
         let _engine = ENGINE.lock();
         let machine = guest()?;
-        let base = machine.ram + FB_BASE + WEB_RES_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + WEB_RES_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != WEB_RES_MAGIC {
@@ -2377,7 +3007,7 @@ mod linux {
     ) -> Option<(usize, u32)> {
         let _engine = ENGINE.lock();
         let machine = guest()?;
-        let base = machine.ram + FB_BASE + APPS_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + APPS_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != APPS_MAGIC {
@@ -2411,6 +3041,128 @@ mod linux {
         Some((count, state))
     }
 
+    pub fn offer_take(seen: &mut u32) -> Option<super::LinuxOffer> {
+        let _engine = ENGINE.lock();
+        let machine = guest()?;
+        let base = machine.ram + FB_BASE + fb_shift() + OFFER_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
+        let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
+        if word(0) != OFFER_MAGIC {
+            return None;
+        }
+        let before = word(4);
+        if before & 1 != 0 || before == *seen {
+            return None;
+        }
+        let mut bytes = [0u8; super::LinuxOffer::BYTES];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: as above; the record is smaller than the mailbox's 32 KiB.
+            *byte = unsafe { core::ptr::read_volatile((base + 8 + index as u64) as *const u8) };
+        }
+        if word(4) != before {
+            return None;
+        }
+        *seen = before;
+        Some(super::LinuxOffer::decode(&bytes))
+    }
+
+    const PAGES_IN_OFFSET: u64 = 0xA5_9000;
+    const PAGES_OUT_OFFSET: u64 = 0xA5_A800;
+    const PAGES_IN_MAGIC: u32 = 0x4950_4541;
+    const PAGES_OUT_MAGIC: u32 = 0x4f50_4541;
+
+    /// Leaves orders for the browser's engine; false while the last ones
+    /// have not been taken.
+    pub fn pages_send(orders: &[u8]) -> bool {
+        let _engine = ENGINE.lock();
+        let Some(machine) = guest() else {
+            return false;
+        };
+        let base = machine.ram + FB_BASE + fb_shift() + PAGES_IN_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
+        let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
+        let seq = word(4);
+        if word(0) != PAGES_IN_MAGIC || word(8) != seq || orders.len() > super::PAGES_ORDER {
+            return false;
+        }
+        for (i, byte) in orders.iter().enumerate() {
+            // SAFETY: as above; `orders` fits the mailbox's data.
+            unsafe { core::ptr::write_volatile((base + 16 + i as u64) as *mut u8, *byte) };
+        }
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile((base + 12) as *mut u32, orders.len() as u32) };
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile((base + 4) as *mut u32, seq.wrapping_add(1)) };
+        true
+    }
+
+    /// The engine's newest report since `seen`: whether it runs, and how many
+    /// bytes of `out` the report takes.
+    pub fn pages_take(seen: &mut u32, out: &mut [u8]) -> Option<(bool, usize)> {
+        let machine = guest()?;
+        let base = machine.ram + FB_BASE + fb_shift() + PAGES_OUT_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
+        let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
+        if word(0) != PAGES_OUT_MAGIC {
+            return None;
+        }
+        let before = word(4);
+        if before & 1 != 0 || before == *seen {
+            return None;
+        }
+        let len = (word(8) as usize).min(super::PAGES_REPORT).min(out.len());
+        let there = word(12) == 1;
+        for (i, slot) in out.iter_mut().take(len).enumerate() {
+            // SAFETY: as above; `len` is inside the mailbox's data.
+            *slot = unsafe { core::ptr::read_volatile((base + 16 + i as u64) as *const u8) };
+        }
+        if word(4) != before {
+            return None;
+        }
+        *seen = before;
+        Some((there, len))
+    }
+
+    /// What tools/aeros-media.c writes: 0x41000 bytes, up to the end of the
+    /// cover at +4096.
+    const SONG_OFFSET: u64 = 0xA7_0000;
+    const SONG_MAGIC: u32 = 0x554d_4541;
+
+    pub fn song_take(
+        seen: &mut u32,
+        cover: &mut [u32; super::SONG_COVER * super::SONG_COVER],
+    ) -> Option<super::LinuxSong> {
+        let _engine = ENGINE.lock();
+        let machine = guest()?;
+        let base = machine.ram + FB_BASE + fb_shift() + SONG_OFFSET;
+        // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
+        let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
+        if word(0) != SONG_MAGIC {
+            return None;
+        }
+        let before = word(4);
+        if before & 1 != 0 || before == *seen {
+            return None;
+        }
+        let mut bytes = [0u8; super::LinuxSong::BYTES];
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            // SAFETY: as above; the record ends before the cover.
+            *byte = unsafe { core::ptr::read_volatile((base + 8 + index as u64) as *const u8) };
+        }
+        let song = super::LinuxSong::decode(&bytes);
+        if song.cover {
+            for (index, pixel) in cover.iter_mut().enumerate() {
+                *pixel = word(4096 + index as u64 * 4);
+            }
+        }
+        if word(4) != before {
+            return None;
+        }
+        *seen = before;
+        Some(song)
+    }
+
     const CLIP_IN_OFFSET: u64 = 0xA1_0000;
     const CLIP_OUT_OFFSET: u64 = 0xA2_0000;
     const CLIP_IN_MAGIC: u32 = 0x4943_4541;
@@ -2424,7 +3176,7 @@ mod linux {
         let Some(machine) = guest() else {
             return;
         };
-        let base = machine.ram + FB_BASE + CLIP_IN_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + CLIP_IN_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         if unsafe { core::ptr::read_volatile(base as *const u32) } != CLIP_IN_MAGIC {
             return;
@@ -2447,7 +3199,7 @@ mod linux {
     pub fn clipboard_take(seen: &mut u32, out: &mut [u8]) -> Option<(usize, bool)> {
         let _engine = ENGINE.lock();
         let machine = guest()?;
-        let base = machine.ram + FB_BASE + CLIP_OUT_OFFSET;
+        let base = machine.ram + FB_BASE + fb_shift() + CLIP_OUT_OFFSET;
         // SAFETY: a mailbox in low guest RAM (see `TABLE_OFFSET`).
         let word = |offset: u64| unsafe { core::ptr::read_volatile((base + offset) as *const u32) };
         if word(0) != CLIP_OUT_MAGIC {
@@ -2473,8 +3225,14 @@ mod linux {
         guest().is_some_and(|machine| !machine.dead)
     }
 
-    pub fn boot_stage() -> u8 {
-        BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed)
+    static LOADED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    /// How long the app that failed last had run, in seconds, plus one.
+    pub static APP_FAILED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    pub static APP_ENDED: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    pub fn loaded() -> bool {
+        LOADED.load(core::sync::atomic::Ordering::Relaxed) || !is_ready()
     }
 
     pub fn audio_app(out: &mut [u8; 31]) -> usize {
@@ -2573,6 +3331,7 @@ mod linux {
         let _engine = ENGINE.lock();
         if let Some(machine) = guest() {
             machine.kbd_feed(code);
+            machine.kick_waiting();
         }
     }
 
@@ -2584,6 +3343,7 @@ mod linux {
         let _engine = ENGINE.lock();
         if let Some(machine) = guest() {
             machine.mouse_feed(dx, dy, buttons, 0);
+            machine.kick_waiting();
         }
     }
 
@@ -2591,6 +3351,7 @@ mod linux {
         let _engine = ENGINE.lock();
         if let Some(machine) = guest() {
             machine.mouse_feed(0, 0, buttons, wheel);
+            machine.kick_waiting();
         }
     }
 
@@ -2603,6 +3364,7 @@ mod linux {
             return false;
         }
         machine.with_tablet(|tablet, memory| tablet.feed(at, screen, buttons, wheel, memory));
+        machine.kick_waiting();
         true
     }
 
@@ -2612,9 +3374,9 @@ mod linux {
         let machine = guest()?;
         Some((
             (machine.ram + FB_BASE) as *const u32,
-            FB_WIDTH as usize,
-            FB_HEIGHT as usize,
-            (FB_PITCH / 4) as usize,
+            fb_width() as usize,
+            fb_height() as usize,
+            (fb_pitch() / 4) as usize,
         ))
     }
 
@@ -2690,7 +3452,7 @@ mod linux {
         // "aeros-root" is attached (no size limit - a full desktop image won't
         // fit the FAT boot volume), else from the ROOTFS file on the boot
         // volume.
-        use core::sync::atomic::Ordering::Release;
+        use core::sync::atomic::Ordering::{Acquire, Release};
         let (rootfs_disk, rootfs_bytes) = if let Some((disk, bytes)) = find_root_disk() {
             BLK_DISK.store(disk, Release);
             BLK_BASE.store(u64::MAX, Release);
@@ -2722,11 +3484,22 @@ mod linux {
             return false;
         };
 
+        let direct = rootfs_disk != usize::MAX || BLK_BASE.load(Acquire) != u64::MAX;
+        let rootfs_bytes = if direct {
+            with_more_space(rootfs_bytes)
+        } else {
+            rootfs_bytes
+        };
+
         if INITRD_LOAD + align_up(initrd_bytes, PAGE_2M) > FB_BASE {
             crate::serial::line("AEROS_VM_LINUX_KERNEL stage=initrd-too-big");
             return false;
         }
         let budget = super::linux_ram_budget(frames.stats().free_pages * PAGE_SIZE);
+        if budget < 1024 * MIB && fb_shift() != 0 {
+            // Too little memory for a large screen and its windows.
+            set_screen((2048, 1152));
+        }
         let mut chosen = 0u64;
         let mut ram = 0u64;
         for candidate in RAM_CANDIDATES {
@@ -2767,11 +3540,11 @@ mod linux {
             unsafe { zero_region(page, PAGE_SIZE) };
             CORE_HSAVE.store(page, core::sync::atomic::Ordering::Release);
         }
-        for index in 0..NUM_VCPUS {
+        for pages in VCPU_CORE_PAGES.iter().take(NUM_VCPUS) {
             if let Some(block) = frames.allocate_contiguous(2, 1).map(|f| f.address()) {
                 // SAFETY: memory owned by this VM (allocated for it), identity-mapped, not otherwise in use.
                 unsafe { zero_region(block, 2 * PAGE_SIZE) };
-                VCPU_CORE_PAGES[index].store(block, core::sync::atomic::Ordering::Release);
+                pages.store(block, core::sync::atomic::Ordering::Release);
             }
         }
         let Some(host_vmcb) = frames.allocate_contiguous(1, 1).map(|f| f.address()) else {
@@ -2827,8 +3600,8 @@ mod linux {
         unsafe { zero_region(scratch, PAGE_2M) };
 
         let low = low_bytes(chosen);
-        for index in 0..(low / PAGE_2M) as usize {
-            CHUNKS[index].store(
+        for (index, chunk) in CHUNKS.iter().enumerate().take((low / PAGE_2M) as usize) {
+            chunk.store(
                 ram + index as u64 * PAGE_2M,
                 core::sync::atomic::Ordering::Release,
             );
@@ -2895,7 +3668,7 @@ mod linux {
         build_page_tables(ram);
         build_zero_page(ram, staging, chosen, initrd_bytes);
         frames.release_contiguous(staging, staging_pages);
-        for (index, byte) in CMDLINE_TEXT.iter().enumerate() {
+        for (index, byte) in command_line().iter().enumerate() {
             // SAFETY: the command-line page in the VM's own low RAM.
             unsafe { write_u8(ram, CMDLINE + index as u64, *byte) };
         }
@@ -2916,6 +3689,10 @@ mod linux {
         for fpu in fpus {
             // SAFETY: the vCPU's own FPU save area, just allocated.
             unsafe { crate::arch::fpu::save_context(fpu as *mut u8) };
+        }
+        for (index, byte) in crate::guest_dmi::table().iter().enumerate() {
+            // SAFETY: inside the VM's own low RAM, in the area its memory map reserves.
+            unsafe { write_u8(ram, crate::guest_dmi::ADDRESS + index as u64, *byte) };
         }
         if SMP {
             intercept_apic_msrs(msrpm);
@@ -3011,6 +3788,10 @@ mod linux {
                 write: false,
             }; BLK_SLOTS],
             blk_finalized: 0,
+            blk_waits_tsc: 0,
+            blk_waits_for: 0,
+            blk_stalls: 0,
+            blk_rescues: 0,
             kbd_irq_injected: false,
             kbd_dev_arg: 0,
             kbd_scanning: false,
@@ -3037,6 +3818,7 @@ mod linux {
             net_tx_frames: 0,
             net_tx_dropped: 0,
             last_net_poll_tsc: 0,
+            net_irq_since: 0,
             p9_bar_raw: P9_IO_BASE,
             p9_pci_command: 0,
             p9_status: 0,
@@ -3049,6 +3831,8 @@ mod linux {
             p9_irq_pending: false,
             tablet: super::virtio::Tablet::new(TABLET_IO_BASE),
             sound: super::snd::Sound::new(SOUND_IO_BASE),
+            #[cfg(feature = "linux-drivers")]
+            gpu: None,
             last_sound_poll_tsc: 0,
             last_sound_log_tsc: 0,
             sound_log_lines: 0,
@@ -3070,7 +3854,7 @@ mod linux {
             rootfs_bytes,
         ));
         // A visible "no signal" colour until the guest's fbdev driver draws.
-        for pixel in 0..(FB_PITCH * FB_HEIGHT / 4) {
+        for pixel in 0..(fb_pitch() * fb_height() / 4) {
             // SAFETY: the framebuffer in the VM's own low RAM (`pixel` < its size).
             unsafe { write_u32(ram, FB_BASE + pixel * 4, 0x0010_1418) };
         }
@@ -3079,6 +3863,8 @@ mod linux {
     }
 
     include!("svm_apic.rs");
+    #[cfg(feature = "linux-drivers")]
+    include!("svm_gpu.rs");
 
     fn build_linux_npt(
         npt: u64,
@@ -3180,12 +3966,12 @@ mod linux {
             // struct screen_info (boot_params offset 0): a VESA linear
             // framebuffer (orig_video_isVGA = VIDEO_TYPE_VLFB) at FB_BASE.
             write_u8(ram, ZERO_PAGE + 0x0f, 0x23);
-            write_u16(ram, ZERO_PAGE + 0x12, FB_WIDTH as u16);
-            write_u16(ram, ZERO_PAGE + 0x14, FB_HEIGHT as u16);
+            write_u16(ram, ZERO_PAGE + 0x12, fb_width() as u16);
+            write_u16(ram, ZERO_PAGE + 0x14, fb_height() as u16);
             write_u16(ram, ZERO_PAGE + 0x16, 32);
             write_u32(ram, ZERO_PAGE + 0x18, FB_BASE as u32);
             write_u32(ram, ZERO_PAGE + 0x1c, (reserved / 0x1_0000) as u32);
-            write_u16(ram, ZERO_PAGE + 0x24, FB_PITCH as u16);
+            write_u16(ram, ZERO_PAGE + 0x24, fb_pitch() as u16);
             write_u8(ram, ZERO_PAGE + 0x26, 8);
             write_u8(ram, ZERO_PAGE + 0x27, 16);
             write_u8(ram, ZERO_PAGE + 0x28, 8);
@@ -3261,7 +4047,7 @@ mod linux {
             write_u64(vmcb, 0x5d8, STACK_TOP);
             write_u64(vmcb, 0x5f8, 0);
             write_u64(vmcb, 0x640, 0);
-            write_u64(vmcb, 0x668, 0x0007_0406_0007_0406);
+            write_u64(vmcb, 0x668, super::GUEST_PAT);
         }
     }
 
@@ -3357,7 +4143,8 @@ mod linux {
                     unsafe { write_msr(TSC_AUX_MSR, self.vcpus[self.cur].tsc_aux) };
                 }
                 // SAFETY: this VM's own VMCB, host-save page and registers (see `vmentry`).
-                unsafe { vmentry(self.vmcb, self.host_vmcb, ctx) };
+                unsafe { vmentry(self.vmcb, self.host_vmcb, ctx, false) };
+                self.after_exit();
                 if swap_aux {
                     self.vcpus[self.cur].tsc_aux = read_msr(TSC_AUX_MSR);
                     // SAFETY: puts back the host's TSC_AUX, read before the run.
@@ -3471,6 +4258,8 @@ mod linux {
                         crate::arch::disable_interrupts();
                     }
                 }
+                // `after_exit` closed the window; the next entry delivers.
+                EXIT_VINTR => {}
                 EXIT_SHUTDOWN | 0x048 => {
                     self.reset = true;
                     return Flow::Stop;
@@ -3518,6 +4307,10 @@ mod linux {
                     }
                 }
                 EXIT_VMMCALL => {
+                    #[cfg(feature = "linux-drivers")]
+                    {
+                        self.gpu = self.gpu_request();
+                    }
                     self.vmcb_write(0x5f8, 2);
                     self.advance(3);
                 }
@@ -3537,8 +4330,57 @@ mod linux {
         }
 
         fn virq_pending(&self) -> bool {
-            let int_ctl = self.vmcb_read(0x060);
-            int_ctl & (1 << 8) != 0
+            self.event_queued()
+        }
+
+        /// An event is set to be delivered at the next entry (EVENTINJ).
+        fn event_queued(&self) -> bool {
+            // SAFETY: a field of this vCPU's own VMCB page.
+            unsafe { read_u32(self.vmcb, 0x0a8) & (1 << 31) != 0 }
+        }
+
+        /// The current vCPU has interrupts on and isn't right after an `sti`.
+        fn takes_interrupts(&self) -> bool {
+            self.vmcb_read(0x570) & (1 << 9) != 0 && self.vmcb_read(0x068) & 1 == 0
+        }
+
+        /// Makes the guest stop as soon as it can take an interrupt, when one
+        /// waits that it can't take now (or only one fits at a time).
+        fn ask_for_window(&mut self) {
+            let wanted = self.smp && self.interrupt_waits(self.cur);
+            self.vcpus[self.cur].window = wanted;
+            if !wanted {
+                return;
+            }
+            // V_IRQ with the highest priority, ignoring the task priority.
+            let vintr = self.vmcb_read(0x060) & !0x0000_00ff_001f_0100;
+            self.vmcb_write(0x060, vintr | 1 << 8 | 0xf << 16 | 1 << 20);
+            // SAFETY: a field of this vCPU's own VMCB page.
+            unsafe {
+                let intercepts = read_u32(self.vmcb, 0x00c);
+                write_u32(self.vmcb, 0x00c, intercepts | INTERCEPT_VINTR);
+            }
+        }
+
+        /// Right after the guest stopped: closes the window and puts back an
+        /// interrupt whose delivery the stop cut short.
+        fn after_exit(&mut self) {
+            self.vcpus[self.cur].window = false;
+            let vintr = self.vmcb_read(0x060);
+            self.vmcb_write(0x060, vintr & !(1 << 8));
+            // SAFETY: fields of this vCPU's own VMCB page.
+            unsafe {
+                let intercepts = read_u32(self.vmcb, 0x00c);
+                write_u32(self.vmcb, 0x00c, intercepts & !INTERCEPT_VINTR);
+                let cut = read_u32(self.vmcb, 0x088);
+                let kind = (cut >> 8) & 7;
+                let again = cut & (1 << 31) != 0 && matches!(kind, 0 | 2);
+                write_u32(self.vmcb, 0x0a8, if again { cut } else { 0 });
+                // The entry emptied the TLB if it had to. Doing it every
+                // time would make the guest walk its page tables anew after
+                // each exit; pieces of RAM are only ever added.
+                write_u8(self.vmcb, 0x05c, 0);
+            }
         }
 
         /// Moves received frames into the guest's buffers, at most once per
@@ -3548,6 +4390,12 @@ mod linux {
         fn net_poll_tick(&mut self) {
             let now = rdtsc();
             if self.net_status & 4 != 0 && now.wrapping_sub(self.last_net_poll_tsc) >= TICK_TSC {
+                if self.last_net_poll_tsc != 0 {
+                    super::net_timing_max(
+                        2,
+                        super::tsc_to_us(now.wrapping_sub(self.last_net_poll_tsc)),
+                    );
+                }
                 self.last_net_poll_tsc = now;
                 self.net_poll_rx();
             }
@@ -3573,6 +4421,11 @@ mod linux {
         }
 
         fn maybe_tick(&mut self) {
+            self.inject_next();
+            self.ask_for_window();
+        }
+
+        fn inject_next(&mut self) {
             if self.mouse_event_len > 0 {
                 self.mouse_flush();
             }
@@ -3619,6 +4472,10 @@ mod linux {
                 if rflags & (1 << 9) != 0 && int_state & 1 == 0 {
                     self.inject_irq(NET_IRQ_LINE);
                     self.net_irq_pending = false;
+                    let waited = super::tsc_to_us(rdtsc().wrapping_sub(self.net_irq_since));
+                    super::net_timing_add(5, 1);
+                    super::net_timing_add(6, waited);
+                    super::net_timing_max(7, waited);
                     return;
                 }
             }
@@ -3692,6 +4549,20 @@ mod linux {
                     self.tick_pending = true;
                 }
             }
+        }
+
+        /// A device interrupt `inject_next` would deliver right now if the
+        /// bootstrap vCPU had its interrupts on.
+        fn legacy_ready(&self) -> bool {
+            let open = |line: u8| self.pic[1] & (1 << line) == 0;
+            self.virtio_irq_pending
+                || (self.net_irq_pending && open(2))
+                || (self.tablet.irq_pending && open(1))
+                || (self.sound.irq_pending && open(6))
+                || (self.p9_irq_pending && open(3))
+                || (self.kbd_wants_irq() && !self.kbd_irq_injected)
+                || (self.aux_wants_irq() && !self.aux_irq_injected)
+                || (self.uart_wants_irq() && !self.uart_irq_injected)
         }
 
         fn has_pending_irq(&self) -> bool {
@@ -4099,15 +4970,11 @@ mod linux {
             self.inject_vector(self.pic_base.wrapping_add(irq_line));
         }
 
-        /// Raises virtual interrupt `vector` in the current vCPU (V_IRQ).
+        /// Delivers interrupt `vector` to the current vCPU at its next entry
+        /// (EVENTINJ); it must be able to take it (`takes_interrupts`).
         fn inject_vector(&mut self, vector: u8) {
-            let mut vintr = self.vmcb_read(0x060);
-            vintr &= !0x0000_00ff_001f_0100;
-            vintr |= 1 << 8;
-            vintr |= 0xf << 16;
-            vintr |= 1 << 20;
-            vintr |= (vector as u64) << 32;
-            self.vmcb_write(0x060, vintr);
+            // SAFETY: a field of this vCPU's own VMCB page.
+            unsafe { write_u32(self.vmcb, 0x0a8, 1 << 31 | u32::from(vector)) };
         }
 
         fn handle_cpuid(&mut self) {
@@ -4115,7 +4982,7 @@ mod linux {
             let leaf = self.vmcb_read(0x5f8) as u32;
             let subleaf = self.gpr[1] as u32;
             let host = __cpuid_count(leaf, subleaf);
-            let [a, b, c, d] = super::linux_guest_cpuid(
+            let [a, b, mut c, d] = super::linux_guest_cpuid(
                 leaf,
                 subleaf,
                 [host.eax, host.ebx, host.ecx, host.edx],
@@ -4125,6 +4992,10 @@ mod linux {
                 self.smp,
                 (super::guest_tsc_hz() / 1000) as u32,
             );
+            if leaf == 1 && super::linux_start_failing() {
+                // Linux didn't come up the last time: the timer it always had.
+                c &= !(1 << 24);
+            }
             self.vmcb_write(0x5f8, a as u64);
             self.gpr[0] = b as u64;
             self.gpr[1] = c as u64;
@@ -4156,11 +5027,17 @@ mod linux {
                     MSR_KVM_WALL_CLOCK => self.wallclock_write(value),
                     // The vCPU's own value, loaded around each of its runs.
                     TSC_AUX_MSR => self.vcpus[self.cur].tsc_aux = value & 0xffff_ffff,
+                    super::PAT_MSR => self.vcpus[self.cur].pat = value,
                     _ => {}
                 }
             } else {
-                self.vmcb_write(0x5f8, 0);
-                self.gpr[2] = 0;
+                let value = if msr == super::PAT_MSR {
+                    self.vcpus[self.cur].pat
+                } else {
+                    0
+                };
+                self.vmcb_write(0x5f8, value & 0xffff_ffff);
+                self.gpr[2] = value >> 32;
             }
             self.advance(2);
         }
@@ -4247,7 +5124,6 @@ mod linux {
                     pd_index * 8,
                     host | 0b111 | (1 << 7),
                 );
-                write_u64(self.vmcb, 0x058, 1);
             }
             self.npf_maps += 1;
             true
@@ -4283,8 +5159,7 @@ mod linux {
             self.vmcb_write(0x578, next_rip);
         }
 
-        /// Follows the guest's console for the milestones of its boot (for
-        /// the boot screen's progress bar).
+        /// Follows the guest's console for the name of the app that plays.
         fn watch_boot(&mut self, byte: u8) {
             if byte != 10 {
                 if self.serial_line_len < self.serial_line.len() {
@@ -4294,7 +5169,6 @@ mod linux {
                 return;
             }
             let line = &self.serial_line[..self.serial_line_len];
-            let has = |marker: &[u8]| line.windows(marker.len()).any(|window| window == marker);
             const AUDIO: &[u8] = b"AEROS_LINUX_AUDIO app=";
             if let Some(at) = line.windows(AUDIO.len()).position(|window| window == AUDIO) {
                 // Guest text (rule 7): plain name characters only, capped.
@@ -4309,24 +5183,16 @@ mod linux {
                 }
                 *AUDIO_APP.lock() = app;
             }
-            if BOOT_STAGE.load(core::sync::atomic::Ordering::Relaxed) >= 5 {
-                self.serial_line_len = 0;
-                return;
+            // The guest's word only ends a loading screen and saves a log.
+            use core::sync::atomic::Ordering::Relaxed;
+            if line.starts_with(b"AEROS_LINUX_LOADED") {
+                LOADED.store(true, Relaxed);
+            } else if let Some((failed, seconds)) = super::app_end_of(line) {
+                APP_ENDED.store(true, Relaxed);
+                if failed {
+                    APP_FAILED.store(seconds + 1, Relaxed);
+                }
             }
-            let stage = if has(b"AEROS_LINUX_X_OK") {
-                5
-            } else if has(b"AEROS_LINUX_INPUT") {
-                4
-            } else if has(b"AEROS_LINUX_INIT_OK") {
-                3
-            } else if has(b"Freeing unused kernel") {
-                2
-            } else if has(b"Linux version") {
-                1
-            } else {
-                0
-            };
-            BOOT_STAGE.fetch_max(stage, core::sync::atomic::Ordering::Relaxed);
             self.serial_line_len = 0;
         }
 
@@ -4541,7 +5407,7 @@ mod linux {
             let bus = (self.pci_addr >> 16) & 0xff;
             let device = (self.pci_addr >> 11) & 0x1f;
             let function = (self.pci_addr >> 8) & 0x7;
-            if bus != 0 || function != 0 || device > 5 {
+            if bus != 0 || function != 0 || device > 6 {
                 return None;
             }
             Some((device as u8, (self.pci_addr & 0xfc) as u16))
@@ -4562,6 +5428,7 @@ mod linux {
                     2 => self.net_pci_write_byte(reg + lane + i, byte),
                     3 => self.p9_pci_write_byte(reg + lane + i, byte),
                     4 => self.tablet.pci_write_byte(reg + lane + i, byte),
+                    6 => {}
                     _ => self.sound.pci_write_byte(reg + lane + i, byte),
                 }
             }
@@ -4580,6 +5447,10 @@ mod linux {
                     2 => self.net_pci_read_byte(reg + lane + i),
                     3 => self.p9_pci_read_byte(reg + lane + i),
                     4 => self.tablet.pci_read_byte(reg + lane + i),
+                    #[cfg(feature = "linux-drivers")]
+                    6 => gpu_pci_read_byte(reg + lane + i),
+                    #[cfg(not(feature = "linux-drivers"))]
+                    6 => 0xff,
                     _ => self.sound.pci_read_byte(reg + lane + i),
                 };
                 result |= (byte as u32) << (8 * i);
@@ -5120,13 +5991,21 @@ mod linux {
             }
             if processed > 0 {
                 self.net_isr |= 1;
-                self.net_irq_pending = true;
+                self.raise_net_irq();
             }
         }
 
         /// Wire -> guest: while the guest has receive buffers posted, pulls
         /// frames the NIC has accepted and copies them (behind a zeroed
         /// virtio_net_hdr) into those buffers.
+        fn raise_net_irq(&mut self) {
+            if !self.net_irq_pending {
+                super::net_timing_add(4, 1);
+                self.net_irq_since = rdtsc();
+            }
+            self.net_irq_pending = true;
+        }
+
         fn net_poll_rx(&mut self) {
             if self.net_status & 4 == 0 {
                 return;
@@ -5136,8 +6015,10 @@ mod linux {
             };
             let num = NET_QUEUE_SIZE as u64;
             let mut delivered = false;
+            super::net_timing_add(0, 1);
             for _ in 0..32 {
                 if self.net_last_avail[0] == self.gread_u16(avail + 2) {
+                    super::net_timing_add(3, 1);
                     break; // no receive buffer posted: leave the frame in the NIC
                 }
                 let mut frame = [0u8; 1600];
@@ -5187,8 +6068,9 @@ mod linux {
                 delivered = true;
             }
             if delivered {
+                super::net_timing_add(1, 1);
                 self.net_isr |= 1;
-                self.net_irq_pending = true;
+                self.raise_net_irq();
             }
         }
 
@@ -5551,11 +6433,11 @@ mod linux {
             if BLK_ACTIVE.load(SeqCst) {
                 return; // the running worker will see the new request
             }
-            crate::smp::reap_job(1);
+            crate::smp::reap_job(BLK_CPU);
             if BLK_ACTIVE
                 .compare_exchange(false, true, SeqCst, SeqCst)
                 .is_ok()
-                && !crate::smp::start_job(1, blk_worker, 0)
+                && !crate::smp::start_job(BLK_CPU, blk_worker, 0)
             {
                 // The CPU is still winding down its previous job; the next
                 // poll tries again.
@@ -5568,8 +6450,13 @@ mod linux {
         fn blk_poll(&mut self) {
             use core::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
             let done = BLK_DONE.load(Acquire);
-            if BLK_PRODUCED.load(Relaxed) != done && !BLK_ACTIVE.load(SeqCst) {
-                self.blk_kick();
+            if BLK_PRODUCED.load(Relaxed) != done {
+                if !BLK_ACTIVE.load(SeqCst) {
+                    self.blk_kick();
+                }
+                self.blk_watch(done);
+            } else {
+                self.blk_waits_tsc = 0;
             }
             let mut completed = false;
             while self.blk_finalized != done {
@@ -5604,6 +6491,60 @@ mod linux {
                 self.virtio_isr |= 1;
                 self.virtio_irq_pending = true;
             }
+        }
+
+        /// Does the disk's work here when the processor it was sent to hasn't
+        /// started it after a millisecond, and says what that one is doing when a
+        /// request waits for over a second: a guest whose disk stops
+        /// answering hangs without a word.
+        fn blk_watch(&mut self, done: u32) {
+            use core::sync::atomic::Ordering::SeqCst;
+            let now = rdtsc();
+            if self.blk_waits_tsc == 0 || self.blk_waits_for != done {
+                (self.blk_waits_tsc, self.blk_waits_for) = (now, done);
+                return;
+            }
+            let hz = super::guest_tsc_hz();
+            let waited = now.wrapping_sub(self.blk_waits_tsc);
+            // While `BLK_ACTIVE` the job in that processor's slot is the
+            // disk's; else another one keeps it from getting the slot.
+            let ours = BLK_ACTIVE.load(SeqCst);
+            if waited >= hz / 1_000 && (!ours || crate::smp::cancel_job(BLK_CPU)) {
+                BLK_ACTIVE.store(true, SeqCst);
+                blk_worker(0);
+                self.blk_waits_tsc = 0;
+                self.blk_rescues += 1;
+                if self.blk_rescues.is_power_of_two() {
+                    let line = alloc::format!("AEROS_VM_BLK rescues={}\n", self.blk_rescues);
+                    crate::serial::text(&line);
+                    #[cfg(feature = "screen-log")]
+                    keep_console(line.as_bytes());
+                }
+                return;
+            }
+            if waited < hz || self.blk_stalls >= 20 {
+                return;
+            }
+            self.blk_stalls += 1;
+            self.blk_waits_tsc = now;
+            #[cfg(feature = "screen-log")]
+            let at = crate::smp::whereabouts(BLK_CPU);
+            #[cfg(not(feature = "screen-log"))]
+            let at: Option<(u64, u64)> = None;
+            let line = alloc::format!(
+                "AEROS_VM_BLK stalled produced={} done={done} active={} slot={} at={at:x?}\n",
+                BLK_PRODUCED.load(SeqCst),
+                BLK_ACTIVE.load(SeqCst),
+                crate::smp::job_state(BLK_CPU)
+            );
+            crate::serial::text(&line);
+            #[cfg(feature = "screen-log")]
+            keep_console(line.as_bytes());
+        }
+
+        /// A request has finished that `blk_poll` hasn't handed over yet.
+        fn blk_finished(&self) -> bool {
+            self.blk_finalized != BLK_DONE.load(core::sync::atomic::Ordering::SeqCst)
         }
 
         /// Waits for every queued read to finish and discards the results (the
@@ -5998,7 +6939,7 @@ impl Vm {
         while self.exits < MAX_EXITS {
             let ctx = self.gpr.as_mut_ptr();
             // SAFETY: this VM's own pages and registers (see `vmentry`).
-            unsafe { vmentry(self.vmcb, self.host_vmcb, ctx) };
+            unsafe { vmentry(self.vmcb, self.host_vmcb, ctx, false) };
             self.exits += 1;
             let exit_code = self.vmcb_read(0x070);
             self.last_exit_code = exit_code;
@@ -6397,7 +7338,7 @@ unsafe fn segment(vmcb: u64, offset: u64, selector: u16, attrib: u16, limit: u32
 /// `vmcb` and `host_vmcb` are this VM's VMCB and host-save pages (EFER.SVME
 /// on, VM_HSAVE_PA set), and `ctx` points at its 14 saved guest registers.
 #[inline(never)]
-unsafe fn vmentry(vmcb: u64, host_vmcb: u64, ctx: *mut u64) {
+unsafe fn vmentry(vmcb: u64, host_vmcb: u64, ctx: *mut u64, unmask: bool) {
     // SAFETY: the caller's; the asm saves and restores every host register
     // `vmrun` changes.
     unsafe {
@@ -6414,6 +7355,12 @@ unsafe fn vmentry(vmcb: u64, host_vmcb: u64, ctx: *mut u64) {
             "mov rax, [rsp + 56]",
             "vmsave rax",
             "clgi",
+            // Held back by the GIF until the guest runs, where a waiting one
+            // makes it stop at once.
+            "test r8, r8",
+            "jz 2f",
+            "sti",
+            "2:",
             "mov rax, [rsp + 48]",
             "mov rbx, [rax + 0]",
             "mov rcx, [rax + 8]",
@@ -6465,7 +7412,7 @@ unsafe fn vmentry(vmcb: u64, host_vmcb: u64, ctx: *mut u64) {
             inout("rdi") ctx => _,
             out("rax") _,
             out("rcx") _,
-            out("r8") _,
+            inout("r8") u64::from(unmask) => _,
             out("r9") _,
             out("r10") _,
             out("r11") _,

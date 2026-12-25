@@ -2,13 +2,32 @@ param(
     [ValidateRange(1, 16)]
     [int]$CpuCount = 2,
     [int]$MemoryMiB = 1024,
-    [string]$Accel = "whpx:tcg"
+    [string]$Accel = "whpx:tcg",
+    # "main" and "sleep" are the two halves of "all". The sleep test can run
+    # next to other work, but not next to "main": both build in target/.
+    [ValidateSet("all", "main", "sleep")]
+    [string]$Part = "all"
 )
 # Pure emulation (-Accel tcg) runs several times slower: stretch the waits.
 $slow = if ($Accel -like "*whpx*") { 1 } else { 8 }
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
+# Suspend to RAM needs a firmware that can resume, which QEMU's WHPX
+# acceleration does not give (the firmware faults before the kernel runs), so
+# it is tried on the emulated CPU in a separate short boot.
+function Test-AerosSleep {
+    $run = (& (Join-Path $PSScriptRoot "s3-quick.ps1") -Accel tcg -CpuCount $CpuCount -WaitSeconds 300) | Out-String
+    if ($run -notmatch "AEROS_S3 supported=true slept=true processors=([0-9]+)/\1 clock=true timer=true ioapic=true job=true verified=true") {
+        throw "AerOS suspend to RAM (S3) failed`n$run"
+    }
+    $run
+}
+if ($Part -eq "sleep") {
+    Write-Output (Test-AerosSleep)
+    Write-Output "AerOS sleep test passed"
+    exit 0
+}
 $builtEsp = @(& (Join-Path $PSScriptRoot "build.ps1") -BootTest)[-1]
 # The test drive is a copy without the Linux guest's own files (kernel, initrd,
 # root file system: hundreds of MiB that no boot test uses) or the sign-in
@@ -71,7 +90,7 @@ if (Test-Path -LiteralPath $quarantineArtifact) {
 # the repository). The two roots go onto the virtio test disk for the guest to
 # read (not the boot volume: files there show up in /tmp and change unrelated
 # counts); two `openssl s_server` processes on the host answer on 18443 (RSA chain,
-# ChaCha20-Poly1305) and 18444 (ECDSA chain, AES-128-GCM).
+# ChaCha20-Poly1305, X25519) and 18444 (ECDSA chain, AES-128-GCM, X25519MLKEM768).
 $tlsDir = Join-Path $root "build\tls"
 Get-CimInstance Win32_Process -Filter "Name='openssl.exe'" |
     Where-Object { $_.CommandLine -match "s_server.* -accept 1844[34]\b" } |
@@ -82,8 +101,8 @@ if ($LASTEXITCODE -ne 0) {
 }
 $tlsServers = @()
 foreach ($server in @(
-    @{ Prefix = "rsa"; Port = 18443; Suite = "TLS_CHACHA20_POLY1305_SHA256" },
-    @{ Prefix = "ec"; Port = 18444; Suite = "TLS_AES_128_GCM_SHA256" })) {
+    @{ Prefix = "rsa"; Port = 18443; Suite = "TLS_CHACHA20_POLY1305_SHA256"; Group = "X25519" },
+    @{ Prefix = "ec"; Port = 18444; Suite = "TLS_AES_128_GCM_SHA256"; Group = "X25519MLKEM768" })) {
     $tlsServers += Start-Process -FilePath "openssl" -PassThru -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $tlsDir "$($server.Prefix).out.log") `
         -RedirectStandardError (Join-Path $tlsDir "$($server.Prefix).err.log") `
@@ -91,7 +110,7 @@ foreach ($server in @(
             "-cert", (Join-Path $tlsDir "$($server.Prefix).leaf.pem"),
             "-cert_chain", (Join-Path $tlsDir "$($server.Prefix).chain.pem"),
             "-key", (Join-Path $tlsDir "$($server.Prefix).key.pem"),
-            "-ciphersuites", $server.Suite, "-groups", "X25519")
+            "-ciphersuites", $server.Suite, "-groups", $server.Group)
 }
 
 # Whatever makes this script stop, the helper servers must not outlive it: they
@@ -496,6 +515,10 @@ if ($output -notmatch "AEROS_PAGING .* nx=true wp=true verified=true") {
 if ($output -notmatch "AEROS_DEMAND_PAGING ready=true pool_pages=[0-9]+ reserved=32 committed=2 faults=3 verified=true") {
     throw "AerOS demand paging validation failed`n$output"
 }
+if ($output -notmatch "AEROS_POOL_AFTER_START pages=[0-9]+ in_use=[0-9]+ firmware_left=[0-9]+ verified=true" -or
+    $output -notmatch "AEROS_POOL_GROWTH verified=true") {
+    throw "AerOS's memory for programs doesn't grow and shrink as it should`n$output"
+}
 if ($output -notmatch "AEROS_SYSCALL_ENTRY supported=true sce=true target=true flags_masked=true cpu_mask=0x$([Convert]::ToString((1 -shl $CpuCount) - 1, 16)) per_cpu=true swapgs=true verified=true") {
     throw "AerOS SYSCALL entry validation failed`n$output"
 }
@@ -504,6 +527,18 @@ if ($output -notmatch "AEROS_FPU fxsave=true sse=true xsave=true avx=true xcr0=0
 }
 if ($output -notmatch "AEROS_HEAP .* active=0 verified=true") {
     throw "AerOS heap validation failed`n$output"
+}
+if ($output -notmatch "AEROS_HEAP_GROWTH kept=true freed=true counted=true verified=true" -or $output -notmatch "AEROS_HEAP_PIECE verified=true") {
+    throw "AerOS's own memory doesn't grow when it is full`n$output"
+}
+if ($output -notmatch "AEROS_MEMORY_BORDER verified=true") {
+    throw "Memory that lies on a border isn't taken back`n$output"
+}
+if ($output -notmatch "AEROS_GUEST_DMI verified=true") {
+    throw "AerOS's Linux isn't told what computer it runs on`n$output"
+}
+if ($output -notmatch "AEROS_LOADER_MEMORY given_mib=[1-9][0-9]* kept_mib=[1-9][0-9]* verified=true") {
+    throw "AerOS doesn't take over the memory its loader used`n$output"
 }
 if ($output -notmatch "AEROS_USER .* exit=42 smep=true smap=true mapped=true verified=true") {
     throw "AerOS ring-3 transition failed`n$output"
@@ -606,6 +641,11 @@ if ($output -notmatch "AEROS_RTL8139 present=true .* link=true tx=true arp_reply
 }
 if ($output -notmatch "AEROS_SDHCI present=true .* card=true sdhc=(true|false) sectors=8192 read=true write_probe=true verified=true") {
     throw "AerOS SD host controller validation failed`n$output"
+}
+foreach ($folder in "/home", "/media/aerostest") {
+    if ($output -notmatch "AEROS_LONG_RUNS folder=$folder right=true commands=[0-9]+ verified=true") {
+        throw "Long disk transfers in $folder were not verified"
+    }
 }
 if ($output -notmatch "AEROS_FATFS formatted=true fat32=false directories=true long_names=true big_file=true rename_move=true truncate=true delete_frees=true remount=true verified=true") {
     throw "AerOS FAT filesystem validation failed`n$output"
@@ -787,6 +827,12 @@ if ($output -notmatch "AEROS_HANDLE_QUOTA first=24 second=24 programs=[0-9]+ ker
 if ($output -notmatch "AEROS_PHOTOS_WINDOW verified=true") {
     throw "AerOS Photos window size validation failed`n$output"
 }
+if ($output -notmatch "AEROS_WEB_UI page=true addresses=true opened=true sizes=true bounded=true look=true verified=true") {
+    throw "AerOS browser window validation failed`n$output"
+}
+if ($output -notmatch "AEROS_WEB_PAGES .*verified=true") {
+    throw "AerOS browser engine reports validation failed`n$output"
+}
 if ($output -notmatch "AEROS_VM_RAM_RULE verified=true") {
     throw "AerOS Linux guest memory size rule validation failed`n$output"
 }
@@ -796,11 +842,41 @@ if ($output -notmatch "AEROS_VM_TABLET events=5 verified=true") {
 if ($output -notmatch "AEROS_VM_SOUND samples=256 verified=true") {
     throw "AerOS Linux sound card validation failed`n$output"
 }
+if ($output -notmatch "AEROS_SECRET_CARD verified=true") {
+    throw "the password card breaks one of its rules"
+}
+if ($output -notmatch "AEROS_FAST_DRAWING .*verified=true") {
+    throw "the quick drawing loops differ from the plain ones"
+}
+if ($output -notmatch "AEROS_JOB_WHILE_WAITING verified=true") {
+    throw "a processor that waits in the kernel doesn't run the job it is sent (the Linux guest's disk would stop)"
+}
+if ($output -notmatch "AEROS_SEAM_POINTER verified=true") {
+    throw "the pointer is in another place for Linux than on the screen"
+}
+if ($output -notmatch "AEROS_GUEST_INPUT verified=true") {
+    throw "a key can stay held down in Linux, or a click can land in the wrong Linux window"
+}
 if ($output -notmatch "AEROS_GPU_GLASS_RULE verified=true") {
     throw "AerOS GPU glass comparison rule validation failed`n$output"
 }
 if ($output -notmatch "AEROS_GUEST_WINDOW_BOUNDS verified=true") {
     throw "AerOS guest window table bounds validation failed`n$output"
+}
+if ($output -notmatch "AEROS_HDA_LEVEL full=true verified=true") {
+    throw "The sound chip does not stand at its full level`n$output"
+}
+if ($output -notmatch "AEROS_VM_GPU placed=true again=true across=true refused=true verified=true") {
+    throw "Linux's way to the graphics chip is not safe`n$output"
+}
+if ($output -notmatch "AEROS_DRIVER_STUCK skipped=true back=true verified=true") {
+    throw "A graphics request that never ends would freeze the desktop`n$output"
+}
+if ($output -notmatch "AEROS_STORE_DELETE offered=true refused=true verified=true") {
+    throw "Linux apps can't be deleted from the app grid`n$output"
+}
+if ($output -notmatch "AEROS_VOLUME full=true rises=true even=true silent=true verified=true") {
+    throw "The volume slider's levels are wrong`n$output"
 }
 if ($output -notmatch "AEROS_HDA present=true .* path_found=true bytes_played=[1-9][0-9]* verified=true") {
     throw "AerOS Intel HDA audio driver validation failed`n$output"
@@ -955,7 +1031,7 @@ if ($output -notmatch "AEROS_SHIM_READY sbat_and_reloc=true verified=true") {
 if ($output -notmatch "AEROS_CLOCK source=tsc hz=[0-9]{8,}") {
     throw "AerOS is not using the calibrated counter as its clock`n$output"
 }
-if ($output -notmatch "AEROS_TLS_KAT hashes=true key_schedule=true x25519=true aead=true signatures=4 rejects_bad=true verified=true") {
+if ($output -notmatch "AEROS_TLS_KAT hashes=true key_schedule=true x25519=true mlkem=true aead=true signatures=4 rejects_bad=true verified=true") {
     throw "AerOS TLS known-answer self-test failed`n$output"
 }
 if ($output -notmatch "AEROS_TLS_NET roots=true rsa_chacha=true ec_aes=true wrong_host_refused=true untrusted_refused=true verified=true") {
@@ -1076,8 +1152,14 @@ if ($output -notmatch "AEROS_AERFS_HOME adopted=true folders=true system_directo
 if ($output -notmatch "AEROS_DATAPART_TRUST offered=true unchosen_unmounted=true other_guid_refused=true chosen_found=true non_fat_refused=true boot_skipped=true storage_works=true verified=true") {
     throw "Data partition trust check failed`n$output"
 }
+if ($output -notmatch "AEROS_LINUX_SPACE_TEST header=true map=true on_disk=true kept=true verified=true") {
+    throw "The files that give Linux more room are not joined right`n$output"
+}
 if ($output -notmatch "AEROS_DATAPART candidates=\d+ chosen=false mounted=false") {
     throw "Data partition scan did not run at boot`n$output"
+}
+if ($output -notmatch "AEROS_FATFS_MEND deep=true lost_kept=true freed=true parents=true verified=true") {
+    throw "AEROS did not repair a damaged disk without losing files"
 }
 if ($output -notmatch "AEROS_FATFS_CRASH cases=[1-9][0-9]* structural=0 torn=0 leaks_repaired=[0-9]+ repair_failures=0 verified=true") {
     throw "AerOS /home filesystem power-loss consistency test failed`n$output"
@@ -1104,14 +1186,80 @@ if ($output -notmatch "AEROS_X509_FUZZ certificates=[1-9][0-9]* chains=[1-9][0-9
 if ($output -notmatch "AEROS_NINEP_FUZZ messages=[1-9][0-9]* session=true contained=true verified=true") {
     throw "AerOS 9P file server fuzzing (Linux guest file sharing) failed`n$output"
 }
-if ($output -notmatch "AEROS_WINDOWS_MULTI stacked=true focus_behind=true top_edge_drag=true close_brings_next=true verified=true") {
+if ($output -notmatch "AEROS_WINDOWS_MULTI stacked=true focus_behind=true top_edge_drag=true close_brings_next=true with_linux=true verified=true") {
     throw "AerOS two windows at once (stack, focus, drag, close) failed`n$output"
 }
-if ($output -notmatch "AEROS_DESKTOP_ICONS positions_file=true placed_at_click=true renamed=true drag_kept=true verified=true") {
+if ($output -notmatch "AEROS_DESKTOP_ICONS positions_file=true placed_at_click=true renamed=true drag_kept=true pasted=true group_moved=true group_dropped=true verified=true") {
     throw "AerOS desktop items (place, rename, drag) failed`n$output"
 }
 if ($output -notmatch "AEROS_FILES_NEW folder_case_kept=true file_stem_replaced=true escape_keeps=true verified=true") {
     throw "AerOS Files: new folder/file with an in-place name failed`n$output"
+}
+if ($output -notmatch "AEROS_OPEN_FILES kinds=true only_home=true name_in_pieces=true verified=true") {
+    throw "AEROS did not open files in the Linux app that knows them"
+}
+if ($output -notmatch "AEROS_FOLDER_LISTS sorted=true whole_names=true capped=true scrolls=true names_inside=true names_typed=true verified=true") {
+    throw "AEROS did not list folders with whole names, in order"
+}
+if ($output -notmatch "AEROS_FILE_JOBS copied=true kept_both=true compared=true stopped=true in_use=true refused=true deleted=true verified=true") {
+    throw "AEROS did not copy, move and delete files safely"
+}
+if ($output -notmatch "AEROS_TIMERS reads=true refuses=true summer_time=true kept=true rings=true fuzz=true verified=true") {
+    throw "AEROS_TIMERS is missing or wrong: a timer or alarm would not be set, kept or rung as typed"
+}
+if ($output -notmatch "AEROS_SCREEN_PART area=true click=true quick=true cancel=true verified=true") {
+    throw "AEROS_SCREEN_PART is missing or wrong: a part of the screen would not be captured as drawn"
+}
+if ($output -notmatch "AEROS_INTERRUPTS_KEPT on=true off=true verified=true") {
+    throw "AEROS_INTERRUPTS_KEPT is missing or wrong: the mouse and keyboard would stand still while the desktop is busy"
+}
+if ($output -notmatch "AEROS_CLOCK_SLEEP read=true kept=true back=true verified=true") {
+    throw "AEROS_CLOCK_SLEEP is missing or wrong: after sleep the clock would forget what a time server put right"
+}
+if ($output -notmatch "AEROS_UNITS right=true refuses=true verified=true") {
+    throw "AEROS_UNITS is missing or wrong: Spotlight converts a measure wrongly"
+}
+if ($output -notmatch "AEROS_TYPE_TO_FIND finds=true goes_on=true pause=true letters_open_nothing=true verified=true") {
+    throw "AEROS_TYPE_TO_FIND is missing or wrong: typing does not find a file, or a letter opens something by itself"
+}
+if ($output -notmatch "AEROS_FILE_SEARCH deep=true ordered=true locked_kept_out=true nothing=true capped=true cleared=true verified=true") {
+    throw "AEROS did not find files in folders, or showed what a locked folder holds"
+}
+if ($output -notmatch "AEROS_FILE_NAMES_TAKEN both=true replaced=true left=true quiet=true inside=true cleared=true verified=true") {
+    throw "AEROS did not handle a copy to a taken name safely"
+}
+if ($output -notmatch "AEROS_ZIP packed=true smaller=true back=true foreign=true refused=true outside=true cleared=true verified=true") {
+    throw "AEROS did not pack and unpack ZIP files safely"
+}
+if ($output -notmatch "AEROS_UNDO replaced=true copied=true deleted=true renamed=true gone=true cleared=true verified=true") {
+    throw "AEROS did not take back and redo file work"
+}
+if ($output -notmatch "AEROS_TRASH trashed=true restored=true asks=true emptied=true sealed=true own_drive=true verified=true") {
+    throw "AEROS did not verify the Trash"
+}
+if ($output -notmatch "AEROS_SCREEN_IDLE limits=true stages=true waking_press_kept_back=true lid=true verified=true") {
+    throw "AEROS did not verify when the idle screen dims, goes off and wakes"
+}
+if ($output -notmatch "AEROS_FILES_DRAG boxed=true target=true moved=true kept=true click=true verified=true") {
+    throw "AEROS did not verify dragging files"
+}
+if ($output -notmatch "AEROS_FONT_LETTERS letters=true unknown=true verified=true") {
+    throw "AEROS did not verify letters its own font lacks"
+}
+if ($output -notmatch "AEROS_BATTERY_STATE used=true text=true verified=true") {
+    throw "AEROS did not tell when it runs on battery"
+}
+if ($output -notmatch "AEROS_LINUX_SNAP halves=true edges=true placed=true verified=true") {
+    throw "AEROS did not verify where Linux windows go when snapped to an edge"
+}
+if ($output -notmatch "AEROS_LINUX_APP_END_FUZZ verified=true") {
+    throw "AEROS did not handle how a Linux app ended"
+}
+if ($output -notmatch "AEROS_LINUX_SONG_FUZZ verified=true") {
+    throw "The Linux song parser failed its fuzz round"
+}
+if ($output -notmatch "AEROS_LINUX_OFFER_FUZZ verified=true") {
+    throw "AerOS misreads what Linux says about a downloaded app"
 }
 if ($output -notmatch "AEROS_STORE_CACHE_FUZZ round_trip=true survived=true verified=true") {
     throw "AerOS saved Linux app list parser failed its fuzz round`n$output"
@@ -1268,6 +1416,9 @@ if ($output -notmatch "AEROS_SHARED_FAULT first_touch=true first_write=true read
 if ($output -notmatch "AEROS_FAT_JUMPS wrote=true right=true .* forgotten=true reused_right=true verified=true") {
     throw "Jumps inside long files read the wrong bytes or walk the whole chain`n$output"
 }
+if ($output -notmatch "AEROS_WALLPAPER_KEPT kept=true replaced=true resumed=true clean=true verified=true") {
+    throw "A picture of one's own can't be kept as the background`n$output"
+}
 if ($output -notmatch "AEROS_AV_PASSED scanned_once=true rewrite_refused=true rename_refused=true new_signatures_rescan=true verified=true") {
     throw "AerOS Shield rescans unchanged files or trusts changed ones`n$output"
 }
@@ -1361,6 +1512,9 @@ if ($output -notmatch "AEROS_TEXT_WRAP verified=true") {
 if ($output -notmatch "AEROS_KEY_QUEUE verified=true") {
     throw "AerOS keyboard queue validation failed (a prefixed key must be queued whole or not at all)`n$output"
 }
+if ($output -notmatch "AEROS_QUICK_CLICKS keys_in_turn=true verified=true") {
+    throw "AEROS_QUICK_CLICKS is missing or wrong: a click between two frames was lost, or a key overtook it"
+}
 if ($output -notmatch "AEROS_KEYBOARD controller=true routed=true vector=52 queued=0 dropped=0 verified=true") {
     throw "AerOS PS/2 keyboard validation failed`n$output"
 }
@@ -1398,13 +1552,10 @@ for ($index = 44; $index -lt $hdaBytes.Length; $index++) {
 if ($hdaLoud -lt 2000) {
     throw "AerOS HDA audio capture is silent ($hdaLoud non-zero bytes of $($hdaBytes.Length))"
 }
-# Suspend to RAM needs a firmware that can resume, which QEMU's WHPX
-# acceleration does not give (the firmware faults before the kernel runs), so
-# it is tried on the emulated CPU in a separate short boot.
-$sleepRun = (& (Join-Path $PSScriptRoot "s3-quick.ps1") -Accel tcg -CpuCount $CpuCount -WaitSeconds 300) | Out-String
-if ($sleepRun -notmatch "AEROS_S3 supported=true slept=true processors=([0-9]+)/\1 clock=true timer=true ioapic=true job=true verified=true") {
-    throw "AerOS suspend to RAM (S3) failed`n$sleepRun"
-}
 Write-Output $output
-Write-Output $sleepRun
+if ($Part -eq "main") {
+    Write-Output "AerOS main test passed (sleep test not run here)"
+    exit 0
+}
+Write-Output (Test-AerosSleep)
 Write-Output "AerOS boot test passed"

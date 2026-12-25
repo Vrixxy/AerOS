@@ -358,11 +358,7 @@ PCI_SLOT_NAME=0000:{:02x}:{:02x}.{}\n",
             let _ = write!(file, "{relative}/{attribute}");
             let mut value_text = Line::new();
             let width = if attribute == "revision" { 2 } else { 4 };
-            let _ = write!(
-                value_text,
-                "0x{value:0width$x}
-"
-            );
+            let _ = writeln!(value_text, "0x{value:0width$x}");
             write_file(BACKING_SYS, file.as_ref(), value_text.as_bytes());
         }
     }

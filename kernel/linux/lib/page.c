@@ -105,19 +105,19 @@ void vunmap(const void *address)
 		aeros->unmap_pages((void *)address);
 }
 
-/* TTM sizes its page pool from this; AerOS doesn't report RAM to the
- * module yet, so it assumes 4 GiB. */
-#define ASSUMED_RAM_PAGES ((4ul << 30) >> PAGE_SHIFT)
+/* The chip may use half of this. Half of the real memory and at most 8 GiB,
+ * so programs get up to 4 GiB of pictures and AerOS keeps room. */
+#define COUNTED_RAM_MAX ((8ul << 30) >> PAGE_SHIFT)
 
 unsigned long totalram_pages(void)
 {
-	return ASSUMED_RAM_PAGES;
+	return min(aeros->ram_pages() / 2, COUNTED_RAM_MAX);
 }
 
 void si_meminfo(struct sysinfo *info)
 {
-	info->totalram = ASSUMED_RAM_PAGES;
-	info->freeram = ASSUMED_RAM_PAGES / 2;
+	info->totalram = totalram_pages();
+	info->freeram = info->totalram / 2;
 	info->totalhigh = 0;
 	info->mem_unit = PAGE_SIZE;
 }

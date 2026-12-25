@@ -3,6 +3,7 @@
 //! position-independent ELF module. It is loaded here at boot and handed
 //! `LinuxOps`, the few AerOS services everything on the C side is built on.
 
+use crate::driver_lock::{self, locked, locked_for};
 use core::alloc::Layout;
 use core::cell::UnsafeCell;
 
@@ -12,7 +13,7 @@ use crate::serial;
 
 static MODULE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/aeros-linux.elf"));
 
-const OPS_VERSION: usize = 9;
+const OPS_VERSION: usize = 12;
 const MAX_DMA_BUFFERS: usize = 256;
 const LOG_BYTES: usize = 128 * 1024;
 const MAX_DEVICES: usize = 64;
@@ -44,6 +45,7 @@ struct LinuxOps {
     screen_size: extern "sysv64" fn(*mut u32, *mut u32),
     display: extern "sysv64" fn(*mut u8, u32, u32, u32) -> i32,
     user_copy: extern "sysv64" fn(*mut u8, *const u8, usize, i32) -> i32,
+    ram_pages: extern "sysv64" fn() -> u64,
 }
 
 #[repr(C)]
@@ -77,19 +79,26 @@ pub struct Report {
     gpu_glass_buffers: Option<extern "sysv64" fn(*mut *mut u32, *mut *mut u32) -> u32>,
     gpu_glass: Option<extern "sysv64" fn(*const GlassArgs) -> i32>,
     gpu_frame: Option<extern "sysv64" fn(u32, *mut *mut u32, *mut u64) -> i32>,
-    gpu_present: Option<extern "sysv64" fn(u64, u32, u32, u32) -> i32>,
+    gpu_present: Option<extern "sysv64" fn(u64, u32, *const Area, u32) -> i32>,
     cursor_image: Option<extern "sysv64" fn(*const u32, u32) -> i32>,
     cursor_move: Option<extern "sysv64" fn(i32, i32, i32) -> i32>,
     drm_open: Option<extern "sysv64" fn(u32) -> i32>,
     drm_ioctl: Option<extern "sysv64" fn(i32, u32, u64) -> i64>,
     drm_close: Option<extern "sysv64" fn(i32) -> i32>,
     drm_minors: Option<extern "sysv64" fn(*mut DrmMinor, i32) -> i32>,
+    guest_ioctl: Option<extern "sysv64" fn(i32, u32, u64) -> i64>,
+    drm_map: Option<MapFn>,
+    drm_unmap: Option<extern "sysv64" fn(i32)>,
+    drm_share: Option<ShareFn>,
 }
+
+type ShareFn = extern "sysv64" fn(i32, i32, u32, *mut u64) -> i32;
+type MapFn = extern "sysv64" fn(i32, u64, u64, *mut u64, *mut i32) -> i32;
 
 /// One registered DRM minor (lib/drm_bridge.c `aeros_drm_minor`): type 0 is
 /// a primary node (cardN), 2 a render node (renderD128+N).
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct DrmMinor {
     pub minor: u32,
     pub kind: u32,
@@ -189,7 +198,7 @@ pub fn gpu_glass_buffers() -> Option<(&'static mut [u32], &'static mut [u32])> {
     let buffers: extern "sysv64" fn(*mut *mut u32, *mut *mut u32) -> u32 =
         unsafe { core::mem::transmute(address) };
     let (mut source, mut result) = (core::ptr::null_mut(), core::ptr::null_mut());
-    let pixels = locked(|| buffers(&mut source, &mut result)) as usize;
+    let pixels = locked(0, || buffers(&mut source, &mut result)) as usize;
     if pixels == 0 || source.is_null() || result.is_null() {
         GPU_GLASS_BUFFERS.store(0, core::sync::atomic::Ordering::Release);
         return None;
@@ -202,15 +211,6 @@ pub fn gpu_glass_buffers() -> Option<(&'static mut [u32], &'static mut [u32])> {
             core::slice::from_raw_parts_mut(result, pixels),
         )
     })
-}
-
-/// Held around every call into the module: its C code assumes one caller at
-/// a time (no locks of its own), and program ioctls arrive from any core.
-static ENTRY: crate::sync::TicketLock<()> = crate::sync::TicketLock::new(());
-
-fn locked<R>(call: impl FnOnce() -> R) -> R {
-    let _entry = ENTRY.lock();
-    call()
 }
 
 /// `/dev/dri` for programs: the module's open/ioctl/close.
@@ -244,7 +244,7 @@ pub fn drm_minors(out: &mut [DrmMinor]) -> usize {
     // SAFETY: the module's `aeros_drm_minors`, set by `initialize`.
     let list: extern "sysv64" fn(*mut DrmMinor, i32) -> i32 =
         unsafe { core::mem::transmute(address) };
-    let count = locked(|| list(out.as_mut_ptr(), out.len() as i32));
+    let count = locked(0, || list(out.as_mut_ptr(), out.len() as i32));
     (count.max(0) as usize).min(out.len())
 }
 
@@ -257,7 +257,7 @@ pub fn drm_open(minor: u32) -> i32 {
     }
     // SAFETY: the module's `aeros_drm_open`, set by `initialize`.
     let open: extern "sysv64" fn(u32) -> i32 = unsafe { core::mem::transmute(address) };
-    locked(|| open(minor))
+    locked_for(1, -16, || open(minor))
 }
 
 /// Runs a DRM ioctl for the calling program (its memory is the user side
@@ -269,7 +269,7 @@ pub fn drm_ioctl(handle: i32, command: u32, argument: u64) -> i64 {
     }
     // SAFETY: the module's `aeros_drm_ioctl`, set by `initialize`.
     let ioctl: extern "sysv64" fn(i32, u32, u64) -> i64 = unsafe { core::mem::transmute(address) };
-    locked(|| ioctl(handle, command, argument))
+    locked_for(command, -16, || ioctl(handle, command, argument))
 }
 
 pub fn drm_close(handle: i32) {
@@ -277,15 +277,157 @@ pub fn drm_close(handle: i32) {
     if address != 0 {
         // SAFETY: the module's `aeros_drm_close`, set by `initialize`.
         let close: extern "sysv64" fn(i32) -> i32 = unsafe { core::mem::transmute(address) };
-        locked(|| close(handle));
+        locked_for(2, 0, || close(handle));
     }
 }
 
+/// The same for the Linux guest (lib/drm_bridge.c `aeros_guest_ioctl`).
+struct GuestFns {
+    ioctl: extern "sysv64" fn(i32, u32, u64) -> i64,
+    map: MapFn,
+    unmap: extern "sysv64" fn(i32),
+    share: ShareFn,
+}
+
+/// What a guest call told `user_copy`: only touched with `ENTRY` held.
+struct GuestCall {
+    /// The program's page tables; 0 while no guest call runs.
+    cr3: core::sync::atomic::AtomicU64,
+    /// The address a copy failed at.
+    missing: core::sync::atomic::AtomicU64,
+}
+
+static GUEST_FNS: crate::sync::TicketLock<Option<GuestFns>> = crate::sync::TicketLock::new(None);
+static GUEST_CALL: GuestCall = GuestCall {
+    cr3: core::sync::atomic::AtomicU64::new(0),
+    missing: core::sync::atomic::AtomicU64::new(0),
+};
+
+/// The guest should ask again shortly: AerOS is using the chip itself.
+const GUEST_BUSY: i64 = -512;
+
+/// The laptop chip's render node, once its driver runs.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn render_minor() -> Option<DrmMinor> {
+    static FOUND: crate::sync::TicketLock<Option<DrmMinor>> = crate::sync::TicketLock::new(None);
+    let mut found = FOUND.lock();
+    if found.is_none() && GUEST_FNS.lock().is_some() {
+        let mut minors = [DrmMinor::default(); 8];
+        let count = drm_minors(&mut minors);
+        *found = minors[..count]
+            .iter()
+            .find(|minor| minor.kind == 2 && minor.pci == 1)
+            .copied();
+    }
+    *found
+}
+
+/// Runs an ioctl for a program of the guest, whose page tables are at `cr3`:
+/// the result, and the address the guest has to bring in when it is -EFAULT.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn guest_ioctl(cr3: u64, handle: i32, command: u32, argument: u64) -> (i64, u64) {
+    let Some(ioctl) = GUEST_FNS.lock().as_ref().map(|fns| fns.ioctl) else {
+        return (-19, 0);
+    };
+    let _held = match driver_lock::try_for(command) {
+        Ok(held) => held,
+        Err(true) => return (-5, 0),
+        Err(false) => return (GUEST_BUSY, 0),
+    };
+    GUEST_CALL.missing.store(0, Relaxed);
+    GUEST_CALL.cr3.store(cr3, Relaxed);
+    let result = ioctl(handle, command, argument);
+    GUEST_CALL.cr3.store(0, Relaxed);
+    let missing = GUEST_CALL.missing.load(Relaxed);
+    note_refusal(command, result, missing);
+    (result, missing)
+}
+
+/// Logs the first refused guest requests. Time running out (-62) and memory
+/// to bring in first are everyday answers.
+fn note_refusal(command: u32, result: i64, missing: u64) {
+    static NOTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    if result >= 0 || result == -62 || (result == -14 && missing != 0) {
+        return;
+    }
+    if NOTED.fetch_add(1, Relaxed) < 40 {
+        log_line(format_args!(
+            "AEROS_GUEST_GPU request={command:#x} result={result}"
+        ));
+    }
+}
+
+/// Pins the buffer at `offset` and writes where its pages are into `frames`:
+/// a cookie for `drm_unmap` and whether it is cached memory.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn drm_map(handle: i32, offset: u64, frames: &mut [u64]) -> Result<(i32, bool), i64> {
+    let map = GUEST_FNS.lock().as_ref().map(|fns| fns.map).ok_or(-19i64)?;
+    let mut cached = 0;
+    let pages = frames.len() as u64;
+    let cookie = locked_for(4, -16, || {
+        map(handle, offset, pages, frames.as_mut_ptr(), &mut cached)
+    });
+    if cookie < 0 {
+        return Err(i64::from(cookie));
+    }
+    Ok((cookie, cached != 0))
+}
+
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn drm_unmap(cookie: i32) {
+    if let Some(unmap) = GUEST_FNS.lock().as_ref().map(|fns| fns.unmap) {
+        locked_for(5, (), || unmap(cookie));
+    }
+}
+
+/// What `drm_share` does (lib/drm_bridge.c `aeros_drm_share`).
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+#[derive(Clone, Copy)]
+pub enum Share {
+    /// Keeps a buffer of one open under a number for the others.
+    Give = 0,
+    /// A handle for the buffer with this number.
+    Take = 1,
+    /// Lets the buffer with this number go.
+    End = 2,
+}
+
+/// Passes a buffer between the guest's programs: the number or handle, and
+/// the size of a buffer given.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn drm_share(what: Share, handle: i32, number: u32) -> (i64, u64) {
+    let Some(share) = GUEST_FNS.lock().as_ref().map(|fns| fns.share) else {
+        return (-19, 0);
+    };
+    let mut size = 0;
+    let result = locked_for(6, -16, || share(what as i32, handle, number, &mut size));
+    (i64::from(result), size)
+}
+
 /// The module's copy_to_user/copy_from_user during a program's ioctl:
-/// checked against the calling process's window (SMAP-aware).
+/// checked against the calling process's window (SMAP-aware), or against the
+/// guest program's page tables.
 extern "sysv64" fn user_copy(to: *mut u8, from: *const u8, length: usize, to_user: i32) -> i32 {
     if length == 0 {
         return 0;
+    }
+    #[cfg(feature = "linux-guest")]
+    {
+        let cr3 = GUEST_CALL.cr3.load(Relaxed);
+        if cr3 != 0 {
+            let (address, buffer) = if to_user != 0 {
+                (to as u64, from.cast_mut())
+            } else {
+                (from as u64, to)
+            };
+            return match crate::svm::guest_user_copy(cr3, address, buffer, length, to_user != 0) {
+                Ok(()) => 0,
+                Err(missing) => {
+                    GUEST_CALL.missing.store(missing, Relaxed);
+                    -14
+                }
+            };
+        }
     }
     let done = if to_user != 0 {
         // SAFETY: `from` is the module's own buffer of `length` bytes.
@@ -315,7 +457,7 @@ pub fn gpu_frame(pixels: usize) -> Option<(*mut u32, u64)> {
     let frame: extern "sysv64" fn(u32, *mut *mut u32, *mut u64) -> i32 =
         unsafe { core::mem::transmute(address) };
     let (mut cpu, mut gpu) = (core::ptr::null_mut(), 0u64);
-    if locked(|| frame(pixels as u32, &mut cpu, &mut gpu)) != 0 || cpu.is_null() || gpu == 0 {
+    if locked(-1, || frame(pixels as u32, &mut cpu, &mut gpu)) != 0 || cpu.is_null() || gpu == 0 {
         return None;
     }
     *GPU_FRAME_AT.lock() = (cpu as usize, gpu);
@@ -330,15 +472,16 @@ pub fn gpu_frame_address(cpu: *const u32) -> Option<u64> {
 
 /// The GPU copies a finished frame to the screen; false (and AerOS copies
 /// frames itself from then on) when it can't.
-pub fn gpu_present(source: u64, stride: usize, width: usize, height: usize) -> bool {
+pub fn gpu_present(source: u64, stride: usize, areas: &[Area]) -> bool {
     let address = GPU_PRESENT_FN.load(core::sync::atomic::Ordering::Acquire);
     if address == 0 {
         return false;
     }
     // SAFETY: the module's `aeros_gpu_present`, set by `initialize`.
-    let present: extern "sysv64" fn(u64, u32, u32, u32) -> i32 =
+    let present: extern "sysv64" fn(u64, u32, *const Area, u32) -> i32 =
         unsafe { core::mem::transmute(address) };
-    if locked(|| present(source, stride as u32, width as u32, height as u32)) == 0 {
+    let count = areas.len() as u32;
+    if locked(-1, || present(source, stride as u32, areas.as_ptr(), count)) == 0 {
         return true;
     }
     GPU_PRESENT_FN.store(0, core::sync::atomic::Ordering::Release);
@@ -358,7 +501,7 @@ pub fn cursor_image(argb: &[u32], size: usize) -> bool {
     // SAFETY: the module's `aeros_display_cursor_image`, set by `initialize`.
     let image: extern "sysv64" fn(*const u32, u32) -> i32 =
         unsafe { core::mem::transmute(address) };
-    let result = locked(|| image(argb.as_ptr(), size as u32));
+    let result = locked(-1, || image(argb.as_ptr(), size as u32));
     if result != 0 {
         log_line(format_args!("display: no hardware cursor ({result})"));
     }
@@ -374,7 +517,7 @@ pub fn cursor_move(x: i32, y: i32, visible: bool) -> bool {
     }
     // SAFETY: the module's `aeros_display_cursor_move`, set by `initialize`.
     let set: extern "sysv64" fn(i32, i32, i32) -> i32 = unsafe { core::mem::transmute(address) };
-    if locked(|| set(x, y, visible as i32)) == 0 {
+    if locked(-1, || set(x, y, visible as i32)) == 0 {
         return true;
     }
     CURSOR_MOVE_FN.store(0, core::sync::atomic::Ordering::Release);
@@ -403,7 +546,7 @@ pub fn gpu_glass(args: &GlassArgs) -> bool {
     }
     // SAFETY: the module's `aeros_gpu_glass`, set by `initialize`.
     let run: extern "sysv64" fn(*const GlassArgs) -> i32 = unsafe { core::mem::transmute(address) };
-    if locked(|| run(args)) == 0 {
+    if locked(-1, || run(args)) == 0 {
         return true;
     }
     GPU_GLASS_BUFFERS.store(0, core::sync::atomic::Ordering::Release);
@@ -414,6 +557,31 @@ static POLL: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::
 static BACKLIGHT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static VBLANK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static VBLANK_MISSES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The first vblank seen (its count and time), and pictures per second.
+static VBLANK_FIRST: crate::sync::TicketLock<(i64, u64)> = crate::sync::TicketLock::new((0, 0));
+static REFRESH_HZ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// How often the screen shows a new picture each second, once measured.
+pub fn refresh_hz() -> Option<u32> {
+    Some(REFRESH_HZ.load(Relaxed)).filter(|hz| (24..=500).contains(hz))
+}
+
+fn measure_refresh(count: i64) {
+    const SPAN_NS: u64 = 1_000_000_000;
+    if REFRESH_HZ.load(Relaxed) != 0 {
+        return;
+    }
+    let now = crate::time::monotonic_nanoseconds();
+    let mut first = VBLANK_FIRST.lock();
+    let span = now.saturating_sub(first.1);
+    if first.1 == 0 || count < first.0 || span > 4 * SPAN_NS {
+        *first = (count, now);
+    } else if span >= SPAN_NS {
+        let shown = (count - first.0) as u64;
+        let hz = (shown.saturating_mul(SPAN_NS) + span / 2) / span;
+        REFRESH_HZ.store(hz.min(1_000) as u32, Relaxed);
+    }
+}
 
 /// Waits for the taken-over screen's next vblank, so a frame copied in from
 /// the top stays ahead of the scanout. Gives up after repeated timeouts.
@@ -431,18 +599,19 @@ pub fn wait_vblank(mut meanwhile: impl FnMut()) -> bool {
     let vblank: extern "sysv64" fn(i32) -> i64 = unsafe { core::mem::transmute(address) };
     // SAFETY: the module's `aeros_linux_poll`, set by `initialize`.
     let poll: extern "sysv64" fn() = unsafe { core::mem::transmute(poll) };
-    let first = locked(|| vblank(1));
+    let first = locked(-1, || vblank(1));
     if first < 0 {
         return false;
     }
     let started = crate::time::monotonic_nanoseconds();
     let came = loop {
         // The counter moves when the module handles its interrupt.
-        let count = locked(|| {
+        let count = locked(first, || {
             poll();
             vblank(0)
         });
         if count != first {
+            measure_refresh(count);
             break true;
         }
         if crate::time::monotonic_nanoseconds().saturating_sub(started) > TIMEOUT_NS {
@@ -450,7 +619,7 @@ pub fn wait_vblank(mut meanwhile: impl FnMut()) -> bool {
         }
         meanwhile();
     };
-    locked(|| vblank(-1));
+    locked(0, || vblank(-1));
     if came {
         VBLANK_MISSES.store(0, Relaxed);
     } else if VBLANK_MISSES.fetch_add(1, Relaxed) == 4 {
@@ -469,7 +638,7 @@ pub fn set_backlight(percent: u32) -> bool {
     }
     // SAFETY: the module's `aeros_set_backlight`, set by `initialize`.
     let set: extern "sysv64" fn(u32) -> i32 = unsafe { core::mem::transmute(address) };
-    locked(|| set(percent)) == 0
+    locked(-1, || set(percent)) == 0
 }
 
 /// Runs the Linux side's due timers, queued work and interrupt handlers;
@@ -479,7 +648,7 @@ pub fn poll() {
     if address != 0 {
         // SAFETY: the module's `aeros_linux_poll`, set by `initialize`.
         let poll: extern "sysv64" fn() = unsafe { core::mem::transmute(address) };
-        locked(|| poll());
+        locked((), || poll());
         let now = crate::time::monotonic_nanoseconds();
         if now.saturating_sub(SAVED_AT.load(Relaxed)) >= 2_000_000_000 {
             SAVED_AT.store(now, Relaxed);
@@ -490,9 +659,11 @@ pub fn poll() {
 
 use core::sync::atomic::Ordering::Relaxed;
 
-/// While amdgpu is allowed to run, every line is written to LINUX.LOG at
-/// once, so a run on real hardware that hangs still leaves its last line.
+/// While amdgpu is allowed to run, its lines are written to LINUX.LOG as it
+/// goes, so a run on real hardware that hangs still leaves its last ones.
 static SAVE_EACH_LINE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// A write per line made the driver's start a good deal slower.
+const SAVE_WHILE_STARTING_NS: u64 = 250_000_000;
 static SAVED_LENGTH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 static SAVED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static SAVE_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -556,6 +727,36 @@ impl PciInfo {
     };
 }
 
+/// Part of the screen for `gpu_present` (`struct aeros_area`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Area {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Area {
+    pub fn new(x: usize, y: usize, width: usize, height: usize) -> Self {
+        Self {
+            x: x as u32,
+            y: y as u32,
+            width: width as u32,
+            height: height as u32,
+        }
+    }
+}
+
+/// Where the module is in memory: its start and size.
+#[cfg_attr(not(feature = "screen-log"), allow(dead_code))]
+pub fn module_range() -> (u64, u64) {
+    (MODULE_AT[0].load(Relaxed), MODULE_AT[1].load(Relaxed))
+}
+
+static MODULE_AT: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Adds one of AerOS's own lines to LINUX.LOG (saved with the next save).
 pub fn log_line(arguments: core::fmt::Arguments<'_>) {
     let mut text: crate::shell::Text<160> = crate::shell::Text::new();
@@ -573,9 +774,17 @@ extern "sysv64" fn log(text: *const u8, length: usize) {
     serial::text("linux: ");
     serial::text(line);
     serial::text("\n");
+    let ms = crate::time::monotonic_nanoseconds() / 1_000_000;
+    let mut stamp: crate::shell::Text<24> = crate::shell::Text::new();
+    let _ = core::fmt::Write::write_fmt(&mut stamp, format_args!("[{ms}] "));
+    keep(stamp.as_str().as_bytes());
     keep(line.as_bytes());
     keep(b"\r\n");
-    if SAVE_EACH_LINE.load(Relaxed) {
+    let now = crate::time::monotonic_nanoseconds();
+    if SAVE_EACH_LINE.load(Relaxed)
+        && now.saturating_sub(SAVED_AT.load(Relaxed)) >= SAVE_WHILE_STARTING_NS
+    {
+        SAVED_AT.store(now, Relaxed);
         save_log();
     }
 }
@@ -790,6 +999,13 @@ extern "sysv64" fn dma_allow(physical: u64, size: usize) -> i32 {
 /// Zeroed, device-reachable pages for `alloc_pages`, untracked here: the
 /// token is the physical address with bit 0 saying which frame pool it
 /// came from, and the module hands it back with the count to free it.
+/// Pages the drivers hold: the graphics chip's buffers and their own.
+static DRIVER_PAGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn driver_bytes() -> u64 {
+    DRIVER_PAGES.load(core::sync::atomic::Ordering::Relaxed) * 4096
+}
+
 extern "sysv64" fn page_alloc(pages: u64) -> u64 {
     let pages = pages.max(1);
     let Some(buffer) = crate::memory::PageBuffer::new((pages * 4096) as usize) else {
@@ -799,10 +1015,12 @@ extern "sysv64" fn page_alloc(pages: u64) -> u64 {
         return 0;
     }
     let (address, _, primary) = buffer.into_raw();
+    DRIVER_PAGES.fetch_add(pages, core::sync::atomic::Ordering::Relaxed);
     address | primary as u64
 }
 
 extern "sysv64" fn page_free(token: u64, pages: u64) {
+    DRIVER_PAGES.fetch_sub(pages.max(1), core::sync::atomic::Ordering::Relaxed);
     // SAFETY: the token and count are what page_alloc returned and was given.
     drop(unsafe {
         crate::memory::PageBuffer::from_raw(token & !0xfff, pages.max(1), token & 1 != 0)
@@ -871,6 +1089,10 @@ extern "sysv64" fn options() -> u64 {
     u64::from(on)
         | (u64::from(on && has(b"AMDGPU  DC ")) << 1)
         | (u64::from(cfg!(feature = "boot-test")) << 2)
+}
+
+extern "sysv64" fn ram_pages() -> u64 {
+    crate::sysmon::total_ram() / 4096
 }
 
 /// Linux's `vmap`: scattered pages at one address in a kernel window.
@@ -987,6 +1209,7 @@ static OPS: LinuxOps = LinuxOps {
     screen_size,
     display,
     user_copy,
+    ram_pages,
 };
 
 /// A BAR's size, found the way the PCI spec says (write all ones, read the
@@ -1167,6 +1390,8 @@ fn place(frames: &mut FrameAllocator) -> Option<(u64, u64)> {
         )),
         Some(_) => {}
     }
+    MODULE_AT[0].store(base, Relaxed);
+    MODULE_AT[1].store(span, Relaxed);
     Some((base, base + entry))
 }
 
@@ -1260,6 +1485,21 @@ pub fn initialize(
             close as usize,
             minors as usize,
         );
+    }
+    if result == 0
+        && let (Some(ioctl), Some(map), Some(unmap), Some(share)) = (
+            report.guest_ioctl,
+            report.drm_map,
+            report.drm_unmap,
+            report.drm_share,
+        )
+    {
+        *GUEST_FNS.lock() = Some(GuestFns {
+            ioctl,
+            map,
+            unmap,
+            share,
+        });
     }
     SAVE_EACH_LINE.store(false, Relaxed);
     save_log();

@@ -523,4 +523,4 @@ static int __init kms_selftest(void)
 	return error;
 }
 
-module_init(kms_selftest);
+selftest_init(kms_selftest);

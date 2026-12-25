@@ -561,7 +561,7 @@ pub(crate) fn pick_weighted(candidates: &[(usize, i8, u8)]) -> Option<usize> {
 }
 
 pub fn set_nice(pid: u64, nice: i8) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     match scheduler
         .tasks
@@ -577,7 +577,7 @@ pub fn set_nice(pid: u64, nice: i8) -> bool {
 }
 
 pub fn nice_of(pid: u64) -> Option<i8> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler
         .tasks
@@ -1034,7 +1034,7 @@ pub fn spawn(entry: extern "C" fn() -> !) -> Option<u64> {
 
 pub fn spawn_user(entry: u64, stack: u64, user_start: u64, user_end: u64) -> Option<(u64, usize)> {
     let id = spawn(user_task_trampoline)?;
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let slot = scheduler.tasks.iter().position(|task| task.id == id)?;
     scheduler.tasks[slot].user_entry = entry;
@@ -1163,7 +1163,7 @@ pub fn spawn_process_capturing(
 /// kernel reserve and the unelevated cap); `fork` and `clone` answer EAGAIN
 /// when it may not.
 pub fn user_task_room() -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     // SAFETY: interrupts are off; only this processor switches its task.
     let scheduler = table_ref();
     let live = crate::syscall::caller_unlimited();
@@ -1171,7 +1171,7 @@ pub fn user_task_room() -> bool {
 }
 
 fn room_for(unlimited: bool, current: Option<(u64, bool)>) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     // SAFETY: interrupts are off; only this processor switches its task.
     let scheduler = table_ref();
     scheduler.user_room(unlimited, current)
@@ -1303,7 +1303,7 @@ pub fn clone_thread(snapshot: &arch::user::ForkSnapshot, request: &ThreadRequest
 /// Not for the guest's cores, which run no scheduler tasks (`vfs` keeps
 /// their state per core instead).
 pub fn current_task_id() -> u64 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     // SAFETY: only this processor switches its own current task, and not
     // while interrupts are off.
     let scheduler = table_ref();
@@ -1313,7 +1313,7 @@ pub fn current_task_id() -> u64 {
 /// Swaps the running task's `vfs` file scope for `scope`, returning the old one.
 /// Only for processors that run scheduler tasks (not the guest's cores).
 pub fn swap_file_scope(scope: u8) -> u8 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     // SAFETY: as in `current_task_id`.
     let scheduler = table();
     let current = scheduler.current;
@@ -1321,7 +1321,7 @@ pub fn swap_file_scope(scope: u8) -> u8 {
 }
 
 pub fn file_scope() -> u8 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     // SAFETY: as in `current_task_id`.
     let scheduler = table_ref();
     scheduler.tasks[scheduler.current].file_scope
@@ -1363,7 +1363,7 @@ pub fn swap_out_pages(count: usize) -> usize {
     if !crate::swap::active() {
         return 0;
     }
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let running = scheduler.group(scheduler.current);
     let mut done = 0;
@@ -1412,7 +1412,7 @@ pub fn handle_stack_growth_fault_current(address: u64) -> bool {
 
 /// Sends `signal` to another live task's stored process state.
 pub fn signal_other_task(id: u64, signal: u64) -> Option<crate::syscall::RemoteSignal> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     if id == 0 || !(1..=64).contains(&signal) {
         return None;
@@ -1454,7 +1454,7 @@ pub fn signal_other_task(id: u64, signal: u64) -> Option<crate::syscall::RemoteS
 /// of them is picked to run again until SIGCONT, wherever it was. Returns
 /// whether it was running.
 pub fn stop_process(id: u64, signal: u8) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let Some(slot) = scheduler.tasks.iter().position(|task| {
         task.id == id && !matches!(task.state, TaskState::Empty | TaskState::Exited)
@@ -1488,7 +1488,7 @@ pub fn stop_process(id: u64, signal: u8) -> bool {
 /// SIGCONT for process `id`: its stopped threads run again. Returns whether
 /// it was stopped.
 pub fn continue_process(id: u64) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let Some(slot) = scheduler.tasks.iter().position(|task| {
         task.id == id && !matches!(task.state, TaskState::Empty | TaskState::Exited)
@@ -1515,7 +1515,7 @@ pub fn continue_process(id: u64) -> bool {
 
 /// Whether process `id` is stopped.
 pub fn process_stopped(id: u64) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler
         .tasks
@@ -1527,7 +1527,7 @@ pub fn process_stopped(id: u64) -> bool {
 /// of the running process's child `child` not reported yet, as a `wait4`
 /// status; taking it clears it.
 pub fn take_job_report(child: u64, untraced: bool, continued: bool) -> Option<u32> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let parent = scheduler.group(scheduler.current);
     let task = scheduler.tasks.iter_mut().find(|task| {
@@ -1548,7 +1548,7 @@ pub fn take_job_report(child: u64, untraced: bool, continued: bool) -> Option<u3
 /// True once the process `id` has ended (or was never there): it is gone
 /// or exited and waiting to be reaped.
 pub fn task_ended(id: u64) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     !scheduler.tasks.iter().any(|task| {
         task.id == id && task.state != TaskState::Empty && task.state != TaskState::Exited
@@ -1556,7 +1556,7 @@ pub fn task_ended(id: u64) -> bool {
 }
 
 pub fn task_exists(id: u64) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     id != 0
         && scheduler
@@ -1567,7 +1567,7 @@ pub fn task_exists(id: u64) -> bool {
 
 /// Ids of the processes `parent` started (up to `out.len()`).
 pub fn child_ids(parent: u64, out: &mut [u64]) -> usize {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let mut count = 0;
     for task in scheduler.tasks.iter() {
@@ -1587,7 +1587,7 @@ pub fn child_ids(parent: u64, out: &mut [u64]) -> usize {
 
 /// The process that started the process of task `id`.
 pub fn parent_of(id: u64) -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let slot = scheduler
         .tasks
@@ -1602,7 +1602,7 @@ pub fn parent_of(id: u64) -> Option<u64> {
 /// and the processes it started, directly or not. An id that is no task is
 /// let through (for the caller to report) only with `any_process`.
 pub fn may_signal(id: u64, any_process: bool) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let Some(slot) = scheduler
         .tasks
@@ -1644,13 +1644,13 @@ pub fn may_signal(id: u64, any_process: bool) -> bool {
 /// A copy of the running task's address-space bookkeeping, `None` for a task
 /// without one (the kernel context).
 pub fn current_process_space() -> Option<arch::paging::ProcessAddressSpace> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks[scheduler.leader_slot(scheduler.current)].process_space
 }
 
 pub fn current_parent_id() -> u64 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks[scheduler.leader_slot(scheduler.current)].parent_id
 }
@@ -1666,7 +1666,7 @@ pub fn current_parent_id() -> u64 {
 /// concurrent-scheduling self-tests (`spawn_user`, no `process_space`)
 /// have no Linux-ABI identity to report either.
 pub fn current_task_pid_for_linux() -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     if !scheduler.initialized {
         return None;
@@ -1678,7 +1678,7 @@ pub fn current_task_pid_for_linux() -> Option<u64> {
 /// The id of the running task itself (`gettid`): the process id for a task
 /// that is not a thread.
 pub fn current_tid() -> u64 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks[scheduler.current].id
 }
@@ -1686,7 +1686,7 @@ pub fn current_tid() -> u64 {
 /// The real Linux-ABI `getppid()` counterpart to
 /// `current_task_pid_for_linux` - same fallback contract.
 pub fn current_parent_pid_for_linux() -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     if !scheduler.initialized {
         return None;
@@ -1696,7 +1696,7 @@ pub fn current_parent_pid_for_linux() -> Option<u64> {
 }
 
 pub fn pgid_of(pid: u64) -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler
         .tasks
@@ -1708,7 +1708,7 @@ pub fn pgid_of(pid: u64) -> Option<u64> {
 /// Ids of the live processes in process group `pgid`, or of every live
 /// process for `None` (up to `out.len()`).
 pub fn group_members(pgid: Option<u64>, out: &mut [u64]) -> usize {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let mut count = 0;
     for task in &scheduler.tasks {
@@ -1725,7 +1725,7 @@ pub fn group_members(pgid: Option<u64>, out: &mut [u64]) -> usize {
     count
 }
 pub fn sid_of(pid: u64) -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler
         .tasks
@@ -1751,7 +1751,7 @@ pub struct TaskSummary {
 /// context, id 0, which callers already show separately) for `ps`/`jobs`
 /// - not just the aggregate counts `scheduler::stats()` reports.
 pub fn list_tasks(mut visit: impl FnMut(TaskSummary)) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     for (index, task) in scheduler.tasks.iter().enumerate() {
         if task.id != 0
@@ -1783,7 +1783,7 @@ pub fn list_tasks(mut visit: impl FnMut(TaskSummary)) {
 /// `pid`'s own session - a process can't be moved into a group that belongs
 /// to a different session. Returns the errno to report on failure.
 pub fn set_pgid_for(pid: u64, pgid: u64) -> Result<(), u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let caller_id = scheduler.tasks[scheduler.current].id;
     let Some(target_index) = scheduler
@@ -1815,7 +1815,7 @@ pub fn set_pgid_for(pid: u64, pgid: u64) -> Result<(), u64> {
 /// process to begin a session, so an existing leader can never call this
 /// successfully on itself.
 pub fn set_new_session() -> Result<u64, u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let id = scheduler.tasks[current].id;
@@ -1837,7 +1837,7 @@ pub fn kill_task_with(target_id: u64, signal: u8) -> Result<(), ()> {
     if target_id == 0 {
         return Err(());
     }
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let Some(slot) = scheduler.tasks.iter().position(|task| task.id == target_id) else {
         return Err(());
@@ -1884,7 +1884,7 @@ pub fn kill_task_with(target_id: u64, signal: u8) -> Result<(), ()> {
 
 /// The debugger state of the running task.
 pub fn trace_current<R>(visit: impl FnOnce(&mut Trace) -> R) -> R {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     visit(&mut scheduler.tasks[current].trace)
@@ -1892,7 +1892,7 @@ pub fn trace_current<R>(visit: impl FnOnce(&mut Trace) -> R) -> R {
 
 /// The debugger state of task `id`.
 pub fn trace_of<R>(id: u64, visit: impl FnOnce(&mut Trace) -> R) -> Option<R> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let task = scheduler
         .tasks
@@ -1903,7 +1903,7 @@ pub fn trace_of<R>(id: u64, visit: impl FnOnce(&mut Trace) -> R) -> Option<R> {
 
 /// Calls `visit(id, trace, parent)` for every live task watched by process `tracer`.
 pub fn for_each_tracee(tracer: u64, mut visit: impl FnMut(u64, &mut Trace, u64)) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     for index in 0..MAX_TASKS {
         let leader = scheduler.leader_slot(index);
@@ -1922,7 +1922,7 @@ pub fn is_traced() -> bool {
 
 /// Releases everything the process `group` was tracing (it is going away).
 pub fn detach_tracees(group: u64) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     for task in scheduler.tasks.iter_mut() {
         if task.state != TaskState::Empty && task.trace.tracer == group {
@@ -1937,7 +1937,7 @@ pub fn detach_tracees(group: u64) {
 
 /// The parent process of the running process (for `PTRACE_TRACEME`).
 pub fn parent_group() -> u64 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks[scheduler.leader_slot(scheduler.current)].parent_id
 }
@@ -1947,7 +1947,7 @@ pub fn with_task_space<R>(
     id: u64,
     visit: impl FnOnce(&mut arch::paging::ProcessAddressSpace) -> R,
 ) -> Option<R> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let slot = scheduler
         .tasks
@@ -1960,7 +1960,7 @@ pub fn with_task_space<R>(
 /// The saved floating-point state of a switched-out task (its first 512
 /// bytes are an FXSAVE image) and its size.
 pub fn fpu_area_of(id: u64) -> Option<(usize, usize)> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler
         .tasks
@@ -1971,7 +1971,7 @@ pub fn fpu_area_of(id: u64) -> Option<(usize, usize)> {
 
 /// The status of an exited task, or `None` while it lives.
 pub fn exit_status_of(id: u64) -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let slot = scheduler
         .tasks
@@ -1989,7 +1989,7 @@ pub fn exit_status_of(id: u64) -> Option<u64> {
 
 /// Whether `id` names a task that can still run.
 pub fn task_is_live(id: u64) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     id != 0
         && scheduler.tasks.iter().any(|task| {
@@ -1999,7 +1999,7 @@ pub fn task_is_live(id: u64) -> bool {
 
 /// The process (thread group) task `tid` belongs to.
 pub fn group_of_tid(tid: u64) -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let slot = scheduler
         .tasks
@@ -2133,14 +2133,14 @@ pub fn task_finished(code: u64) -> bool {
 
 /// `prctl(PR_SET_PDEATHSIG)` / `PR_GET_PDEATHSIG` for the running task.
 pub fn set_death_signal(signal: u8) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].death_signal = signal;
 }
 
 pub fn death_signal() -> u8 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks[scheduler.current].death_signal
 }
@@ -2156,7 +2156,7 @@ pub struct ExitHooks {
 }
 
 pub fn exit_hooks() -> ExitHooks {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let task = &scheduler.tasks[scheduler.current];
     ExitHooks {
@@ -2169,28 +2169,28 @@ pub fn exit_hooks() -> ExitHooks {
 }
 
 pub fn set_clear_child_tid(address: u64) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].clear_child_tid = address;
 }
 
 pub fn set_robust_list(address: u64) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].robust_list = address;
 }
 
 pub fn robust_list() -> u64 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks[scheduler.current].robust_list
 }
 
 /// The process of the running task if it is a user program.
 pub fn current_user_group() -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     // SAFETY: interrupts are off; only this processor switches its task.
     let scheduler = table_ref();
     (scheduler.tasks[scheduler.current].cr3 != 0).then(|| scheduler.group(scheduler.current))
@@ -2198,7 +2198,7 @@ pub fn current_user_group() -> Option<u64> {
 
 /// The process (thread group) of the running task.
 pub fn current_group() -> u64 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.group(scheduler.current)
 }
@@ -2206,7 +2206,7 @@ pub fn current_group() -> u64 {
 /// The nice value of a task, and a way to raise its priority for as long as
 /// a higher-priority task waits on a lock it holds.
 pub fn boost_nice(id: u64, nice: i8) -> Option<i8> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let task = scheduler
         .tasks
@@ -2220,7 +2220,7 @@ pub fn boost_nice(id: u64, nice: i8) -> Option<i8> {
 }
 
 pub fn restore_nice(id: u64, nice: i8) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     if let Some(task) = scheduler
         .tasks
@@ -2253,7 +2253,7 @@ pub fn poll_child(child_id: u64) -> Option<Option<u64>> {
 }
 
 fn mark_waited(slot: usize) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     scheduler.tasks[slot].waited = true;
 }
@@ -2261,7 +2261,7 @@ fn mark_waited(slot: usize) {
 /// Folds an exited child's CPU time (and its own waited-for children's) into
 /// the caller's children totals, the way `wait4` reports it.
 fn add_child_cpu_time(child_slot: usize) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let (user, system) = {
         let child = &scheduler.tasks[child_slot];
@@ -2279,7 +2279,7 @@ fn add_child_cpu_time(child_slot: usize) {
 /// User and kernel CPU time of the children the running process has waited
 /// for, in nanoseconds.
 pub fn current_children_cpu_time() -> (u64, u64) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let leader = scheduler.leader_slot(scheduler.current);
     let task = &scheduler.tasks[leader];
@@ -2324,7 +2324,7 @@ pub fn wait_for_child(child_id: u64) -> Option<u64> {
 /// a request below the current brk just reports the current brk unchanged,
 /// the same conservative scoping already used for close-on-exec handles.
 pub fn linux_brk_for_current_task(request: u64) -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2351,7 +2351,7 @@ pub fn linux_brk_for_current_task(request: u64) -> Option<u64> {
 /// longer meaningfully "hold" anything, matching `reap()` resetting them
 /// to `Task::EMPTY` (whose fd table has no real vfs handles) anyway.
 pub fn any_other_task_shares_fd(matches: impl Fn(&crate::syscall::ProcessFd) -> bool) -> bool {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let current_group = scheduler.group(scheduler.current);
     scheduler.tasks.iter().enumerate().any(|(index, task)| {
@@ -2371,7 +2371,7 @@ pub fn any_other_task_shares_fd(matches: impl Fn(&crate::syscall::ProcessFd) -> 
 /// `linux_brk_for_current_task`'s fallback contract: `None` means "this task
 /// has no `process_space`, use the original singleton path instead."
 pub fn linux_mmap_for_current_task(pages: usize, protection: u8) -> Option<Option<u64>> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2387,7 +2387,7 @@ pub fn linux_mmap_fixed_for_current_task(
     protection: u8,
     replace: bool,
 ) -> Option<Option<u64>> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2405,7 +2405,7 @@ pub fn linux_mmap_shared_for_current_task(
     frames: Option<&[u64]>,
     may_write: bool,
 ) -> Option<Option<u64>> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2418,7 +2418,7 @@ pub fn linux_mmap_shared_for_current_task(
 /// The physical address of `address` in the running process, when it lies
 /// in a shared mapping.
 pub fn shared_physical_current(address: u64) -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     if !scheduler.initialized {
         return None;
@@ -2430,7 +2430,7 @@ pub fn shared_physical_current(address: u64) -> Option<u64> {
 
 /// The frame of the first page of the mapping at `address`.
 pub fn linux_mmap_frame_for_current_task(address: u64) -> Option<Option<u64>> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2445,7 +2445,7 @@ pub fn linux_mmap_write_for_current_task(
     offset: usize,
     source: &[u8],
 ) -> Option<bool> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2456,7 +2456,7 @@ pub fn linux_mmap_write_for_current_task(
 }
 
 pub fn linux_mprotect_for_current_task(address: u64, pages: usize, protection: u8) -> Option<bool> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2467,7 +2467,7 @@ pub fn linux_mprotect_for_current_task(address: u64, pages: usize, protection: u
 }
 
 pub fn linux_munmap_for_current_task(address: u64, pages: usize) -> Option<bool> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2476,7 +2476,7 @@ pub fn linux_munmap_for_current_task(address: u64, pages: usize) -> Option<bool>
 }
 
 pub fn linux_discard_for_current_task(address: u64, pages: usize) -> Option<bool> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2484,7 +2484,7 @@ pub fn linux_discard_for_current_task(address: u64, pages: usize) -> Option<bool
     Some(arch::paging::process_discard(space, address, pages))
 }
 pub fn grow_current_heap(additional_pages: u64) -> Option<u64> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let owner = scheduler.leader_slot(current);
@@ -2729,7 +2729,7 @@ fn set_exe(task: &mut Task, path: &str) {
 /// The name of task `id` (the running one for `None`) as `comm` and `ps`
 /// show it: what `PR_SET_NAME` set, else its program's file name.
 pub fn task_name(id: Option<u64>) -> ([u8; 16], usize) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let slot = match id {
         None => Some(scheduler.current),
@@ -2757,7 +2757,7 @@ pub fn task_name(id: Option<u64>) -> ([u8; 16], usize) {
 
 /// How many live threads process `id` has (the running one's for `None`).
 pub fn thread_count(id: Option<u64>) -> usize {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let group = match id {
         None => scheduler.group(scheduler.current),
@@ -2777,7 +2777,7 @@ pub fn thread_count(id: Option<u64>) -> usize {
 /// The live threads of process `id` (the running one's for `None`): each
 /// one's id and CPU time (user, system nanoseconds).
 pub fn threads_of(id: Option<u64>, mut visit: impl FnMut(u64, u64, u64)) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let group = match id {
         None => scheduler.group(scheduler.current),
@@ -2800,13 +2800,19 @@ fn affinity_allows(mask: u64, cpu: usize) -> bool {
     if !BSP_RUNS_TASKS.load(Ordering::Acquire) {
         usable &= !1;
     }
+    if !crate::smp::runs_programs(cpu) {
+        return false;
+    }
+    if !crate::smp::runs_programs(1) {
+        usable &= !2;
+    }
     let effective = mask & usable;
     effective == 0 || cpu < 64 && effective & (1 << cpu) != 0
 }
 
 /// `sched_setaffinity` for the running task.
 pub fn set_affinity(mask: u64) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     scheduler.tasks[current].affinity = mask;
@@ -2814,14 +2820,14 @@ pub fn set_affinity(mask: u64) {
 
 /// `sched_getaffinity` for the running task (0 when unrestricted).
 pub fn affinity() -> u64 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks[scheduler.current].affinity
 }
 
 /// `PR_SET_NAME` for the running task (up to 15 bytes).
 pub fn set_current_name(name: &[u8]) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     let current = scheduler.current;
     let count = name.len().min(15);
@@ -2832,7 +2838,7 @@ pub fn set_current_name(name: &[u8]) {
 
 /// The path of the running process's program, empty when unknown.
 pub fn current_exe_path() -> ([u8; 64], usize) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let leader = scheduler.leader_slot(scheduler.current);
     let task = &scheduler.tasks[leader];
@@ -2853,7 +2859,7 @@ extern "C" fn forked_task_trampoline() -> ! {
         )
     };
     let Some(snapshot) = snapshot else {
-        arch::halt_forever();
+        panic!("a forked program lost its start state");
     };
     let exit_code = arch::user::resume_forked_child(&snapshot, user_start, user_end, fs_base);
     finish_user_task(exit_code)
@@ -2935,7 +2941,7 @@ fn yield_with(work_first: bool) -> bool {
     // live tasks, and `prepare_switch` made `next` the current task.
     unsafe {
         if !arch::fpu::save_context(old_fpu) || !arch::fpu::restore_context(new_fpu) {
-            arch::halt_forever();
+            panic!("a task's FPU state could not be switched");
         }
         switch_context(old_rsp, new_rsp);
     }
@@ -2951,7 +2957,7 @@ pub fn exit_current() -> ! {
     let current = scheduler.current;
     scheduler.tasks[current].state = TaskState::Exited;
     let Some(next) = scheduler.next_ready_for_yield() else {
-        arch::halt_forever();
+        panic!("the last task ended");
     };
     scheduler.tasks[next].state = TaskState::Running;
     scheduler.tasks[next].switches = scheduler.tasks[next].switches.saturating_add(1);
@@ -2979,7 +2985,7 @@ pub fn exit_current() -> ! {
     // resumed.
     unsafe {
         if !arch::fpu::save_context(abandoned_fpu) || !arch::fpu::restore_context(new_fpu) {
-            arch::halt_forever();
+            panic!("a task's FPU state could not be switched");
         }
         switch_context(abandoned_rsp, new_rsp);
     }
@@ -3064,7 +3070,7 @@ pub fn save_fpu_here() {
     let fpu = scheduler.tasks[scheduler.current].fpu_base as *mut u8;
     // SAFETY: the area belongs to the running task.
     if fpu.is_null() || !unsafe { arch::fpu::save_context(fpu) } {
-        arch::halt_forever();
+        panic!("a task's FPU state could not be saved");
     }
 }
 
@@ -3085,7 +3091,7 @@ pub fn flush_tlb_here() {
     let fpu = scheduler.tasks[scheduler.current].fpu_base as *const u8;
     // SAFETY: the area belongs to the running task and holds a saved state.
     if fpu.is_null() || !unsafe { arch::fpu::restore_context(fpu) } {
-        arch::halt_forever();
+        panic!("a task's FPU state could not be loaded");
     }
 }
 
@@ -3169,9 +3175,55 @@ fn leave_kernel(limit_ns: u64, quiet_ns: u64) {
             break;
         }
     }
+    LENT_NS.fetch_add(
+        crate::time::monotonic_nanoseconds().saturating_sub(start),
+        Ordering::Relaxed,
+    );
     crate::kernel_lock::lock();
     let _off = arch::InterruptsOff::new();
     table().rebind(me);
+}
+
+/// How long the desktop has left the kernel to programs since `take_lent`.
+static LENT_NS: AtomicU64 = AtomicU64::new(0);
+
+pub fn take_lent() -> u64 {
+    LENT_NS.swap(0, Ordering::Relaxed)
+}
+
+/// Asking the scheduler something must leave interrupts as they were: left off,
+/// the mouse and the keyboard stand still until the desktop next idles.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+pub fn interrupts_self_test() -> bool {
+    let calls: [fn(); 8] = [
+        || _ = current_task_id(),
+        || _ = file_scope(),
+        || _ = nice_of(current_task_id()),
+        || _ = process_stopped(u64::MAX),
+        || _ = task_exists(u64::MAX),
+        || _ = current_group(),
+        || _ = user_task_room(),
+        || _ = stats(),
+    ];
+    let before = arch::interrupts_enabled();
+    arch::enable_interrupts();
+    let stay_on = calls.iter().all(|call| {
+        call();
+        arch::interrupts_enabled()
+    });
+    arch::disable_interrupts();
+    let stay_off = calls.iter().all(|call| {
+        call();
+        !arch::interrupts_enabled()
+    });
+    if before {
+        arch::enable_interrupts();
+    }
+    crate::serial::format(format_args!(
+        "AEROS_INTERRUPTS_KEPT on={stay_on} off={stay_off} verified={}\n",
+        stay_on && stay_off
+    ));
+    stay_on && stay_off
 }
 
 /// `sti; hlt` for the bootstrap processor's idle loop without keeping the
@@ -3230,7 +3282,7 @@ fn yield_smp(work_first: bool) -> bool {
     // SAFETY: interrupts are off and the kernel lock held; both tasks are live.
     unsafe {
         if !arch::fpu::save_context(old_fpu) || !arch::fpu::restore_context(new_fpu) {
-            arch::halt_forever();
+            panic!("a task's FPU state could not be switched");
         }
         switch_context(old_rsp, new_rsp);
     }
@@ -3253,7 +3305,7 @@ fn exit_smp() -> ! {
         Some(next) => scheduler.prepare_switch(cpu, current, next, Switch::Exit),
         None => {
             if cpu == 0 {
-                arch::halt_forever();
+                panic!("the last task ended");
             }
             // Back to this processor's idle loop, with the live state handed to
             // the boot task's slot so `current` never names a slot that is
@@ -3279,7 +3331,7 @@ fn exit_smp() -> ! {
             arch::fpu::save_context(abandoned_fpu) && arch::fpu::restore_context(new_fpu)
         };
         if !saved {
-            arch::halt_forever();
+            panic!("a task's FPU state could not be switched");
         }
         switch_context(abandoned_rsp, new_rsp);
     }
@@ -3294,6 +3346,15 @@ pub enum IdleStep {
     Nothing,
 }
 
+/// Goes up whenever a task becomes ready (`wake_idle_processors`).
+static WORK: AtomicU64 = AtomicU64::new(1);
+/// Per processor: `WORK` when it last looked and found nothing to run.
+static LOOKED: [AtomicU64; MAX_PROCESSORS] = [const { AtomicU64::new(0) }; MAX_PROCESSORS];
+/// Per processor: looks skipped in a row because the kernel was taken. After
+/// `MAX_SKIPPED` it waits for its turn, in case a task became ready silently.
+static SKIPPED: [AtomicU32; MAX_PROCESSORS] = [const { AtomicU32::new(0) }; MAX_PROCESSORS];
+const MAX_SKIPPED: u32 = 4;
+
 /// Called from an application processor's idle loop with interrupts off.
 pub fn idle_step(cpu: usize) -> IdleStep {
     if !crate::kernel_lock::active() {
@@ -3305,9 +3366,22 @@ pub fn idle_step(cpu: usize) -> IdleStep {
         arch::apic::start_timer(AP_TICK_HZ);
         arch::disable_interrupts();
     }
+    let work = WORK.load(Ordering::SeqCst);
+    let (Some(looked), Some(skipped)) = (LOOKED.get(cpu), SKIPPED.get(cpu)) else {
+        return IdleStep::Nothing;
+    };
     if !crate::kernel_lock::try_lock() {
+        // Waiting for the kernel only pays when there may be something to
+        // run: the desktop holds it for whole frames, and every idle
+        // processor would spin through them.
+        if looked.load(Ordering::Relaxed) == work
+            && skipped.fetch_add(1, Ordering::Relaxed) < MAX_SKIPPED
+        {
+            return IdleStep::Nothing;
+        }
         return IdleStep::Busy;
     }
+    skipped.store(0, Ordering::Relaxed);
     // `disable_smp` may have ended the scheme between the check above and
     // taking the lock; the table then belongs to the bootstrap processor.
     if !crate::kernel_lock::active() {
@@ -3315,6 +3389,9 @@ pub fn idle_step(cpu: usize) -> IdleStep {
         return IdleStep::Nothing;
     }
     let ran = dispatch_from_idle(cpu);
+    if !ran {
+        looked.store(work, Ordering::Relaxed);
+    }
     crate::kernel_lock::unlock();
     if ran {
         IdleStep::Ran
@@ -3339,7 +3416,7 @@ fn dispatch_from_idle(cpu: usize) -> bool {
     // into `IDLE_RSP`, which only this processor uses.
     unsafe {
         if !arch::fpu::restore_context(new_fpu) {
-            arch::halt_forever();
+            panic!("a task's FPU state could not be switched");
         }
         switch_context(IDLE_RSP[cpu].as_ptr(), new_rsp);
     }
@@ -3354,6 +3431,19 @@ pub fn mark_idle(cpu: usize, idle: bool) {
     } else {
         IDLE_MASK.fetch_and(!(1 << cpu), Ordering::AcqRel);
     }
+}
+
+/// The application processors with nothing to do right now, a bit each. One
+/// that went from its sleep into a long job (the Linux guest's cores) still
+/// has its bit in the mask.
+pub fn idle_processors() -> u64 {
+    let mut idle = IDLE_MASK.load(Ordering::Acquire);
+    for cpu in 0..MAX_PROCESSORS.min(64) {
+        if idle & (1 << cpu) != 0 && matches!(crate::smp::job_state(cpu), 1 | 3) {
+            idle &= !(1 << cpu);
+        }
+    }
+    idle
 }
 
 /// A processor is being stopped for a sleep: it starts its own tick again
@@ -3376,7 +3466,9 @@ pub fn wake_idle_processors() {
     if !crate::kernel_lock::active() {
         return;
     }
-    let mask = IDLE_MASK.load(Ordering::Acquire);
+    // Before the mask is read: a processor says it is idle, then reads this.
+    WORK.fetch_add(1, Ordering::SeqCst);
+    let mask = IDLE_MASK.load(Ordering::SeqCst);
     for cpu in 1..MAX_PROCESSORS {
         if mask & (1 << cpu) != 0 {
             crate::smp::wake(cpu);
@@ -3569,7 +3661,7 @@ pub fn dispatches(cpu: usize) -> u64 {
 
 /// Frees the slots of threads that have exited, which nothing waits for.
 pub fn reap_exited_threads() {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table();
     for index in 0..MAX_TASKS {
         let task = &scheduler.tasks[index];
@@ -3582,7 +3674,7 @@ pub fn reap_exited_threads() {
                     || NonNull::new(task.interrupt_stack_base as *mut u8)
                         .is_some_and(|pointer| heap::HEAP.deallocate(pointer)));
             if !released {
-                arch::halt_forever();
+                panic!("a finished thread could not be cleaned up");
             }
             scheduler.tasks[index] = Task::EMPTY;
         }
@@ -3657,7 +3749,9 @@ pub fn reap() -> usize {
             .as_ref()
             .is_none_or(arch::paging::destroy_process);
         if !stack_released || !fpu_released || !interrupt_stack_released || !process_released {
-            arch::halt_forever();
+            panic!(
+                "task {leader_id} could not be cleaned up (stack {stack_released}, fpu {fpu_released}, interrupt stack {interrupt_stack_released}, memory {process_released})"
+            );
         }
         if task.process_space.is_some() {
             note_reaped(leader_id);
@@ -3669,7 +3763,7 @@ pub fn reap() -> usize {
 }
 
 pub fn stats() -> SchedulerStats {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let mut stats = SchedulerStats {
         tasks: 0,
@@ -3830,13 +3924,13 @@ pub fn account_tick(user: bool) {
 /// User and kernel CPU time of the running process, in nanoseconds.
 /// How many times the calling thread has been switched in.
 pub fn current_switches() -> u64 {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks[scheduler.current].switches
 }
 
 pub fn current_cpu_time() -> (u64, u64) {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     let leader = scheduler.leader_slot(scheduler.current);
     let task = &scheduler.tasks[leader];
@@ -4331,7 +4425,7 @@ pub fn stack_growth_self_test(
 }
 
 fn slot_for_id(id: u64) -> Option<usize> {
-    arch::disable_interrupts();
+    let _off = arch::InterruptsOff::new();
     let scheduler = table_ref();
     scheduler.tasks.iter().position(|task| task.id == id)
 }

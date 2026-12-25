@@ -249,6 +249,60 @@ fn run_case(scenario: Scenario, limit: u32) -> Option<(u64, u32, bool, u32, bool
     ))
 }
 
+/// A repair leaves whole files alone, however deep they lie, and only a full
+/// one gives lost space free. Returns whether (deep files stay, lost space
+/// stays at first, it is freed later, ".." is put right).
+pub fn mend() -> (bool, bool, bool, bool) {
+    crate::blockdev::use_ram_disk(true);
+    let outcome = mend_case().unwrap_or_default();
+    crate::blockdev::use_ram_disk(false);
+    outcome
+}
+
+fn mend_case() -> Option<(bool, bool, bool, bool)> {
+    const LEVELS: u32 = 14;
+    Fs::format(Disk::Ram, 0, crate::blockdev::RAM_DISK_SECTORS, b"CRASHVOL").ok()?;
+    let mut fs = Fs::mount(Disk::Ram, 0).ok()?;
+    let root = fs.root().as_dir();
+    let mut buffer = [0u8; 5000];
+    let mut folder = root;
+    for _ in 0..LEVELS {
+        folder = fs.create_dir(folder, b"deeper folder").ok()?.as_dir();
+    }
+    fill(0xa1, 0, &mut buffer);
+    let mut deep = fs.create_file(folder, FILE).ok()?;
+    fs.write_at(&mut deep, 0, &buffer).ok()?;
+    // One file claims more than it has, another lost its data's place.
+    let mut long = fs.create_file(root, SOURCE).ok()?;
+    fs.write_at(&mut long, 0, &buffer[..700]).ok()?;
+    long.size = 900_000;
+    fs.update_entry(&long).ok()?;
+    let mut lost = fs.create_file(root, b"lost.bin").ok()?;
+    fs.write_at(&mut lost, 0, &buffer).ok()?;
+    lost.first_cluster = 0;
+    fs.update_entry(&lost).ok()?;
+    let astray = fs.create_dir(root, b"astray").ok()?.as_dir();
+    fs.misdirect(astray, folder).ok()?;
+
+    let found = fs.fsck(false).ok()?;
+    let mended = fs.mend().ok()?;
+    let after = fs.fsck(false).ok()?;
+    let kept_lost = found.damaged()
+        && found.directories == LEVELS + 1
+        && !after.damaged()
+        && after.orphan_clusters != 0
+        && after.orphan_clusters == found.orphan_clusters;
+    let parents = mended.wrong_parents == 1 && after.wrong_parents == 0;
+    fs.fsck(true).ok()?;
+    let freed = fs.fsck(false).ok()?.orphan_clusters == 0;
+
+    let mut fs = Fs::mount(Disk::Ram, 0).ok()?;
+    let mut node = fs.find(folder, FILE).ok()?;
+    let mut read = [0u8; 5000];
+    let whole = fs.read_at(&mut node, 0, &mut read) == Ok(read.len()) && read == buffer;
+    Some((whole, kept_lost, freed, parents))
+}
+
 pub fn run() -> FsCrashReport {
     let mut report = FsCrashReport {
         cases: 0,

@@ -6,7 +6,7 @@ use crate::sync::TicketLock;
 
 pub const CAPACITY: usize = 8;
 pub const TITLE_MAX: usize = 28;
-pub const BODY_MAX: usize = 64;
+pub const BODY_MAX: usize = 112;
 
 #[derive(Clone, Copy)]
 pub struct Notification {
@@ -52,16 +52,14 @@ static STORE: TicketLock<Store> = TicketLock::new(Store {
     generation: 0,
 });
 
+/// Copies the letters that fit; what isn't a letter or sign is left out.
 fn copy_text(target: &mut [u8], source: &str) -> u8 {
     let mut used = 0;
-    for byte in source.bytes() {
-        if used == target.len() {
+    for letter in source.chars().filter(|letter| !letter.is_control()) {
+        let Some(room) = target.get_mut(used..used + letter.len_utf8()) else {
             break;
-        }
-        if byte.is_ascii_graphic() || byte == b' ' {
-            target[used] = byte;
-            used += 1;
-        }
+        };
+        used += letter.encode_utf8(room).len();
     }
     used as u8
 }

@@ -80,14 +80,24 @@ fn corners_fit(app: DesktopApp) -> bool {
 pub(super) fn corners_shown(state: &DesktopState, _sliding: Option<Overlay>) -> bool {
     state.screen == Screen::Desktop
         && corners_fit(state.app)
-        && !(state.seamless.enabled && state.seamless.covering() != 0)
+        && !(corner_covered(state, 0) && corner_covered(state, 1))
+}
+
+/// Whether a Linux window lies over the feather (0) or the gear (1).
+fn corner_covered(state: &DesktopState, corner: usize) -> bool {
+    let side = if corner == 0 {
+        snap::Side::Left
+    } else {
+        snap::Side::Right
+    };
+    state.seamless.covers_corner(side)
 }
 
 impl DesktopState {
     pub(super) fn corners_active(&self) -> bool {
         self.screen == Screen::Desktop
             && corners_fit(self.app)
-            && !(self.seamless.enabled && self.seamless.covering() != 0)
+            && !(corner_covered(self, 0) && corner_covered(self, 1))
             && !self.power_open
             && self.power_action == shellui::PowerAction::None
     }
@@ -125,6 +135,19 @@ impl DesktopState {
         self.open_apps = 0;
         self.set_overlay(Overlay::None);
         self.set_app(DesktopApp::None);
+    }
+
+    /// Respring: AerOS's apps close and every cached picture of the screen
+    /// (wallpaper, dock, windows) is dropped, so it is all drawn afresh.
+    /// Linux apps keep running.
+    pub(super) fn respring(&mut self) {
+        self.quit_all_apps();
+        self.menu_open = false;
+        super::forget_drawn_caches();
+        let now = crate::time::monotonic_nanoseconds();
+        self.power_action = shellui::PowerAction::None;
+        self.screen_transition_at_ns = now;
+        self.motion_until_ns = self.motion_until_ns.max(now + 900_000_000);
     }
 
     fn menu_activate(&mut self, index: usize) {
@@ -166,7 +189,7 @@ impl DesktopState {
     pub(super) fn menu_key(&mut self, key: DesktopKey) -> Option<DesktopAction> {
         if self.parcel_open {
             match key {
-                DesktopKey::Escape | DesktopKey::Menu => self.parcel_open = false,
+                DesktopKey::Escape => self.parcel_open = false,
                 DesktopKey::Left | DesktopKey::Up => {
                     self.parcel_focus = (self.parcel_focus + PEOPLE) % (PEOPLE + 1);
                 }
@@ -186,7 +209,7 @@ impl DesktopState {
         }
         let count = MENU_ROWS.len();
         match key {
-            DesktopKey::Escape | DesktopKey::Menu => self.menu_open = false,
+            DesktopKey::Escape => self.menu_open = false,
             DesktopKey::Down | DesktopKey::Tab => {
                 self.menu_focus = if self.menu_focus >= count {
                     0
@@ -243,10 +266,10 @@ impl DesktopState {
         if !self.corners_active() {
             return None;
         }
-        if FEATHER.contains(point) {
+        if FEATHER.contains(point) && !corner_covered(self, 0) {
             return Some(self.toggle_menu());
         }
-        if GEAR.contains(point) {
+        if GEAR.contains(point) && !corner_covered(self, 1) {
             let target = if self.overlay == Overlay::Quick {
                 Overlay::None
             } else {
@@ -268,9 +291,9 @@ pub(super) static CORNER_HOVER: core::sync::atomic::AtomicU8 = core::sync::atomi
 pub(super) fn track_corner_hover(state: &DesktopState, point: Point) -> bool {
     let over = if !state.corners_active() {
         0
-    } else if FEATHER.contains(point) {
+    } else if FEATHER.contains(point) && !corner_covered(state, 0) {
         1
-    } else if GEAR.contains(point) {
+    } else if GEAR.contains(point) && !corner_covered(state, 1) {
         2
     } else {
         0
@@ -286,6 +309,9 @@ pub(super) fn draw_corners(painter: &mut Painter<'_>, layout: Layout, state: &De
         state.overlay == Overlay::Quick,
     ];
     for (index, (art, icon)) in [(FEATHER_ART, 7), (GEAR_ART, 8)].into_iter().enumerate() {
+        if corner_covered(state, index) {
+            continue;
+        }
         // Springs up a little under the pointer (or while its panel is open),
         // with a soft light behind it.
         let up = motion::tween(

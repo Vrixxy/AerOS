@@ -306,6 +306,8 @@ struct Wifi {
     rx_skipping: [bool; 3],
     /// Last sequence number seen from the access point, per TID.
     rx_sequence: [u16; 8],
+    /// The frame in hand's place in its A-MSDU (see `RX_FATES`).
+    rx_place: usize,
     seq: u8,
     link: Link,
     message: &'static str,
@@ -344,6 +346,8 @@ struct Wifi {
     width: u8,
     center: u8,
     addba: Option<[u8; 7]>,
+    /// A block-ack session the access point ended (its TID).
+    delba: Option<u8>,
 }
 
 impl Wifi {
@@ -356,6 +360,7 @@ impl Wifi {
         rx: [Ring::EMPTY; 3],
         rx_skipping: [false; 3],
         rx_sequence: [u16::MAX; 8],
+        rx_place: 0,
         seq: 0,
         link: Link::Absent,
         message: "",
@@ -390,6 +395,7 @@ impl Wifi {
         width: 0,
         center: 0,
         addba: None,
+        delba: None,
     };
 }
 
@@ -409,6 +415,32 @@ pub fn rx_air_stats() -> (u64, u64, u64) {
         RX_RESENT.load(Relaxed),
         RX_GAPS.load(Relaxed),
     )
+}
+
+/// Data frames by what became of them, and by their place in an A-MSDU: the
+/// access point packs frames that wait together into one, which the card
+/// takes apart again.
+#[derive(Clone, Copy)]
+enum RxFate {
+    Damaged,
+    Plain,
+    TooLong,
+    NotReady,
+    Kept,
+}
+
+static RX_FATES: [[core::sync::atomic::AtomicU32; 5]; 4] =
+    [const { [const { core::sync::atomic::AtomicU32::new(0) }; 5] }; 4];
+
+/// For each place (alone, middle, last, first): damaged, not encrypted, too
+/// long, not connected yet, kept.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn rx_fates() -> [[u32; 5]; 4] {
+    core::array::from_fn(|place| {
+        core::array::from_fn(|fate| {
+            RX_FATES[place][fate].load(core::sync::atomic::Ordering::Relaxed)
+        })
+    })
 }
 
 /// Frames spread over several RX buffers (too big for one), dropped.
@@ -965,8 +997,10 @@ impl Wifi {
         let rxd1 = le32(data, 4);
         let rxd2 = le32(data, 8);
         let rxd3 = le32(data, 12);
+        self.rx_place = (le32(data, 16) & 3) as usize;
         if rxd1 & ((1 << 27) | (1 << 25)) != 0 {
             SCAN_PROBE[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            self.count_fate(RxFate::Damaged);
             return;
         }
         // Decrypted by the hardware with the installed key: a cipher was
@@ -1051,6 +1085,14 @@ impl Wifi {
                     request.copy_from_slice(&body[26..33]);
                     self.addba = Some(request);
                 }
+                13 if from_bss
+                    && body[4..10] == self.mac
+                    && body.len() >= 28
+                    && body[24] == 3
+                    && body[25] == 2 =>
+                {
+                    self.delba = Some(((le16(body, 26) >> 12) & 0xf) as u8);
+                }
                 11 | 1 | 3 if from_bss && body[4..10] == self.mac => {
                     let len = (body.len() - 24).min(self.mgmt.len());
                     self.mgmt[..len].copy_from_slice(&body[24..24 + len]);
@@ -1096,6 +1138,15 @@ impl Wifi {
         }
     }
 
+    fn count_fate(&self, fate: RxFate) {
+        if let Some(count) = RX_FATES
+            .get(self.rx_place)
+            .and_then(|fates| fates.get(fate as usize))
+        {
+            count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     fn count_sequence(&mut self, control: u16, sequence: u32) {
         use core::sync::atomic::Ordering::Relaxed;
         RX_COUNTED.fetch_add(1, Relaxed);
@@ -1137,13 +1188,20 @@ impl Wifi {
             self.eapol_len = len;
             return;
         }
-        if self.link != Link::Connected || payload.len() + 14 > FRAME_MAX {
+        if self.link != Link::Connected {
+            self.count_fate(RxFate::NotReady);
+            return;
+        }
+        if payload.len() + 14 > FRAME_MAX {
+            self.count_fate(RxFate::TooLong);
             return;
         }
         // On a protected network a plain frame is someone else's forgery.
         if self.bss.security != Security::Open && !decrypted {
+            self.count_fate(RxFate::Plain);
             return;
         }
+        self.count_fate(RxFate::Kept);
         if self.queue_count == QUEUE {
             self.queue_head = (self.queue_head + 1) % QUEUE;
             self.queue_count -= 1;
@@ -1750,6 +1808,43 @@ impl Wifi {
         self.mcu_ok("station record", UNI_STA_REC, &request[..at])
     }
 
+    /// Tells the firmware about a block-ack session the access point opened
+    /// with us (we receive), as mt76 does: the WTBL entry, then the station
+    /// record. Without it the chip doesn't answer the bundles it receives.
+    fn rx_block_ack(&mut self, tid: u8, ssn: u16, window: u16, enable: bool) -> bool {
+        let tid = tid & 7;
+        let mut wtbl = [0u8; 48];
+        wtbl[1] = AP_WCID;
+        put16(&mut wtbl, 2, 1);
+        wtbl[4] = 1;
+        put16(&mut wtbl, 8, 13);
+        put16(&mut wtbl, 10, 40);
+        wtbl[12] = AP_WCID;
+        wtbl[13] = 2;
+        put16(&mut wtbl, 14, 1);
+        put16(&mut wtbl, 20, 8);
+        put16(&mut wtbl, 22, 28);
+        wtbl[24] = tid;
+        wtbl[25] = 2;
+        put16(&mut wtbl, 32, if enable { window } else { 0 });
+        wtbl[34..40].copy_from_slice(&self.bss.bssid);
+        wtbl[40] = tid;
+        wtbl[42] = 1;
+        let mut record = [0u8; 20];
+        record[1] = AP_WCID;
+        put16(&mut record, 2, 1);
+        record[4] = 1;
+        put16(&mut record, 8, 6);
+        put16(&mut record, 10, 12);
+        record[12] = tid;
+        record[13] = 2;
+        record[15] = u8::from(enable) << tid;
+        put16(&mut record, 16, ssn);
+        put16(&mut record, 18, window);
+        self.mcu_ok("block ack wtbl", UNI_STA_REC, &wtbl)
+            && self.mcu_ok("block ack record", UNI_STA_REC, &record)
+    }
+
     fn install_key(
         &mut self,
         wcid: u8,
@@ -1960,6 +2055,7 @@ impl Wifi {
         self.eapol_len = 0;
         self.supplicant = None;
         self.addba = None;
+        self.delba = None;
         self.rx_sequence = [u16::MAX; 8];
         self.qos = network.wmm;
         self.ht = network.wmm && network.ht_cap != 0;
@@ -2607,11 +2703,37 @@ pub fn poll() {
             note!("scan timed out with {} networks", wifi.network_count);
         }
         if let Some(request) = wifi.addba.take() {
-            let mut reply = [
-                3u8, 1, request[0], 37, 0, request[1], request[2], request[3], request[4],
+            // Accept the access point's block-ack session (aggregated frames)
+            // once the firmware knows it; decline if it doesn't. No A-MSDU
+            // inside: each bundle part must fit a receive buffer.
+            let params = u16::from_le_bytes([request[1], request[2]]);
+            let tid = ((params >> 2) & 0xf) as u8;
+            let asked = params >> 6;
+            let window = if asked == 0 { 64 } else { asked.min(64) };
+            let ssn = u16::from_le_bytes([request[5], request[6]]) >> 4;
+            let accepted =
+                wifi.link == Link::Connected && wifi.rx_block_ack(tid, ssn, window, true);
+            note!(
+                "block ack tid={} window={} ssn={} accepted={}",
+                tid,
+                window,
+                ssn,
+                accepted
+            );
+            let answer = ((params & 0x3e) | (window << 6)).to_le_bytes();
+            let status: u8 = if accepted { 0 } else { 37 };
+            let reply = [
+                3u8, 1, request[0], status, 0, answer[0], answer[1], request[3], request[4],
             ];
-            reply[5] &= !1;
             let _ = wifi.send_mgmt(13, &reply);
+        }
+        if let Some(tid) = wifi.delba.take() {
+            let ended = wifi.rx_block_ack(tid, 0, 0, false);
+            note!(
+                "block ack tid={} ended by the access point, firmware told={}",
+                tid,
+                ended
+            );
         }
         if wifi.link == Link::Connected && wifi.eapol_len != 0 {
             wifi.rekey();

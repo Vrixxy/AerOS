@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Search UI in Rust</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #f3f3f3; font: 12px system-ui; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; outline: none; }
+  nav { position: fixed; right: 18px; top: 16px; display: flex; gap: 6px; opacity: .55; }
+  nav:hover, nav:focus-within { opacity: 1; }
+  button { border: 1px solid #8886; border-radius: 99px; background: #fffd; color: #222; padding: 5px 11px; font: inherit; cursor: pointer; }
+</style>
+<canvas tabindex="0" aria-label="The Search browser's interface"></canvas>
+<nav><button id="fill">Fewer tabs</button><button id="dark">Dark</button><button id="slow">Slow motion</button></nav>
+<script type="module">
+const { instance: { exports: ui } } = await WebAssembly.instantiateStreaming(fetch("search_ui_demo.wasm"));
+const canvas = document.querySelector("canvas"), pen = canvas.getContext("2d");
+let awake = true, last = 0, owed = 0, plain = 0, dark = 0, slow = 1;
+const wake = () => { awake = true; };
+const size = () => {
+  const by = devicePixelRatio;
+  canvas.width = Math.max(1, Math.round(innerWidth * by));
+  canvas.height = Math.max(1, Math.round(innerHeight * by));
+  ui.resize(canvas.width, canvas.height, Math.round(Math.min(by, canvas.width / 1000, canvas.height / 700) * 1024));
+  wake();
+};
+const at = e => [Math.round(e.clientX * devicePixelRatio), Math.round(e.clientY * devicePixelRatio)];
+const send = what => e => { ui.pointer(what, ...at(e), e.button < 0 ? 0 : e.button); wake(); };
+canvas.onpointermove = send(0);
+canvas.onpointerdown = e => { canvas.setPointerCapture(e.pointerId); canvas.focus(); send(1)(e); if (e.button === 1) e.preventDefault(); };
+canvas.onpointerup = send(2);
+canvas.ondblclick = send(3);
+canvas.onpointerleave = send(4);
+canvas.oncontextmenu = e => e.preventDefault();
+canvas.addEventListener("wheel", e => {
+  e.preventDefault();
+  const by = devicePixelRatio * (e.deltaMode ? 30 : 1);
+  ui.scroll(...at(e), Math.round(e.deltaX * by), Math.round(e.deltaY * by));
+  wake();
+}, { passive: false });
+canvas.onkeydown = e => {
+  if (e.ctrlKey && e.key === "s") { e.preventDefault(); ui.fold(); wake(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const named = { Enter: 1, Tab: e.shiftKey ? 3 : 2, Escape: 4, Backspace: 5 }[e.key];
+  const code = named ?? ([...e.key].length === 1 ? e.key.codePointAt(0) : 0);
+  if (code) { e.preventDefault(); ui.key(code); wake(); }
+};
+addEventListener("resize", size);
+fill.onclick = () => { plain ^= 1; fill.textContent = plain ? "More tabs" : "Fewer tabs"; ui.start(plain, dark); wake(); };
+document.querySelector("#dark").onclick = e => { dark ^= 1; e.target.textContent = dark ? "Light" : "Dark"; ui.paint_dark(dark); wake(); };
+document.querySelector("#slow").onclick = e => { slow = slow === 1 ? 6 : 1; e.target.textContent = slow === 1 ? "Slow motion" : "Full speed"; };
+const frame = now => {
+  owed += Math.min(64, now - last) / slow;
+  last = now;
+  const ms = Math.floor(owed);
+  owed -= ms;
+  if (awake) {
+    awake = ui.tick(ms) === 1 || ms === 0;
+    const pixels = ui.paint();
+    pen.putImageData(new ImageData(new Uint8ClampedArray(ui.memory.buffer, pixels, canvas.width * canvas.height * 4), canvas.width), 0, 0);
+    canvas.style.cursor = ["default", "text", "ew-resize", "pointer"][ui.hand()];
+  }
+  requestAnimationFrame(frame);
+};
+size();
+requestAnimationFrame(frame);
+</script>
+</html>

@@ -8,6 +8,9 @@ use crate::sync::TicketLock;
 
 const HANDLES: usize = 64;
 const PER_PROGRAM: usize = 8;
+/// The Linux guest counts as one program, but it runs many.
+const GUEST: u64 = u64::MAX;
+const GUEST_SHARE: usize = 32;
 const EMFILE: i32 = 24;
 
 /// The program that opened each bridge handle.
@@ -25,7 +28,12 @@ fn claim(
         .iter()
         .filter(|owner| **owner == Some(program))
         .count();
-    if held >= PER_PROGRAM {
+    let share = if program == GUEST {
+        GUEST_SHARE
+    } else {
+        PER_PROGRAM
+    };
+    if held >= share {
         return -EMFILE;
     }
     let handle = open();
@@ -58,10 +66,25 @@ pub(super) fn open(minor: u32, program: u64) -> i32 {
     )
 }
 
+/// Opens DRM minor `minor` for the Linux guest.
+#[cfg(all(feature = "linux-drivers", feature = "linux-guest"))]
+pub fn guest_open(minor: u32) -> i32 {
+    open(minor, GUEST)
+}
+
+/// Whether the Linux guest opened this handle.
+#[cfg(all(feature = "linux-drivers", feature = "linux-guest"))]
+pub fn guest_owns(handle: i32) -> bool {
+    usize::try_from(handle)
+        .ok()
+        .and_then(|index| OWNERS.lock().get(index).copied())
+        == Some(Some(GUEST))
+}
+
 /// Closes a handle. Its place is freed first, so a handle the module hands
 /// out again is never cleared under its new owner.
 #[cfg(feature = "linux-drivers")]
-pub(super) fn close(handle: i32) {
+pub fn close(handle: i32) {
     {
         let mut owners = OWNERS.lock();
         if let Some(owner) = usize::try_from(handle)

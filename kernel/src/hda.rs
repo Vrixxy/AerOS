@@ -92,7 +92,7 @@ impl HdaState {
         playing: false,
         stream_on: false,
         quiet: 0,
-        volume: 60,
+        volume: crate::audio::level(60),
         player: Player::new(0),
         fills: 0,
     };
@@ -112,11 +112,20 @@ impl HdaState {
             .flatten()
         {
             let _ = self.verb(node, 0x705, 0);
-            // Output amp, both channels, unmuted, gain 0x2f.
-            let _ = self.verb16(node, 0x3, 0xb02f);
-            // Input amp too (mixers/selectors), index 0 and 1.
-            let _ = self.verb16(node, 0x3, 0x7020);
-            let _ = self.verb16(node, 0x3, 0x7121);
+            // Bits 1 and 2: the widget has an input, an output amplifier. One it
+            // hasn't must not be written: some codecs then set the other.
+            let widget = self.parameter(node, 0x09);
+            if widget & (1 << 1) != 0 {
+                // Index 0 and 1 (mixers/selectors).
+                let full = full_step(self.amp_caps(node, INPUT_AMP));
+                let _ = self.verb16(node, 0x3, 0x7000 | full);
+                let _ = self.verb16(node, 0x3, 0x7100 | full);
+            }
+            if widget & (1 << 2) != 0 {
+                // Both channels, unmuted, at the codec's own full level.
+                let full = full_step(self.amp_caps(node, OUTPUT_AMP));
+                let _ = self.verb16(node, 0x3, 0xb000 | full);
+            }
         }
         if let Some(mid) = middle {
             // Select the converter as the mixer's input when it is a selector.
@@ -137,6 +146,51 @@ impl HdaState {
         let _ = self.verb(dac_node, 0x706, 1 << 4); // stream tag 1, channel 0
         let _ = self.verb16(dac_node, 0x2, 0x0011); // 48 kHz, 16-bit, stereo
     }
+
+    /// What a widget's amplifier can do: its own answer when it has one, else
+    /// its function group's.
+    fn amp_caps(&mut self, node: u32, amp: u32) -> u32 {
+        let own = self.parameter(node, 0x09) & (1 << 3) != 0;
+        let from = if own {
+            node
+        } else {
+            (self.parameter(0, 0x04) >> 16) & 0xff
+        };
+        self.parameter(from, amp)
+    }
+
+    /// Whether every output amplifier on the path stands at its full level.
+    fn at_full_level(&mut self) -> bool {
+        let mut all = true;
+        for node in [self.pin_node, self.middle_node, self.dac_node] {
+            // Bit 2: the widget has an output amplifier.
+            if node == 0 || self.parameter(node, 0x09) & (1 << 2) == 0 {
+                continue;
+            }
+            let caps = self.amp_caps(node, OUTPUT_AMP);
+            let full = full_step(caps);
+            for side in [0x2000, 0] {
+                // Bit 7 of the answer: muted.
+                let set = self.verb16(node, 0xb, 0x8000 | side).unwrap_or(0x80) & 0xff;
+                all &= set == full;
+                crate::serial::format(format_args!(
+                    "AEROS_HDA_AMP node={node} left={} caps={caps:08x} full={full} set={set}\n",
+                    side != 0
+                ));
+            }
+        }
+        all
+    }
+}
+
+const INPUT_AMP: u32 = 0x0d;
+const OUTPUT_AMP: u32 = 0x12;
+
+/// The amplifier step that leaves the sound as it is (0 dB), from its
+/// capabilities: the step's number is in bits 6:0, the last step in 14:8.
+const fn full_step(caps: u32) -> u32 {
+    let (zero_db, last) = (caps & 0x7f, (caps >> 8) & 0x7f);
+    if zero_db < last { zero_db } else { last }
 }
 
 /// # Safety
@@ -469,8 +523,9 @@ pub fn resume() {
     state.start_stream();
 }
 
-pub fn set_volume(percent: u8) {
-    HDA.lock().volume = percent.min(100) as i32;
+/// Software volume out of `audio::FULL`.
+pub fn set_level(level: i32) {
+    HDA.lock().volume = level;
 }
 
 /// Brings the controller and codec back after a sleep that cost them their
@@ -762,6 +817,10 @@ pub fn initialize(pci: &PciInventory, frames: &mut FrameAllocator) -> HdaReport 
     state.dac_node = dac_node;
     state.middle_node = middle.unwrap_or(0);
     state.route();
+    let full = state.at_full_level();
+    crate::serial::format(format_args!(
+        "AEROS_HDA_LEVEL full={full} verified={full}\n"
+    ));
 
     // First output stream descriptor follows the input ones.
     // SAFETY: a register of this controller's mapped BAR, at an HD Audio-defined offset.

@@ -3,13 +3,21 @@
 //! ones that can be added, and the state of an install in progress. The
 //! drawing and input live in `desktop.rs`.
 
+use core::fmt::Write;
+
 use crate::svm::{self, LINUX_MAX_APPS, LinuxApp};
 
-/// One installable application (a Flathub listing).
+/// One installable application.
 pub struct CatalogEntry {
     pub name: &'static str,
-    /// Flathub application ID.
-    pub flatpak: &'static str,
+    /// Its ID on Flathub, where tools\build-store-icons.ps1 gets the icon.
+    #[allow(dead_code)]
+    pub id: &'static str,
+    /// What `aeros-install` is given: Debian packages, or `vendor:` and a name
+    /// for an app from its maker's site.
+    pub source: &'static str,
+    /// Its .desktop file once installed, without the ending.
+    pub desktop: &'static str,
     pub category: &'static str,
     pub blurb: &'static str,
     pub long: &'static str,
@@ -17,6 +25,24 @@ pub struct CatalogEntry {
     pub size: &'static str,
     pub age: &'static str,
     pub verified: bool,
+}
+
+impl CatalogEntry {
+    /// Whether the guest starts `app` from this entry's .desktop file.
+    fn starts_as(&self, app: &LinuxApp) -> bool {
+        app.exec_str()
+            .strip_prefix("aeros-run ")
+            .and_then(|file| file.strip_suffix(".desktop"))
+            .is_some_and(|stem| stem == self.desktop)
+    }
+
+    pub fn origin(&self) -> &'static str {
+        if self.source.starts_with("vendor:") {
+            "Its maker's website"
+        } else {
+            "Debian"
+        }
+    }
 }
 
 /// 64x64 straight-alpha RGBA icons from Flathub, one per catalog entry in
@@ -29,7 +55,15 @@ pub const ICON_SIZE: usize = 64;
 pub fn icon_for_name(name: &str) -> Option<&'static [u8]> {
     let index = CATALOG
         .iter()
-        .position(|entry| entry.name.eq_ignore_ascii_case(name))?;
+        .position(|entry| entry.name.eq_ignore_ascii_case(name))
+        .or_else(|| {
+            // An installed app can go by another name than in the catalogue.
+            let store = get();
+            let app = store.apps[..store.count]
+                .iter()
+                .find(|app| app.name_str() == name)?;
+            CATALOG.iter().position(|entry| entry.starts_as(app))
+        })?;
     let bytes = ICON_SIZE * ICON_SIZE * 4;
     let icon = ICONS.get(index * bytes..(index + 1) * bytes)?;
     icon.chunks_exact(4)
@@ -37,11 +71,14 @@ pub fn icon_for_name(name: &str) -> Option<&'static [u8]> {
         .then_some(icon)
 }
 
-/// Apps from Flathub (installed with flatpak inside the Linux guest).
-pub const CATALOG: [CatalogEntry; 33] = [
+/// What the Store offers. Most come from Debian, whose packages share their
+/// parts; as Flatpaks, not even the smallest fitted on Linux's disk.
+pub const CATALOG: [CatalogEntry; 39] = [
     CatalogEntry {
         name: "Firefox",
-        flatpak: "org.mozilla.firefox",
+        id: "org.mozilla.firefox",
+        source: "firefox-esr",
+        desktop: "firefox-esr",
         category: "Web",
         blurb: "Fast, private web browser",
         long: "Firefox is a fast, independent browser from Mozilla with tracking protection, tabs, sync and thousands of extensions.",
@@ -50,168 +87,34 @@ pub const CATALOG: [CatalogEntry; 33] = [
         verified: true,
     },
     CatalogEntry {
+        name: "Google Chrome",
+        id: "com.google.Chrome",
+        source: "vendor:chrome",
+        desktop: "google-chrome",
+        category: "Web",
+        blurb: "Google's web browser",
+        long: "Chrome is Google's browser, with your bookmarks, passwords and extensions from your other devices once you sign in.",
+        size: "145 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
         name: "VLC",
-        flatpak: "org.videolan.VLC",
+        id: "org.videolan.VLC",
+        source: "vlc",
+        desktop: "vlc",
         category: "Media",
         blurb: "Plays almost any video",
         long: "VLC plays nearly every audio and video format, discs and network streams, with no extra codecs to hunt down.",
-        size: "46 MB",
+        size: "49 MB",
         age: "4+",
         verified: true,
-    },
-    CatalogEntry {
-        name: "GIMP",
-        flatpak: "org.gimp.GIMP",
-        category: "Graphics",
-        blurb: "Image editor and painter",
-        long: "GIMP is a full-featured image editor: photo retouching, layers, masks, filters, and painting tools.",
-        size: "105 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Inkscape",
-        flatpak: "org.inkscape.Inkscape",
-        category: "Graphics",
-        blurb: "Vector drawing",
-        long: "Inkscape draws scalable vector graphics: logos, icons, diagrams and illustrations that stay sharp at any size.",
-        size: "92 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "LibreOffice",
-        flatpak: "org.libreoffice.LibreOffice",
-        category: "Office",
-        blurb: "Documents and sheets",
-        long: "A complete office suite with a word processor, spreadsheets, presentations, drawings and databases.",
-        size: "340 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Thunderbird",
-        flatpak: "org.mozilla.Thunderbird",
-        category: "Office",
-        blurb: "Email and calendar",
-        long: "Thunderbird handles several mail accounts, a calendar and contacts, with filtering and strong privacy defaults.",
-        size: "78 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Audacity",
-        flatpak: "org.audacityteam.Audacity",
-        category: "Media",
-        blurb: "Record and edit audio",
-        long: "Audacity records audio and edits multi-track sound: cut, mix, add effects and export in many formats.",
-        size: "41 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Kdenlive",
-        flatpak: "org.kde.kdenlive",
-        category: "Media",
-        blurb: "Video editor",
-        long: "A multi-track video editor with titles, transitions, effects, proxy clips and a wide range of export formats.",
-        size: "130 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Text Editor",
-        flatpak: "org.gnome.TextEditor",
-        category: "Utilities",
-        blurb: "Simple text editor",
-        long: "A small, quick editor for notes and plain text files, with tabs, search and automatic recovery of unsaved work.",
-        size: "3.2 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Calculator",
-        flatpak: "org.gnome.Calculator",
-        category: "Utilities",
-        blurb: "Everyday calculator",
-        long: "Do sums, scientific and programming calculations, and unit and currency conversions, with a scrolling history.",
-        size: "4.1 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Documents",
-        flatpak: "org.gnome.Evince",
-        category: "Utilities",
-        blurb: "PDF and document viewer",
-        long: "Reads PDF, PostScript, and comic-book files with search, thumbnails, bookmarks and annotations.",
-        size: "6 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Loupe",
-        flatpak: "org.gnome.Loupe",
-        category: "Graphics",
-        blurb: "Image viewer",
-        long: "A fast, simple image viewer with smooth zoom and gestures that opens JPEG, PNG, WebP, SVG and more.",
-        size: "5 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Clocks",
-        flatpak: "org.gnome.clocks",
-        category: "Utilities",
-        blurb: "World clocks and timers",
-        long: "Shows the time around the world and sets alarms, a stopwatch and timers.",
-        size: "3 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Characters",
-        flatpak: "org.gnome.Characters",
-        category: "Utilities",
-        blurb: "Find and copy symbols",
-        long: "Browse emoji and every Unicode symbol by category or search, then copy them into any app.",
-        size: "2 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "KeePassXC",
-        flatpak: "org.keepassxc.KeePassXC",
-        category: "Utilities",
-        blurb: "Offline password manager",
-        long: "Stores passwords in an encrypted local database, with a generator, autotype and browser integration.",
-        size: "18 MB",
-        age: "4+",
-        verified: true,
-    },
-    CatalogEntry {
-        name: "Telegram",
-        flatpak: "org.telegram.desktop",
-        category: "Social",
-        blurb: "Fast, secure messaging",
-        long: "Telegram sends messages, photos and files quickly, with group chats, channels, and cloud sync across devices.",
-        size: "62 MB",
-        age: "12+",
-        verified: false,
-    },
-    CatalogEntry {
-        name: "Discord",
-        flatpak: "com.discordapp.Discord",
-        category: "Social",
-        blurb: "Chat, voice and video",
-        long: "Discord is voice, video and text chat for communities and friends, organised into servers and channels.",
-        size: "105 MB",
-        age: "13+",
-        verified: false,
     },
     CatalogEntry {
         name: "Spotify",
-        flatpak: "com.spotify.Client",
+        id: "com.spotify.Client",
+        source: "vendor:spotify",
+        desktop: "spotify",
         category: "Media",
         blurb: "Music streaming",
         long: "Stream millions of songs and podcasts, build playlists and follow artists. Needs an account.",
@@ -220,8 +123,94 @@ pub const CATALOG: [CatalogEntry; 33] = [
         verified: false,
     },
     CatalogEntry {
+        name: "Discord",
+        id: "com.discordapp.Discord",
+        source: "vendor:discord",
+        desktop: "discord",
+        category: "Social",
+        blurb: "Chat, voice and video",
+        long: "Discord is voice, video and text chat for communities and friends, organised into servers and channels.",
+        size: "105 MB",
+        age: "13+",
+        verified: false,
+    },
+    CatalogEntry {
+        name: "GIMP",
+        id: "org.gimp.GIMP",
+        source: "gimp",
+        desktop: "gimp",
+        category: "Graphics",
+        blurb: "Image editor and painter",
+        long: "GIMP is a full-featured image editor: photo retouching, layers, masks, filters, and painting tools.",
+        size: "48 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "LibreOffice",
+        id: "org.libreoffice.LibreOffice",
+        source: "libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-gtk3",
+        desktop: "libreoffice-writer",
+        category: "Office",
+        blurb: "Documents and sheets",
+        long: "A complete office suite with a word processor, spreadsheets, presentations, drawings and databases.",
+        size: "150 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "VS Code",
+        id: "com.visualstudio.code",
+        source: "vendor:vscode",
+        desktop: "code",
+        category: "Development",
+        blurb: "Code editor",
+        long: "Visual Studio Code edits code in nearly any language, with extensions, a built-in terminal, Git and debugging.",
+        size: "110 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Telegram",
+        id: "org.telegram.desktop",
+        source: "vendor:telegram",
+        desktop: "org.telegram.desktop",
+        category: "Social",
+        blurb: "Fast, secure messaging",
+        long: "Telegram sends messages, photos and files quickly, with group chats, channels, and cloud sync across devices.",
+        size: "62 MB",
+        age: "12+",
+        verified: false,
+    },
+    CatalogEntry {
+        name: "Thunderbird",
+        id: "org.mozilla.Thunderbird",
+        source: "thunderbird",
+        desktop: "thunderbird",
+        category: "Office",
+        blurb: "Email and calendar",
+        long: "Thunderbird handles several mail accounts, a calendar and contacts, with filtering and strong privacy defaults.",
+        size: "73 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Chromium",
+        id: "org.chromium.Chromium",
+        source: "chromium",
+        desktop: "chromium",
+        category: "Web",
+        blurb: "The open browser behind Chrome",
+        long: "Chromium is the open-source browser Chrome is made from: the same pages and extensions, without a Google account.",
+        size: "131 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
         name: "Obsidian",
-        flatpak: "md.obsidian.Obsidian",
+        id: "md.obsidian.Obsidian",
+        source: "vendor:obsidian",
+        desktop: "obsidian",
         category: "Office",
         blurb: "Linked notes",
         long: "Obsidian keeps notes as local Markdown files and links them into a graph of ideas you can search and explore.",
@@ -230,151 +219,357 @@ pub const CATALOG: [CatalogEntry; 33] = [
         verified: false,
     },
     CatalogEntry {
+        name: "Calculator",
+        id: "org.gnome.Calculator",
+        source: "gnome-calculator",
+        desktop: "org.gnome.Calculator",
+        category: "Utilities",
+        blurb: "Everyday calculator",
+        long: "Do sums, scientific and programming calculations, and unit and currency conversions, with a scrolling history.",
+        size: "10 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Text Editor",
+        id: "org.gnome.TextEditor",
+        source: "gnome-text-editor",
+        desktop: "org.gnome.TextEditor",
+        category: "Utilities",
+        blurb: "Simple text editor",
+        long: "A small, quick editor for notes and plain text files, with tabs, search and automatic recovery of unsaved work.",
+        size: "9 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Documents",
+        id: "org.gnome.Evince",
+        source: "evince",
+        desktop: "org.gnome.Evince",
+        category: "Utilities",
+        blurb: "PDF and document viewer",
+        long: "Reads PDF, PostScript, and comic-book files with search, thumbnails, bookmarks and annotations.",
+        size: "18 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Solitaire",
+        id: "org.gnome.Aisleriot",
+        source: "aisleriot",
+        desktop: "sol",
+        category: "Games",
+        blurb: "Over eighty card games",
+        long: "Klondike, Spider, FreeCell and more than eighty other patience games, with hints and statistics.",
+        size: "10 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Inkscape",
+        id: "org.inkscape.Inkscape",
+        source: "inkscape",
+        desktop: "org.inkscape.Inkscape",
+        category: "Graphics",
+        blurb: "Vector drawing",
+        long: "Inkscape draws scalable vector graphics: logos, icons, diagrams and illustrations that stay sharp at any size.",
+        size: "39 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Audacity",
+        id: "org.audacityteam.Audacity",
+        source: "audacity",
+        desktop: "audacity",
+        category: "Media",
+        blurb: "Record and edit audio",
+        long: "Audacity records audio and edits multi-track sound: cut, mix, add effects and export in many formats.",
+        size: "22 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Kdenlive",
+        id: "org.kde.kdenlive",
+        source: "kdenlive",
+        desktop: "org.kde.kdenlive",
+        category: "Media",
+        blurb: "Video editor",
+        long: "A multi-track video editor with titles, transitions, effects, proxy clips and a wide range of export formats.",
+        size: "254 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
         name: "Blender",
-        flatpak: "org.blender.Blender",
+        id: "org.blender.Blender",
+        source: "blender",
+        desktop: "blender",
         category: "Graphics",
         blurb: "3D modelling and animation",
         long: "Blender is a complete 3D suite: modelling, sculpting, animation, simulation, rendering and video editing.",
-        size: "250 MB",
+        size: "179 MB",
         age: "4+",
         verified: true,
     },
     CatalogEntry {
         name: "OBS Studio",
-        flatpak: "com.obsproject.Studio",
+        id: "com.obsproject.Studio",
+        source: "obs-studio",
+        desktop: "com.obsproject.Studio",
         category: "Media",
         blurb: "Record and stream",
         long: "OBS Studio records the screen and camera and streams live, with scenes, sources and audio mixing.",
-        size: "36 MB",
+        size: "71 MB",
         age: "4+",
         verified: true,
     },
     CatalogEntry {
         name: "Krita",
-        flatpak: "org.kde.krita",
+        id: "org.kde.krita",
+        source: "krita",
+        desktop: "org.kde.krita",
         category: "Graphics",
         blurb: "Digital painting",
         long: "Krita is a painting program for illustrators and concept artists, with brush engines and layers.",
-        size: "190 MB",
+        size: "208 MB",
         age: "4+",
         verified: true,
     },
     CatalogEntry {
-        name: "Steam",
-        flatpak: "com.valvesoftware.Steam",
-        category: "Games",
-        blurb: "Game store and library",
-        long: "Buy, install and play thousands of games, with a friends list and cloud saves. Downloads games separately.",
-        size: "4 MB",
+        name: "Loupe",
+        id: "org.gnome.Loupe",
+        source: "loupe",
+        desktop: "org.gnome.Loupe",
+        category: "Graphics",
+        blurb: "Image viewer",
+        long: "A fast, simple image viewer with smooth zoom and gestures that opens JPEG, PNG, WebP, SVG and more.",
+        size: "15 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Rhythmbox",
+        id: "org.gnome.Rhythmbox3",
+        source: "rhythmbox",
+        desktop: "org.gnome.Rhythmbox3",
+        category: "Media",
+        blurb: "Music player",
+        long: "Rhythmbox keeps your music in one library with playlists and ratings, and plays podcasts and internet radio.",
+        size: "18 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Clocks",
+        id: "org.gnome.clocks",
+        source: "gnome-clocks",
+        desktop: "org.gnome.clocks",
+        category: "Utilities",
+        blurb: "World clocks and timers",
+        long: "Shows the time around the world and sets alarms, a stopwatch and timers.",
+        size: "12 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Characters",
+        id: "org.gnome.Characters",
+        source: "gnome-characters",
+        desktop: "org.gnome.Characters",
+        category: "Utilities",
+        blurb: "Find and copy symbols",
+        long: "Browse emoji and every Unicode symbol by category or search, then copy them into any app.",
+        size: "22 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "KeePassXC",
+        id: "org.keepassxc.KeePassXC",
+        source: "keepassxc",
+        desktop: "org.keepassxc.KeePassXC",
+        category: "Utilities",
+        blurb: "Offline password manager",
+        long: "Stores passwords in an encrypted local database, with a generator, autotype and browser integration.",
+        size: "21 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "qBittorrent",
+        id: "org.qbittorrent.qBittorrent",
+        source: "qbittorrent",
+        desktop: "org.qbittorrent.qBittorrent",
+        category: "Utilities",
+        blurb: "Download torrents",
+        long: "A tidy torrent app without adverts: search, pick single files, set speed limits and follow feeds.",
+        size: "20 MB",
         age: "12+",
         verified: true,
     },
     CatalogEntry {
-        name: "Mousepad",
-        flatpak: "org.xfce.mousepad",
-        category: "Utilities",
-        blurb: "Lightweight text editor",
-        long: "A fast, simple editor with tabs, syntax highlighting, search and replace, and session restore.",
-        size: "4.5 MB",
-        age: "4+",
-        verified: false,
-    },
-    CatalogEntry {
-        name: "Bottles",
-        flatpak: "com.usebottles.bottles",
-        category: "Utilities",
-        blurb: "Run Windows programs",
-        long: "Bottles runs Windows programs and games through Wine, each in its own tidy bottle with the right settings.",
-        size: "310 MB",
+        name: "HandBrake",
+        id: "fr.handbrake.ghb",
+        source: "handbrake",
+        desktop: "fr.handbrake.ghb",
+        category: "Media",
+        blurb: "Convert videos",
+        long: "Convert video to nearly any format with ready-made presets for phones, the web and more.",
+        size: "49 MB",
         age: "4+",
         verified: false,
     },
     CatalogEntry {
         name: "File Roller",
-        flatpak: "org.gnome.FileRoller",
+        id: "org.gnome.FileRoller",
+        source: "file-roller",
+        desktop: "org.gnome.FileRoller",
         category: "Utilities",
         blurb: "Zip, unzip and open archives",
         long: "Create and open zip, 7z, tar and rar archives; browse them like folders and pull out just what you need.",
-        size: "6 MB",
+        size: "11 MB",
         age: "4+",
         verified: false,
+    },
+    CatalogEntry {
+        name: "Sudoku",
+        id: "org.gnome.Sudoku",
+        source: "gnome-sudoku",
+        desktop: "org.gnome.Sudoku",
+        category: "Games",
+        blurb: "Number puzzles",
+        long: "New sudoku puzzles at four levels, with notes, highlighting and printing.",
+        size: "8 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Mines",
+        id: "org.gnome.Mines",
+        source: "gnome-mines",
+        desktop: "org.gnome.Mines",
+        category: "Games",
+        blurb: "Clear the minefield",
+        long: "The classic: use the numbers to find every mine without stepping on one. Small, medium, large or your own size.",
+        size: "8 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Chess",
+        id: "org.gnome.Chess",
+        source: "gnome-chess",
+        desktop: "org.gnome.Chess",
+        category: "Games",
+        blurb: "Play chess",
+        long: "Play chess against a friend or the computer, go back through your moves and save games to look at later.",
+        size: "9 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "2048",
+        id: "org.gnome.TwentyFortyEight",
+        source: "gnome-2048",
+        desktop: "org.gnome.TwentyFortyEight",
+        category: "Games",
+        blurb: "Slide and join the tiles",
+        long: "Slide the tiles, join equal numbers and try to reach 2048. Simple to learn and hard to put down.",
+        size: "1 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "SuperTux",
+        id: "org.supertuxproject.SuperTux",
+        source: "supertux",
+        desktop: "supertux2",
+        category: "Games",
+        blurb: "Jump and run with a penguin",
+        long: "A jump-and-run in the style of the old classics, with many worlds, secrets and a level editor.",
+        size: "183 MB",
+        age: "4+",
+        verified: true,
+    },
+    CatalogEntry {
+        name: "Mousepad",
+        id: "org.xfce.mousepad",
+        source: "mousepad",
+        desktop: "org.xfce.mousepad",
+        category: "Utilities",
+        blurb: "Lightweight text editor",
+        long: "A fast, simple editor with tabs, syntax highlighting, search and replace, and session restore.",
+        size: "1 MB",
+        age: "4+",
+        verified: false,
+    },
+    CatalogEntry {
+        name: "Geany",
+        id: "org.geany.Geany",
+        source: "geany",
+        desktop: "geany",
+        category: "Development",
+        blurb: "Small, quick code editor",
+        long: "Geany is a light editor for code: it starts at once, colours over fifty languages and builds and runs your program.",
+        size: "5 MB",
+        age: "4+",
+        verified: true,
     },
     CatalogEntry {
         name: "gitg",
-        flatpak: "org.gnome.gitg",
+        id: "org.gnome.gitg",
+        source: "gitg",
+        desktop: "org.gnome.gitg",
         category: "Development",
         blurb: "See and manage Git projects",
         long: "A friendly Git client: browse history, stage changes, commit and push without the command line.",
-        size: "24 MB",
-        age: "4+",
-        verified: false,
-    },
-    CatalogEntry {
-        name: "Frog",
-        flatpak: "com.github.tenderowl.frog",
-        category: "Utilities",
-        blurb: "Copy text out of any picture",
-        long: "Frog reads the text in screenshots, photos and scans (offline text recognition) so you can copy it.",
-        size: "70 MB",
+        size: "29 MB",
         age: "4+",
         verified: false,
     },
     CatalogEntry {
         name: "Decoder",
-        flatpak: "com.belmoussaoui.Decoder",
+        id: "com.belmoussaoui.Decoder",
+        source: "gnome-decoder",
+        desktop: "com.belmoussaoui.Decoder",
         category: "Utilities",
         blurb: "Make and scan QR codes",
         long: "Turn text and links into QR codes, or scan one from the screen or a picture.",
-        size: "8 MB",
-        age: "4+",
-        verified: false,
-    },
-    CatalogEntry {
-        name: "Switcheroo",
-        flatpak: "io.gitlab.adhami3310.Converter",
-        category: "Graphics",
-        blurb: "Convert and resize pictures",
-        long: "Convert images between PNG, JPEG, WebP, HEIF and more, resize them, and handle many at once.",
-        size: "40 MB",
-        age: "4+",
-        verified: false,
-    },
-    CatalogEntry {
-        name: "HandBrake",
-        flatpak: "fr.handbrake.ghb",
-        category: "Media",
-        blurb: "Convert videos",
-        long: "Convert video to nearly any format with ready-made presets for phones, the web and more.",
-        size: "45 MB",
-        age: "4+",
-        verified: false,
-    },
-    CatalogEntry {
-        name: "Live Captions",
-        flatpak: "net.sapples.LiveCaptions",
-        category: "Media",
-        blurb: "Captions for any sound, offline",
-        long: "Shows live captions for whatever is playing, recognised on your own computer without sending audio anywhere.",
-        size: "120 MB",
-        age: "4+",
-        verified: false,
-    },
-    CatalogEntry {
-        name: "Alpaca",
-        flatpak: "com.jeffser.Alpaca",
-        category: "Productivity",
-        blurb: "A private AI assistant",
-        long: "Chat with AI models that run on your own computer: nothing you type leaves the machine.",
-        size: "95 MB",
+        size: "61 MB",
         age: "4+",
         verified: false,
     },
 ];
 
+/// The sidebar's lists. The first four come from the catalogue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StoreTab {
+    Trending,
+    Popular,
+    New,
+    Updated,
     Installed,
-    Discover,
+}
+
+impl StoreTab {
+    pub const SIDEBAR: [StoreTab; 4] = [Self::Trending, Self::Popular, Self::New, Self::Updated];
+
+    pub fn catalog(self) -> bool {
+        self != Self::Installed
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Trending => "Trending",
+            Self::Popular => "Popular",
+            Self::New => "New",
+            Self::Updated => "Updated",
+            Self::Installed => "Installed apps",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -404,7 +599,28 @@ pub struct Store {
     pub scroll: usize,
     /// The last boot's list has been looked for.
     cache_read: bool,
+    /// What Linux last said about downloaded apps and installs.
+    offer: svm::LinuxOffer,
+    offer_seen: u32,
+    /// The offer dealt with last, and how many in a row were turned down.
+    offer_done: u32,
+    pub refused: u32,
+    /// The "Install via Packet Manager" box: open, and what is typed in it.
+    pub command_open: bool,
+    command: [u8; COMMAND_MAX],
+    command_len: usize,
 }
+
+/// Longest command the package-manager box takes (it has to fit, quoted,
+/// in the 128-byte message to the guest).
+pub const COMMAND_MAX: usize = 80;
+
+/// Who its notifications are from.
+pub const NAME: &str = "App Store";
+
+/// Offers turned down in a row until Linux is no longer listened to: a
+/// program there could otherwise keep the user from getting past the prompt.
+const MOST_REFUSED: u32 = 5;
 
 /// The guest's application list as last published, so Linux apps stay in
 /// the grid and the Store while Linux starts (a launch then waits for it).
@@ -456,7 +672,7 @@ pub fn decode_cache(bytes: &[u8], out: &mut [LinuxApp; LINUX_MAX_APPS]) -> Optio
 }
 
 pub const QUERY_MAX: usize = 24;
-pub const GRID_COLUMNS: usize = 3;
+pub const GRID_COLUMNS: usize = 2;
 pub const GRID_ROWS: usize = 4;
 
 struct Global(core::cell::UnsafeCell<Store>);
@@ -479,7 +695,7 @@ impl Store {
             apps: [LinuxApp::EMPTY; LINUX_MAX_APPS],
             count: 0,
             install: InstallState::Idle,
-            tab: StoreTab::Discover,
+            tab: StoreTab::Trending,
             selected: 0,
             installing: None,
             started_ns: 0,
@@ -489,6 +705,13 @@ impl Store {
             detail: None,
             scroll: 0,
             cache_read: false,
+            offer: svm::LinuxOffer::EMPTY,
+            offer_seen: 0,
+            offer_done: 0,
+            refused: 0,
+            command_open: false,
+            command: [0; COMMAND_MAX],
+            command_len: 0,
         }
     }
 
@@ -564,35 +787,78 @@ impl Store {
         if query.is_empty() {
             return true;
         }
+        if !self.tab.catalog() {
+            return contains_ignore_case(self.apps[index].name_str(), query);
+        }
+        let entry = &CATALOG[index];
+        contains_ignore_case(entry.name, query)
+            || contains_ignore_case(entry.blurb, query)
+            || contains_ignore_case(entry.category, query)
+    }
+
+    /// Whether catalogue entry `index` belongs in the current list: Popular
+    /// is the verified apps, Updated the ones installed (Get there updates).
+    fn in_tab(&self, index: usize) -> bool {
         match self.tab {
-            StoreTab::Installed => contains_ignore_case(self.apps[index].name_str(), query),
-            StoreTab::Discover => {
-                let entry = &CATALOG[index];
-                contains_ignore_case(entry.name, query)
-                    || contains_ignore_case(entry.blurb, query)
-                    || contains_ignore_case(entry.category, query)
-            }
+            StoreTab::Popular => CATALOG[index].verified,
+            StoreTab::Updated => self.installed_index(&CATALOG[index]).is_some(),
+            _ => true,
         }
     }
 
-    /// Source indexes shown in the grid (after the search filter).
-    pub fn shown(&self) -> usize {
-        let total = match self.tab {
-            StoreTab::Installed => self.count,
-            StoreTab::Discover => CATALOG.len(),
-        };
-        (0..total).filter(|&index| self.matches(index)).count()
-    }
-
-    /// Source index of the `position`-th grid item.
-    pub fn shown_index(&self, position: usize) -> Option<usize> {
-        let total = match self.tab {
-            StoreTab::Installed => self.count,
-            StoreTab::Discover => CATALOG.len(),
+    fn listed_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        let total = if self.tab.catalog() {
+            CATALOG.len()
+        } else {
+            self.count
         };
         (0..total)
-            .filter(|&index| self.matches(index))
-            .nth(position)
+            // New: the catalogue's latest additions first.
+            .map(move |at| {
+                if self.tab == StoreTab::New {
+                    total - 1 - at
+                } else {
+                    at
+                }
+            })
+            .filter(move |&index| {
+                (!self.tab.catalog() || self.in_tab(index)) && self.matches(index)
+            })
+    }
+
+    pub fn shown(&self) -> usize {
+        self.listed_indices().count()
+    }
+
+    pub fn shown_index(&self, position: usize) -> Option<usize> {
+        self.listed_indices().nth(position)
+    }
+
+    pub fn command(&self) -> &str {
+        core::str::from_utf8(&self.command[..self.command_len]).unwrap_or("")
+    }
+
+    /// Opens or closes the package-manager box (closing forgets the text).
+    pub fn set_command_open(&mut self, open: bool) {
+        self.command_open = open;
+        self.command_len = 0;
+    }
+
+    pub fn push_command(&mut self, byte: u8) -> bool {
+        if self.command_len < COMMAND_MAX && (0x20..0x7f).contains(&byte) {
+            self.command[self.command_len] = byte;
+            self.command_len += 1;
+            return true;
+        }
+        false
+    }
+
+    pub fn pop_command(&mut self) -> bool {
+        if self.command_len == 0 {
+            return false;
+        }
+        self.command_len -= 1;
+        true
     }
 
     pub fn scroll_rows(&mut self, delta: i32) {
@@ -613,9 +879,8 @@ impl Store {
     /// The installed guest app that is this catalogue entry, if any.
     pub fn installed_index(&self, entry: &CatalogEntry) -> Option<usize> {
         (0..self.count).find(|&index| {
-            let name = self.apps[index].name_str();
-            contains_ignore_case(name, entry.name)
-                || self.apps[index].exec_str().contains(entry.flatpak)
+            let app = &self.apps[index];
+            entry.starts_as(app) || app.name_str().eq_ignore_ascii_case(entry.name)
         })
     }
 
@@ -651,16 +916,53 @@ impl Store {
             if state != 1 && count > 0 {
                 self.write_cache();
             }
-            self.install = match state {
-                1 => InstallState::Installing,
-                2 => InstallState::Done,
-                3 => InstallState::Failed,
-                _ => InstallState::Idle,
-            };
-            if self.install != InstallState::Installing {
-                self.installing = None;
-            }
         }
+    }
+
+    /// What to say at the end of an install, once.
+    pub fn take_ended(&mut self) -> Option<svm::LinuxOffer> {
+        let before = self.offer.ended;
+        self.offer = svm::linux_offer(&mut self.offer_seen)?;
+        if self.offer.ended == before || self.offer.ended == 0 {
+            return None;
+        }
+        self.install = if self.offer.good {
+            InstallState::Done
+        } else {
+            InstallState::Failed
+        };
+        self.installing = None;
+        Some(self.offer)
+    }
+
+    /// An app that was just downloaded, once.
+    pub fn take_offer(&mut self) -> Option<svm::LinuxOffer> {
+        if self.offer.number == self.offer_done || self.install == InstallState::Installing {
+            return None;
+        }
+        self.offer_done = self.offer.number;
+        (self.offer.number != 0 && self.refused < MOST_REFUSED).then_some(self.offer)
+    }
+
+    /// How far the install is, in percent.
+    pub fn percent(&self) -> u32 {
+        self.offer.percent
+    }
+
+    fn start_install(&mut self, command: &str, index: Option<usize>, now_ns: u64) {
+        svm::linux_command(3, [0; 4], command.as_bytes());
+        self.install = InstallState::Installing;
+        self.installing = index;
+        self.offer.percent = 0;
+        self.started_ns = now_ns;
+    }
+
+    /// Installs the downloaded app the user said yes to.
+    pub fn install_offer(&mut self, number: u32, now_ns: u64) {
+        let mut command: crate::shell::Text<40> = crate::shell::Text::new();
+        let _ = write!(command, "aeros-install offer:{number}");
+        self.refused = 0;
+        self.start_install(command.as_str(), None, now_ns);
     }
 
     /// Starts installing catalogue entry `index` in the guest.
@@ -671,19 +973,67 @@ impl Store {
         if self.install == InstallState::Installing || !svm::linux_agent_ready() {
             return false;
         }
-        let mut command = [0u8; 120];
-        let mut len = 0;
-        for part in ["aeros-install flathub:", entry.flatpak] {
-            for byte in part.bytes() {
-                command[len] = byte;
-                len += 1;
-            }
+        // Both parts are from the catalogue, nothing typed or downloaded.
+        let mut command: crate::shell::Text<120> = crate::shell::Text::new();
+        if write!(command, "aeros-install {}", entry.source).is_err() {
+            return false;
         }
-        crate::desktop::note_linux_launch();
-        svm::linux_command(3, [0; 4], &command[..len]);
-        self.install = InstallState::Installing;
-        self.installing = Some(index);
-        self.started_ns = now_ns;
+        self.start_install(command.as_str(), Some(index), now_ns);
+        true
+    }
+
+    fn desktop_file(&self, index: usize) -> Option<&str> {
+        entry_of(self.app(index)?.exec_str())
+    }
+
+    /// Installed app `index` can be deleted from the launcher. The guest's
+    /// installer still refuses apps that came with AerOS's Linux.
+    pub fn removable(&self, index: usize) -> bool {
+        self.desktop_file(index).is_some()
+    }
+
+    /// Starts deleting installed app `index` in the guest.
+    pub fn remove(&mut self, index: usize, now_ns: u64) -> bool {
+        if self.install == InstallState::Installing || !svm::linux_agent_ready() {
+            return false;
+        }
+        let Some(entry) = self.desktop_file(index) else {
+            return false;
+        };
+        let mut command: crate::shell::Text<127> = crate::shell::Text::new();
+        if write!(command, "aeros-install remove:{entry}").is_err() {
+            return false;
+        }
+        self.start_install(command.as_str(), None, now_ns);
+        true
+    }
+
+    /// The first installed app of the `.desktop` name `stem`.
+    pub fn installed_as<'a>(&self, stem: &'a str) -> Option<(usize, &'a str)> {
+        (0..self.count)
+            .find(|&index| {
+                let exec = self.apps[index].exec_str();
+                exec.strip_prefix("aeros-run ")
+                    .and_then(|file| file.strip_suffix(".desktop"))
+                    == Some(stem)
+                    || (stem == "firefox-esr" && exec == "aeros-firefox")
+            })
+            .map(|index| (index, stem))
+    }
+
+    /// Launches installed application `index` with a file; `inside` is its
+    /// place below the home folder. The name goes in pieces, never as part of
+    /// a command line. False when the app is just starting already.
+    pub fn open_file(&self, index: usize, stem: &str, inside: &str) -> bool {
+        let Some(app) = self.app(index) else {
+            return false;
+        };
+        if !crate::desktop::note_linux_app_launch(app.name_str()) {
+            return false;
+        }
+        for piece in file_pieces(stem, inside) {
+            svm::linux_command(8, [piece.at, piece.total, 0, 0], piece.bytes());
+        }
         true
     }
 
@@ -692,10 +1042,81 @@ impl Store {
         let Some(app) = self.app(index) else {
             return false;
         };
-        crate::desktop::note_linux_launch();
-        svm::linux_command(3, [0; 4], app.exec_str().as_bytes());
+        if crate::desktop::note_linux_app_launch(app.name_str()) {
+            svm::linux_command(3, [0; 4], app.exec_str().as_bytes());
+        }
         true
     }
+}
+
+/// The `.desktop` name of AerOS's own browser in the guest.
+pub const WEB_APP: &str = "aeros-web";
+
+/// The catalogue's app of the `.desktop` name `stem`.
+pub fn offers(stem: &str) -> Option<&'static CatalogEntry> {
+    CATALOG.iter().find(|entry| entry.desktop == stem)
+}
+
+/// A part of "APP\nFILE" for the guest agent's mailbox (its texts hold 128
+/// bytes). It opens the file only when all `total` bytes arrived in order.
+struct FilePiece {
+    at: u32,
+    total: u32,
+    text: [u8; Self::MOST],
+    len: usize,
+}
+
+impl FilePiece {
+    const MOST: usize = 120;
+
+    fn bytes(&self) -> &[u8] {
+        self.text.get(..self.len).unwrap_or(&[])
+    }
+}
+
+fn file_pieces<'a>(stem: &'a str, inside: &'a str) -> impl Iterator<Item = FilePiece> + 'a {
+    let whole = move |index: usize| {
+        stem.bytes()
+            .chain(core::iter::once(b'\n'))
+            .chain(inside.bytes())
+            .nth(index)
+    };
+    let total = stem.len() + 1 + inside.len();
+    (0..total).step_by(FilePiece::MOST).map(move |at| {
+        let len = (total - at).min(FilePiece::MOST);
+        FilePiece {
+            at: at as u32,
+            total: total as u32,
+            text: core::array::from_fn(|n| {
+                if n < len {
+                    whole(at + n).unwrap_or(0)
+                } else {
+                    0
+                }
+            }),
+            len,
+        }
+    })
+}
+
+pub fn file_pieces_self_test() -> bool {
+    let long: alloc::string::String = core::iter::repeat_n("folder/", 40)
+        .chain(["a.pdf"])
+        .collect();
+    [("vlc", "a.mp4"), ("aeros-pdf", long.as_str())]
+        .iter()
+        .all(|(stem, inside)| {
+            let mut whole = alloc::vec::Vec::new();
+            for piece in file_pieces(stem, inside) {
+                if piece.at as usize != whole.len()
+                    || piece.total as usize != stem.len() + 1 + inside.len()
+                {
+                    return false;
+                }
+                whole.extend_from_slice(piece.bytes());
+            }
+            whole == alloc::format!("{stem}\n{inside}").as_bytes()
+        })
 }
 
 fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -706,4 +1127,49 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// The app entry an app is started by (`aeros-run NAME.desktop`), when NAME is
+/// plain: it comes from the guest and goes back into a command line.
+fn entry_of(exec: &str) -> Option<&str> {
+    let entry = exec.strip_prefix("aeros-run ")?;
+    let plain = entry
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte));
+    (plain
+        && entry.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && entry.ends_with(".desktop")
+        && entry.len() < 100)
+        .then_some(entry)
+}
+
+/// AEROS_STORE_DELETE: apps are offered for deleting as the guest's agent
+/// names them, and no name gets more into the command line.
+#[cfg(feature = "boot-test")]
+pub fn delete_self_test() -> bool {
+    let offered = [
+        "libreoffice-startcenter.desktop",
+        "org.gnome.Calculator.desktop",
+        "google-chrome.desktop",
+    ]
+    .iter()
+    .all(|name| {
+        let mut exec: crate::shell::Text<112> = crate::shell::Text::new();
+        write!(exec, "aeros-run {name}").is_ok() && entry_of(exec.as_str()) == Some(*name)
+    });
+    let refused = [
+        "aeros-firefox",
+        "aeros-run ../x.desktop",
+        "aeros-run a;reboot.desktop",
+        "aeros-run a b.desktop",
+        "aeros-run -x.desktop",
+        "aeros-run x",
+    ]
+    .iter()
+    .all(|exec| entry_of(exec).is_none());
+    let verified = offered && refused;
+    crate::serial::format(format_args!(
+        "AEROS_STORE_DELETE offered={offered} refused={refused} verified={verified}\n"
+    ));
+    verified
 }

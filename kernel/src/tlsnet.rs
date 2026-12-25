@@ -247,7 +247,8 @@ fn read_root(lba: u64, buffer: &mut [u8; 2048]) -> Option<usize> {
 }
 
 /// Talks to two `openssl s_server` instances on the host (RSA chain with
-/// ChaCha20-Poly1305, ECDSA chain with AES-128-GCM) whose roots the harness
+/// ChaCha20-Poly1305 and X25519 alone, ECDSA chain with AES-128-GCM and
+/// X25519MLKEM768) whose roots the harness
 /// put on the virtio test disk.
 #[cfg(feature = "boot-test")]
 pub fn self_test() -> NetReport {
@@ -297,6 +298,7 @@ pub fn self_test() -> NetReport {
         https_get(gateway, 18_444, "10.0.2.2", "/", &mut page, &ec_anchor).is_ok_and(|reply| {
             reply.status == 200
                 && contains(&page[..reply.bytes], b"Cipher is TLS_AES_128_GCM_SHA256")
+                && contains(&page[..reply.bytes], b"Shared groups: X25519MLKEM768")
         });
     report.wrong_host_refused = matches!(
         https_get(gateway, 18_444, "evil.example", "/", &mut page, &ec_anchor),

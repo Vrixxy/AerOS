@@ -3,7 +3,10 @@
 #ifndef AEROS_OPS_H
 #define AEROS_OPS_H
 
-#define AEROS_OPS_VERSION 9
+#define AEROS_OPS_VERSION 12
+
+/* What drm_share does. */
+enum { AEROS_SHARE, AEROS_TAKE, AEROS_UNSHARE };
 
 struct aeros_pci_info {
 	unsigned char bus, slot, function, revision;
@@ -48,6 +51,8 @@ struct aeros_ops {
 	int (*display)(void *pixels, unsigned int width, unsigned int height, unsigned int pitch);
 	/* A program's memory during an ioctl: checked copy, 0 when it worked. */
 	int (*user_copy)(void *to, const void *from, unsigned long n, int to_user);
+	/* The computer's memory, in pages. */
+	unsigned long (*ram_pages)(void);
 };
 
 /* One DRM minor (lib/drm_bridge.c aeros_drm_minors). */
@@ -59,6 +64,11 @@ struct aeros_drm_minor {
 };
 
 /* What the module reports back to AerOS. */
+/* Part of the screen, in pixels; `width` is a multiple of 4. */
+struct aeros_area {
+	unsigned int x, y, width, height;
+};
+
 struct aeros_linux_report {
 	unsigned int initcalls;
 	unsigned int initcall_failures;
@@ -70,8 +80,8 @@ struct aeros_linux_report {
 	unsigned int (*gpu_glass_buffers)(unsigned int **source, unsigned int **result);
 	int (*gpu_glass)(const void *job);
 	int (*gpu_frame)(unsigned int pixels, unsigned int **cpu, unsigned long long *gpu);
-	int (*gpu_present)(unsigned long long source, unsigned int stride, unsigned int width,
-			   unsigned int height);
+	int (*gpu_present)(unsigned long long source, unsigned int stride,
+			   const struct aeros_area *areas, unsigned int count);
 	int (*cursor_image)(const unsigned int *argb, unsigned int size);
 	int (*cursor_move)(int x, int y, int visible);
 	/* /dev/dri for programs (lib/drm_bridge.c). */
@@ -79,8 +89,19 @@ struct aeros_linux_report {
 	long (*drm_ioctl)(int handle, unsigned int cmd, unsigned long arg);
 	int (*drm_close)(int handle);
 	int (*drm_minors)(struct aeros_drm_minor *out, int max);
+	/* The same for the Linux guest, which is not trusted. */
+	long (*guest_ioctl)(int handle, unsigned int cmd, unsigned long arg);
+	int (*drm_map)(int handle, unsigned long long offset, unsigned long pages,
+		       unsigned long long *frames, int *cached);
+	void (*drm_unmap)(int cookie);
+	int (*drm_share)(int what, int handle, unsigned int number, unsigned long long *size);
 };
 
 extern const struct aeros_ops *aeros;
+
+/* A self-test: runs in the boot test only, where its result is read. */
+#define selftest_init(test) \
+	static int __init test##_if_testing(void) { return aeros->options() & 4 ? test() : 0; } \
+	module_init(test##_if_testing)
 
 #endif

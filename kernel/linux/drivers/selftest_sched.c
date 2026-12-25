@@ -10,6 +10,7 @@
 #include <linux/device.h>
 #include <linux/wait.h>
 #include <drm/gpu_scheduler.h>
+#include <aeros/ops.h>
 
 #define JOBS 8
 #define BLOCKED 5
@@ -167,4 +168,4 @@ static int __init sched_selftest(void)
 	return 0;
 }
 
-module_init(sched_selftest);
+selftest_init(sched_selftest);

@@ -93,6 +93,19 @@ pub(crate) fn log_self_test() -> bool {
 }
 
 pub fn init() {
+    // A port that keeps what is written to its scratch register is really
+    // there. Laptops have none, and each byte sent to nothing costs two slow
+    // bus cycles.
+    let present = [0x5au8, 0xa5].iter().all(|&value| {
+        // SAFETY: COM1's scratch register, which does nothing.
+        unsafe {
+            arch::outb(COM1 + 7, value);
+            arch::inb(COM1 + 7) == value
+        }
+    });
+    if !present {
+        return;
+    }
     unsafe {
         arch::outb(COM1 + 1, 0x00);
         arch::outb(COM1 + 3, 0x80);
@@ -120,6 +133,38 @@ pub fn byte(value: u8) {
         }
         arch::outb(COM1, value);
     }
+}
+
+#[cfg(feature = "serial-stamps")]
+static SAMPLES: [core::sync::atomic::AtomicU64; 512] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 512];
+#[cfg(feature = "serial-stamps")]
+static SAMPLED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Notes where the bootstrap processor was when its timer fired: a profile
+/// of what the desktop spends its time on (`--features serial-stamps`).
+#[cfg(feature = "serial-stamps")]
+pub fn sample(rip: u64) {
+    if crate::kernel_lock::this_cpu() == 0 {
+        let at = SAMPLED.fetch_add(1, Ordering::Relaxed);
+        if let Some(slot) = SAMPLES.get(at) {
+            slot.store(rip, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Prints the samples once enough have come together.
+#[cfg(feature = "serial-stamps")]
+pub fn print_samples() {
+    if SAMPLED.load(Ordering::Relaxed) < SAMPLES.len() {
+        return;
+    }
+    text("AEROS_SAMPLES");
+    for slot in &SAMPLES {
+        format(format_args!(" {:x}", slot.load(Ordering::Relaxed)));
+    }
+    line("");
+    SAMPLED.store(0, Ordering::Relaxed);
 }
 
 /// Marks the start of every serial line with the milliseconds since boot, to

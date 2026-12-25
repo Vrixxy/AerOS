@@ -10,6 +10,8 @@ typedef void (*work_func_t)(struct work_struct *work);
 struct work_struct {
 	struct work_struct *next;
 	work_func_t func;
+	/* Where it was queued last (0: system_wq). */
+	struct workqueue_struct *queue;
 	bool pending;
 };
 
@@ -38,7 +40,7 @@ void aeros_delayed_fire(struct timer_list *timer);
 	{ .work = __WORK_INITIALIZER((n).work, (f)), .timer = { .function = aeros_delayed_fire } }
 #define DECLARE_WORK(name, f) struct work_struct name = { .func = (f) }
 
-#define INIT_WORK(w, f) do { (w)->next = 0; (w)->func = (f); (w)->pending = false; } while (0)
+#define INIT_WORK(w, f) do { (w)->next = 0; (w)->func = (f); (w)->queue = 0; (w)->pending = false; } while (0)
 void aeros_init_delayed_work(struct delayed_work *work, work_func_t func);
 #define INIT_DELAYED_WORK(w, f) aeros_init_delayed_work(w, f)
 #define to_delayed_work(w) container_of(w, struct delayed_work, work)

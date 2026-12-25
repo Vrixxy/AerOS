@@ -12,6 +12,7 @@
 #include "soc15_common.h"
 #include "gc/gc_9_0_offset.h"
 #include "gc/gc_9_0_sh_mask.h"
+#include <aeros/ops.h>
 #include "aeros_gpu_kernels.h"
 
 #define CODE_OFFSET 2048
@@ -547,36 +548,56 @@ struct aeros_present_args {
 	u32 in_stride, out_stride, width, height;
 };
 
-/* Copies a finished frame to the scanout buffer on the GPU. */
-int aeros_gpu_present(unsigned long long source, unsigned int stride, unsigned int width,
-		      unsigned int height)
+#define PRESENT_ARGS 3072
+#define PRESENT_AREAS ((STAMP_OFFSET - PRESENT_ARGS) / 64)
+
+/* Copies parts of a finished frame to the scanout buffer on the GPU. */
+int aeros_gpu_present(unsigned long long source, unsigned int stride,
+		      const struct aeros_area *areas, unsigned int count)
 {
-	struct aeros_present_args *args;
-	struct aeros_step step;
+	struct aeros_step steps[PRESENT_AREAS];
+	unsigned int pitch = scanout_pitch / 4;
 	int r;
 
+	BUILD_BUG_ON(sizeof(struct aeros_present_args) > 64);
 	if (!present_device || !scanout_gpu || !glass_bo[3])
 		return -ENODEV;
-	args = (void *)((u8 *)glass_cpu[3] + 3072);
-	args->in = source;
-	args->out = scanout_gpu;
-	args->in_stride = stride;
-	args->out_stride = scanout_pitch / 4;
-	args->width = width;
-	args->height = height;
-	step.code = aeros_gpu_present_code;
-	step.words = ARRAY_SIZE(aeros_gpu_present_code);
-	step.rsrc1 = AEROS_GPU_PRESENT_RSRC1;
-	step.rsrc2 = AEROS_GPU_PRESENT_RSRC2;
-	step.args = glass_gpu[3] + 3072;
-	step.groups_x = DIV_ROUND_UP(width * height / 4, 64);
-	step.groups_y = 1;
+	if (count > PRESENT_AREAS)
+		return -EINVAL;
+	if (!count)
+		return 0;
+	for (unsigned int i = 0; i < count; i++) {
+		struct aeros_present_args *args = (void *)((u8 *)glass_cpu[3] + PRESENT_ARGS + i * 64);
+		const struct aeros_area *area = &areas[i];
+
+		if (area->x + area->width > stride || area->x + area->width > pitch)
+			return -EINVAL;
+		args->in = source + ((u64)area->y * stride + area->x) * 4;
+		args->out = scanout_gpu + ((u64)area->y * pitch + area->x) * 4;
+		args->in_stride = stride;
+		args->out_stride = pitch;
+		args->width = area->width;
+		args->height = area->height;
+		steps[i].code = aeros_gpu_present_code;
+		steps[i].words = ARRAY_SIZE(aeros_gpu_present_code);
+		steps[i].rsrc1 = AEROS_GPU_PRESENT_RSRC1;
+		steps[i].rsrc2 = AEROS_GPU_PRESENT_RSRC2;
+		steps[i].args = glass_gpu[3] + PRESENT_ARGS + i * 64;
+		steps[i].groups_x = DIV_ROUND_UP(area->width * area->height / 4, 64);
+		steps[i].groups_y = 1;
+	}
 	mb();
-	r = run_steps(present_device, &step, 1);
+	r = run_steps(present_device, steps, count);
 	mb();
 	if (r) {
 		pr_err("gpu present: failed (%d), AerOS copies frames itself\n", r);
 		scanout_gpu = 0;
 	}
 	return r;
+}
+
+/* Whether a buffer belongs to one address space for good (lib/drm_bridge.c). */
+bool aeros_gpu_bound(struct drm_gem_object *object)
+{
+	return gem_to_amdgpu_bo(object)->flags & AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
 }

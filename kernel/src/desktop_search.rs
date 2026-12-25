@@ -6,6 +6,8 @@ const CLOSE_NS: u64 = 240_000_000;
 pub(super) const SEARCH_PILL: Rect = Rect::new(167, 150, 419, 67);
 /// The results card under the pill, as designed.
 const SEARCH_PANEL: Rect = Rect::new(167, 232, 419, 181);
+/// How long Enter waits for the rest of the files to be looked through.
+const ENTER_WAITS_NS: u64 = 250_000_000;
 const ROW_HEIGHT: i32 = 37;
 const PANEL_ROWS: usize = 4;
 /// What the pill and card grow out of.
@@ -16,6 +18,11 @@ const SEARCH_CENTRE: Point = Point::new(376, 281);
 enum Hit {
     /// The typed text is arithmetic; the value in millionths.
     Calc(i64),
+    /// A measure in another unit, in millionths, and the unit.
+    Unit(i64, &'static str),
+    Timer(timers::Wish),
+    /// One of the running timers and alarms.
+    Running(u8),
     Action(usize),
     App(usize),
     Setting(u8),
@@ -25,7 +32,7 @@ enum Hit {
 
 /// System actions Spotlight can run: the label (off, on) and the words that
 /// find it.
-const ACTIONS: [(&str, &str, &str); 19] = [
+const ACTIONS: [(&str, &str, &str); 21] = [
     ("Lock screen", "Lock screen", "lock"),
     ("Restart", "Restart", "restart reboot"),
     (
@@ -97,6 +104,16 @@ const ACTIONS: [(&str, &str, &str); 19] = [
         "Ask Aero",
         "aero assistant voice ask siri ai help talk",
     ),
+    (
+        "Task manager",
+        "Task manager",
+        "task manager processes programs memory cpu close quit stuck frozen",
+    ),
+    (
+        "Capture a part of the screen",
+        "Capture a part of the screen",
+        "screenshot screen shot part region area snip capture",
+    ),
 ];
 
 /// Focus modes: 0 off, 1 Work (notifications held), 2 Sleep (held, dimmed,
@@ -110,8 +127,9 @@ pub(super) fn focus() -> u8 {
 }
 
 impl DesktopState {
-    /// Opens AerOS's browser on a web search for `query`.
+    /// Opens the browser on a web search for `query`.
     pub(super) fn search_web(&mut self, query: &str) {
+        let whole = web_entry().is_some() && crate::svm::linux_agent_ready();
         const HEX: &[u8; 16] = b"0123456789ABCDEF";
         let mut url = [0u8; MAX_URL];
         let mut len = 0;
@@ -121,7 +139,12 @@ impl DesktopState {
             len += bytes.len();
             Some(())
         };
-        let _ = add(b"https://lite.duckduckgo.com/lite/?q=");
+        // The text browser wants the plain page.
+        let _ = add(if whole {
+            b"https://duckduckgo.com/?q=".as_slice()
+        } else {
+            b"https://lite.duckduckgo.com/lite/?q="
+        });
         for &byte in query.as_bytes() {
             let added = match byte {
                 b' ' => add(b"+"),
@@ -137,6 +160,10 @@ impl DesktopState {
             self.url_len = len;
         }
         self.set_overlay(Overlay::None);
+        let address = url.get(..len).unwrap_or(&[]);
+        if whole && self.open_page(core::str::from_utf8(address).unwrap_or("")) {
+            return;
+        }
         self.set_app(DesktopApp::Browser);
         self.url_active = false;
         self.start_load();
@@ -205,60 +232,56 @@ fn action_label(state: &DesktopState, index: usize) -> &'static str {
 }
 
 /// Whether `needle` starts a word of `haystack` or appears in `label`.
-/// Files whose names match the query, found once per query.
+/// The files the query names.
 struct FoundFiles {
     query: [u8; SEARCH_MAX],
     query_len: usize,
     count: usize,
-    paths: [shell::Text<160>; 3],
-    folders: [bool; 3],
+    paths: [shell::Text<256>; index::MOST_FOUND],
+    folders: [bool; index::MOST_FOUND],
 }
 
 static FOUND: crate::sync::TicketLock<FoundFiles> = crate::sync::TicketLock::new(FoundFiles {
     query: [0; SEARCH_MAX],
     query_len: usize::MAX,
     count: 0,
-    paths: [shell::Text::new(); 3],
-    folders: [false; 3],
+    paths: [shell::Text::new(); index::MOST_FOUND],
+    folders: [false; index::MOST_FOUND],
 });
 
-/// Looks through Home, Documents and Downloads for names with the query in
-/// them (only when the query changed).
+/// Finds the files the query names, in what is known of Home so far.
 fn find_files(needle: &[u8]) {
-    let mut found = FOUND.lock();
-    if found.query_len == needle.len() && found.query[..needle.len()] == *needle {
-        return;
-    }
-    found.query[..needle.len()].copy_from_slice(needle);
-    found.query_len = needle.len();
-    found.count = 0;
-    let Ok(text) = core::str::from_utf8(needle) else {
-        return;
+    let query = core::str::from_utf8(needle).unwrap_or("");
+    let places = if needle.len() < 2 {
+        Vec::new()
+    } else {
+        index::INDEX.lock().find(query)
     };
-    if needle.len() < 2 {
-        return;
+    let mut found = FOUND.lock();
+    found.query_len = usize::MAX;
+    if let Some(place) = found.query.get_mut(..needle.len()) {
+        place.copy_from_slice(needle);
+        found.query_len = needle.len();
     }
-    let mut rows = [DirEntryRow::EMPTY; 48];
-    for (_, folder) in files_places().iter().take(3) {
-        let (count, _) = list_directory(folder, &mut rows);
-        for row in &rows[..count] {
-            if found.count == found.paths.len() {
-                return;
-            }
-            if !ascii_contains(row.name_str(), text) {
-                continue;
-            }
-            let slot = found.count;
-            let mut path: shell::Text<160> = shell::Text::new();
-            if path.push_str_checked(folder)
-                && path.push_str_checked("/")
-                && path.push_str_checked(row.name_str())
-            {
-                found.paths[slot] = path;
-                found.folders[slot] = row.is_dir;
-                found.count += 1;
-            }
+    found.count = 0;
+    for (slot, (path, folder)) in places.into_iter().take(index::MOST_FOUND).enumerate() {
+        found.paths[slot] = path;
+        found.folders[slot] = folder;
+        found.count = slot + 1;
+    }
+}
+
+/// A found file's row: its name and, if it is not in Home itself, the folder.
+fn file_label(path: &str, folder: bool) -> String {
+    let home = home_directory();
+    let mut parts = path.rsplit('/');
+    let name = parts.next().unwrap_or("");
+    let kind = if folder { "Folder" } else { "Files" };
+    match (path.strip_suffix(name), parts.next()) {
+        (Some(place), Some(inside)) if place.trim_end_matches('/') != home => {
+            alloc::format!("{kind}: {name}  ({inside})")
         }
+        _ => alloc::format!("{kind}: {name}"),
     }
 }
 
@@ -416,10 +439,20 @@ fn calculate(text: &[u8]) -> Option<i64> {
     if !operator || !text.iter().any(u8::is_ascii_digit) {
         return None;
     }
+    value_of(text)
+}
+
+/// The value of `text` when it is a number or arithmetic.
+fn value_of(text: &[u8]) -> Option<i64> {
     let mut calc = Calc { text, at: 0 };
     let value = calc.sum()?;
     calc.skip();
     (calc.at == text.len()).then_some(value)
+}
+
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+pub(super) fn units_self_test() -> bool {
+    units::self_test(|number| value_of(number.as_bytes()))
 }
 
 fn format_number(value: i64, out: &mut impl core::fmt::Write) {
@@ -452,12 +485,26 @@ fn results(state: &DesktopState, out: &mut [Hit; 8]) -> usize {
     if let Some(value) = calculate(needle) {
         add(Hit::Calc(value), &mut count);
     }
-    for index in 0..launcher_len() {
+    if let Ok(typed) = core::str::from_utf8(needle) {
+        if let Some((value, unit)) = units::convert(typed, |number| value_of(number.as_bytes())) {
+            add(Hit::Unit(value, unit), &mut count);
+        }
+        if let Some(wish) = timers::parse(typed) {
+            add(Hit::Timer(wish), &mut count);
+        }
+    }
+    if needle.len() >= 2 && !super::decoy() && finds(needle, "timer", "timers alarms clock stop") {
+        for index in 0..timers::TIMERS.lock().count() {
+            add(Hit::Running(index as u8), &mut count);
+        }
+    }
+    let twin = web_entry();
+    for index in (0..launcher_len()).filter(|&index| Some(index) != twin) {
         let name = launcher_name(index);
         let found = if crate::settings::app_hidden(name) {
             !super::decoy() && name.as_bytes().eq_ignore_ascii_case(needle)
         } else {
-            needle.is_empty() || finds(needle, name, "")
+            needle.is_empty() || finds(needle, name, app_words(name))
         };
         if found {
             add(Hit::App(index), &mut count);
@@ -479,8 +526,8 @@ fn results(state: &DesktopState, out: &mut [Hit; 8]) -> usize {
         }
     }
     if needle.len() >= 2 {
-        for index in 0..ACTIONS.len() {
-            if finds(needle, action_label(state, index), ACTIONS[index].2) {
+        for (index, action) in ACTIONS.iter().enumerate() {
+            if finds(needle, action_label(state, index), action.2) {
                 add(Hit::Action(index), &mut count);
             }
         }
@@ -510,6 +557,21 @@ fn row_rect(slot: usize) -> Rect {
 }
 
 impl DesktopState {
+    /// Adds a letter to the search text if it fits.
+    pub(super) fn push_search_char(&mut self, letter: char) -> bool {
+        let mut bytes = [0; 4];
+        let bytes = letter.encode_utf8(&mut bytes).as_bytes();
+        let end = self.search_len + bytes.len();
+        let place = self.search_input.get_mut(self.search_len..end);
+        let Some(place) = place.filter(|_| !letter.is_control()) else {
+            return false;
+        };
+        place.copy_from_slice(bytes);
+        self.search_len = end;
+        self.search_focus = 0;
+        true
+    }
+
     pub(super) fn search_visible(&self, now: u64) -> bool {
         self.search_open || now < self.search_at_ns.saturating_add(CLOSE_NS)
     }
@@ -525,6 +587,7 @@ impl DesktopState {
         self.search_at_ns = now;
         self.search_len = 0;
         self.search_focus = 0;
+        index::INDEX.lock().start(home_directory());
         self.motion_until_ns = self.motion_until_ns.max(now + OPEN_NS + 80_000_000);
     }
 
@@ -535,6 +598,7 @@ impl DesktopState {
         let now = crate::time::monotonic_nanoseconds();
         self.search_open = false;
         self.search_at_ns = now;
+        index::INDEX.lock().forget();
         self.motion_until_ns = self.motion_until_ns.max(now + CLOSE_NS + 60_000_000);
     }
 
@@ -542,7 +606,9 @@ impl DesktopState {
         self.close_search();
         let now = crate::time::monotonic_nanoseconds();
         match hit {
-            Hit::Calc(value) => {
+            Hit::Timer(wish) => wish.start(),
+            Hit::Running(index) => timers::TIMERS.lock().stop(usize::from(index)),
+            Hit::Calc(value) | Hit::Unit(value, _) => {
                 let mut answer = ClockBuffer::new();
                 format_number(value, &mut answer);
                 crate::clipboard::get().push(answer.as_str().as_bytes());
@@ -563,16 +629,19 @@ impl DesktopState {
                     Some(cut) => (&path.as_str()[..cut], &path.as_str()[cut + 1..]),
                     None => ("/", path.as_str()),
                 };
+                if !folder && let Some(said) = self.open_by_kind(path.as_str()) {
+                    crate::notify::push(1, name, said.as_str());
+                    return;
+                }
                 self.open_files();
+                self.files_leave_items();
                 self.files_path.clear();
                 let _ =
                     self.files_path
                         .push_str_checked(if folder { path.as_str() } else { parent });
                 self.files_reload();
                 if !folder {
-                    self.files_selected = (0..self.files_entry_count)
-                        .find(|&index| self.files_entries[index].name_str() == name)
-                        .unwrap_or(usize::MAX);
+                    let _ = self.files_select(name);
                 }
             }
             Hit::Web => {
@@ -581,6 +650,7 @@ impl DesktopState {
                 self.search_web(core::str::from_utf8(typed).unwrap_or(""));
             }
             Hit::Action(index) => match index {
+                19 => self.open_tasks(crate::time::monotonic_nanoseconds()),
                 0 => {
                     self.lock_session();
                 }
@@ -588,6 +658,7 @@ impl DesktopState {
                 2 => self.start_power_action(shellui::PowerAction::Shutdown),
                 3 => self.start_power_action(shellui::PowerAction::Sleep),
                 4 => self.screenshot_at_ns = now + 450_000_000,
+                20 => self.snip_start(),
                 5 => self.quick_toggle(0),
                 6 => self.quick_toggle(1),
                 7 => self.toggle_mute(),
@@ -626,27 +697,46 @@ impl DesktopState {
         }
     }
 
+    /// Reads on in Home while Spotlight is open; true when a file more was
+    /// found. A list the user is moving through stays as it is.
+    pub(super) fn search_tick(&mut self) -> bool {
+        if !self.search_open {
+            return false;
+        }
+        let ticked = timers::TIMERS.lock().moved_on();
+        if !index::INDEX.lock().read_slice() || self.search_focus != 0 {
+            return ticked;
+        }
+        let before = FOUND.lock().count;
+        find_files(self.search_input.get(..self.search_len).unwrap_or(&[]));
+        ticked || FOUND.lock().count != before
+    }
+
     pub(super) fn search_key(&mut self, key: DesktopKey) -> Option<DesktopAction> {
         if !self.search_open {
             return None;
+        }
+        if key == DesktopKey::Activate && self.search_focus == 0 {
+            // Typed faster than Home was read: the file still comes first.
+            let until = crate::time::monotonic_nanoseconds() + ENTER_WAITS_NS;
+            if index::INDEX.lock().read(until) {
+                find_files(self.search_input.get(..self.search_len).unwrap_or(&[]));
+            }
         }
         let mut hits = [Hit::Web; 8];
         let count = results(self, &mut hits);
         match key {
             DesktopKey::Escape => self.close_search(),
             DesktopKey::Backspace => {
-                self.search_len = self.search_len.saturating_sub(1);
+                let typed = self.search_input.get(..self.search_len).unwrap_or(&[]);
+                self.search_len = core::str::from_utf8(typed)
+                    .ok()
+                    .and_then(|text| text.char_indices().last())
+                    .map_or(0, |(at, _)| at);
                 self.search_focus = 0;
                 find_files(&self.search_input[..self.search_len]);
             }
-            DesktopKey::Character(ch)
-                if ch.is_ascii()
-                    && self.search_len < SEARCH_MAX
-                    && (ch.is_ascii_graphic() || ch == ' ') =>
-            {
-                self.search_input[self.search_len] = ch as u8;
-                self.search_len += 1;
-                self.search_focus = 0;
+            DesktopKey::Character(ch) if self.push_search_char(ch) => {
                 find_files(&self.search_input[..self.search_len]);
                 self.search_typed_ns = crate::time::monotonic_nanoseconds();
                 self.motion_until_ns = self.motion_until_ns.max(self.search_typed_ns + 300_000_000);
@@ -797,13 +887,25 @@ pub(super) fn draw_search(
                 Rgba::new(255, 255, 255, (fade * 34 / 1_000) as u8),
             );
         }
-        let mut label = ClockBuffer56::new();
+        let mut label: shell::Text<96> = shell::Text::new();
         match hit {
             Hit::Calc(value) => {
                 let _ = label.write_str("= ");
                 format_number(value, &mut label);
                 let _ = label.write_str("  (Enter copies)");
             }
+            Hit::Unit(value, unit) => {
+                let _ = label.write_str("= ");
+                format_number(value, &mut label);
+                let _ = write!(label, " {unit}  (Enter copies)");
+            }
+            Hit::Timer(wish) => {
+                wish.describe(&mut label);
+                let _ = label.write_str("  (Enter starts)");
+            }
+            Hit::Running(index) => timers::TIMERS
+                .lock()
+                .describe(usize::from(index), &mut label),
             Hit::Action(index) => {
                 let _ = write!(label, "Actions: {}", action_label(state, index));
             }
@@ -814,14 +916,16 @@ pub(super) fn draw_search(
                 let _ = write!(label, "Settings: {}", settings_ui::PAGES[page as usize]);
             }
             Hit::File(slot) => {
-                let found = FOUND.lock();
-                let path = found.paths[slot as usize];
-                let name = path.as_str().rsplit('/').next().unwrap_or("");
-                let _ = write!(
-                    label,
-                    "Files: {}",
-                    name.get(..name.len().min(34)).unwrap_or(name)
-                );
+                let (path, folder) = {
+                    let found = FOUND.lock();
+                    (found.paths[slot as usize], found.folders[slot as usize])
+                };
+                let whole = file_label(path.as_str(), folder);
+                let size = layout.scale.logical(20);
+                let room = layout
+                    .scale
+                    .logical(row.right() - 14 - (SEARCH_PANEL.x + 66));
+                let _ = label.write_str(fitted_text(font, &whole, size, room).as_str());
             }
             Hit::Web => {
                 let _ = label.write_str("Web: ");
@@ -854,10 +958,13 @@ pub(super) fn dock_app(index: usize) -> DesktopApp {
         3 => DesktopApp::Files,
         4 => DesktopApp::Browser,
         5 => DesktopApp::Notes,
-        6 => DesktopApp::Trash,
+        DOCK_TRASH => DesktopApp::Trash,
         _ => DesktopApp::None,
     }
 }
+
+/// How far up (logical px) the icon under the pointer floats.
+pub(super) const DOCK_LIFT: i32 = 8;
 
 impl DesktopState {
     /// Called with the pointer position (design coordinates) when it moves.
@@ -882,23 +989,15 @@ impl DesktopState {
             return changed;
         }
         self.launcher_hover = false;
+        // The keyboard's highlight ends once the pointer is used.
+        let highlighted = core::mem::replace(&mut self.focus_visible, false);
         let mut over = usize::MAX;
         if self.screen == Screen::Desktop && self.overlay == Overlay::None {
-            for index in 0..DOCK_BUTTONS.len() {
-                if Rect::new(
-                    dock_icon_rect(index).x,
-                    DOCK_ICON_Y - 10,
-                    DOCK_ICON_SIZE,
-                    DOCK_ICON_SIZE + 12,
-                )
-                .contains(point)
-                {
-                    over = index;
-                }
-            }
+            let pinned = dock_pinned(&mut [0; crate::settings::DOCK_MAX]);
+            over = dock_place_at(point, pinned).unwrap_or(usize::MAX);
         }
         if over == self.hover_index {
-            return false;
+            return highlighted;
         }
         self.hover_prev = self.hover_index;
         self.hover_index = over;
@@ -931,14 +1030,42 @@ impl DesktopState {
             };
             height * strength / 1000 * progress / 1000
         };
+        let order = dock_order(index);
         let mut lift = 0;
         if self.hover_index != usize::MAX {
-            lift = lift.max(spring(self.hover_index.abs_diff(index), 8, true));
+            lift = lift.max(spring(
+                dock_order(self.hover_index).abs_diff(order),
+                DOCK_LIFT,
+                true,
+            ));
         }
         if self.hover_prev != usize::MAX && self.hover_prev != self.hover_index {
-            lift = lift.max(spring(self.hover_prev.abs_diff(index), 8, false));
+            lift = lift.max(spring(
+                dock_order(self.hover_prev).abs_diff(order),
+                DOCK_LIFT,
+                false,
+            ));
         }
         lift
+    }
+
+    /// The dock button whose name shows: the pointer has rested on it for
+    /// `DOCK_LABEL_NS` without a click, and no window preview is there.
+    pub(super) fn dock_label(&self, now: u64) -> Option<usize> {
+        let index = self.hover_index;
+        let pressed = *self.dock_press_ns.get(index)?;
+        let fullscreen = self.seamless.enabled && self.seamless.fullscreen() != 0;
+        if self.screen != Screen::Desktop
+            || self.overlay != Overlay::None
+            || self.power_open
+            || self.search_visible(now)
+            || fullscreen
+            || self.preview_wanted()
+            || pressed > self.hover_at_ns
+        {
+            return None;
+        }
+        (now.saturating_sub(self.hover_at_ns) >= DOCK_LABEL_NS).then_some(index)
     }
 
     pub(super) fn preview_wanted(&self) -> bool {
@@ -1018,5 +1145,14 @@ pub(super) fn draw_dock_preview(
             window.height as usize,
             window.width as usize,
         );
+    }
+}
+
+/// Other words an app is looked for by.
+fn app_words(name: &str) -> &'static str {
+    match name {
+        "AerDeb Terminal" => "linux debian command line shell",
+        "AerOS Terminal" => "command line shell",
+        _ => "",
     }
 }

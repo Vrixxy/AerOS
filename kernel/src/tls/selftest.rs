@@ -13,6 +13,7 @@ pub struct Report {
     pub hashes: bool,
     pub key_schedule: bool,
     pub x25519: bool,
+    pub mlkem: bool,
     pub aead: bool,
     pub signatures: usize,
     pub rejects_bad_signatures: bool,
@@ -23,6 +24,7 @@ impl Report {
         self.hashes
             && self.key_schedule
             && self.x25519
+            && self.mlkem
             && self.aead
             && self.signatures == VECTORS.len()
             && self.rejects_bad_signatures
@@ -45,7 +47,7 @@ fn unhex(text: &str, out: &mut [u8]) -> Option<usize> {
     Some(bytes.len() / 2)
 }
 
-fn matches(text: &str, actual: &[u8]) -> bool {
+pub(super) fn matches(text: &str, actual: &[u8]) -> bool {
     let mut expected = [0u8; 160];
     unhex(text, &mut expected) == Some(actual.len()) && expected[..actual.len()] == *actual
 }
@@ -215,6 +217,7 @@ pub fn run() -> Report {
         hashes: hashes(),
         key_schedule: key_schedule(),
         x25519: x25519_vectors(),
+        mlkem: super::mlkem::self_test(),
         aead: ciphers(),
         signatures: good,
         rejects_bad_signatures: rejects,

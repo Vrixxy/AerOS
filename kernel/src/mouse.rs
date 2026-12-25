@@ -29,13 +29,13 @@ static POS_Y: AtomicI32 = AtomicI32::new(250);
 static BUTTONS: AtomicU8 = AtomicU8::new(0);
 static BOUNDS: AtomicU32 = AtomicU32::new((1280 << 16) | 800);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// Where each recent left-button press happened, so a tap that begins and
-/// ends between two frames is still seen (a fingertip is often that short).
-const PRESS_SLOTS: usize = 8;
-static PRESS_X: [AtomicI32; PRESS_SLOTS] = [const { AtomicI32::new(0) }; PRESS_SLOTS];
-static PRESS_Y: [AtomicI32; PRESS_SLOTS] = [const { AtomicI32::new(0) }; PRESS_SLOTS];
-static PRESS_WRITE: AtomicU32 = AtomicU32::new(0);
-static PRESS_READ: AtomicU32 = AtomicU32::new(0);
+/// The changes of the buttons the desktop has not seen yet, with their
+/// places, so a tap that begins and ends between two frames is still seen (a
+/// fingertip is often that short).
+const CHANGE_SLOTS: usize = 32;
+static CHANGES: [AtomicU64; CHANGE_SLOTS] = [const { AtomicU64::new(0) }; CHANGE_SLOTS];
+static CHANGE_WRITE: AtomicU32 = AtomicU32::new(0);
+static CHANGE_READ: AtomicU32 = AtomicU32::new(0);
 static PACKETS: AtomicU64 = AtomicU64::new(0);
 /// Wheel movement not yet consumed (positive = scroll down), accumulated
 /// from the absolute (vmmouse) packets' z field.
@@ -131,9 +131,17 @@ pub fn set_bounds(width: usize, height: usize) {
 
 pub fn state() -> MouseState {
     let buttons = BUTTONS.load(Ordering::Acquire);
+    with_buttons(
+        buttons,
+        POS_X.load(Ordering::Acquire),
+        POS_Y.load(Ordering::Acquire),
+    )
+}
+
+fn with_buttons(buttons: u8, x: i32, y: i32) -> MouseState {
     MouseState {
-        x: POS_X.load(Ordering::Acquire),
-        y: POS_Y.load(Ordering::Acquire),
+        x,
+        y,
         left: buttons & 1 != 0,
         right: buttons & 2 != 0,
         middle: buttons & 4 != 0,
@@ -148,32 +156,82 @@ pub fn take_wheel() -> i32 {
     WHEEL.swap(0, Ordering::AcqRel).clamp(-64, 64)
 }
 
-fn record_press(x: i32, y: i32) {
-    let write = PRESS_WRITE.load(Ordering::Relaxed);
-    let slot = write as usize % PRESS_SLOTS;
-    PRESS_X[slot].store(x, Ordering::Relaxed);
-    PRESS_Y[slot].store(y, Ordering::Relaxed);
-    PRESS_WRITE.store(write.wrapping_add(1), Ordering::Release);
+fn set_buttons(buttons: u8, x: i32, y: i32) {
+    if BUTTONS.swap(buttons, Ordering::AcqRel) == buttons {
+        return;
+    }
+    let write = CHANGE_WRITE.load(Ordering::Relaxed);
+    let change = (buttons as u64) << 32 | (x as u16 as u64) << 16 | y as u16 as u64;
+    CHANGES[write as usize % CHANGE_SLOTS].store(change, Ordering::Relaxed);
+    CHANGE_WRITE.store(write.wrapping_add(1), Ordering::Release);
 }
 
-/// The next left-button press since the last call (oldest first), as the
-/// pointer position where it happened.
-pub fn take_press() -> Option<(i32, i32)> {
-    let write = PRESS_WRITE.load(Ordering::Acquire);
-    let mut read = PRESS_READ.load(Ordering::Relaxed);
-    if write.wrapping_sub(read) as usize > PRESS_SLOTS {
-        read = write.wrapping_sub(PRESS_SLOTS as u32);
-    }
+/// How many changes of the buttons there have been.
+pub fn changes_made() -> u32 {
+    CHANGE_WRITE.load(Ordering::Acquire)
+}
+
+/// Whether the desktop has taken the first `count` of them.
+pub fn changes_taken(count: u32) -> bool {
+    CHANGE_READ.load(Ordering::Relaxed).wrapping_sub(count) as i32 >= 0
+}
+
+/// The pointer as the desktop takes it: every change of a button in its
+/// turn, one for each call, then the present state.
+pub fn next_state() -> MouseState {
+    let now = state();
+    let write = CHANGE_WRITE.load(Ordering::Acquire);
+    let mut read = CHANGE_READ.load(Ordering::Relaxed);
     if read == write {
-        return None;
+        return now;
     }
-    let slot = read as usize % PRESS_SLOTS;
-    let point = (
-        PRESS_X[slot].load(Ordering::Relaxed),
-        PRESS_Y[slot].load(Ordering::Relaxed),
-    );
-    PRESS_READ.store(read.wrapping_add(1), Ordering::Relaxed);
-    Some(point)
+    if write.wrapping_sub(read) as usize > CHANGE_SLOTS {
+        read = write.wrapping_sub(CHANGE_SLOTS as u32);
+    }
+    let change = CHANGES[read as usize % CHANGE_SLOTS].load(Ordering::Relaxed);
+    read = read.wrapping_add(1);
+    CHANGE_READ.store(read, Ordering::Relaxed);
+    let later = 1 + u64::from(write.wrapping_sub(read));
+    MouseState {
+        // Each its own number, or the next one would not count as a move.
+        generation: now.generation.wrapping_sub(later),
+        ..with_buttons(
+            (change >> 32) as u8,
+            (change >> 16) as u16 as i32,
+            change as u16 as i32,
+        )
+    }
+}
+
+/// A click, a right click and a double click that all came and went between
+/// two frames, taken one by one.
+#[cfg(feature = "boot-test")]
+pub fn quick_clicks_self_test() -> bool {
+    let place = (POS_X.load(Ordering::Relaxed), POS_Y.load(Ordering::Relaxed));
+    let sent = [1u8, 0, 2, 0, 1, 0, 1, 0];
+    for buttons in sent {
+        inject_motion(buttons, i32::from(buttons), 0, 0);
+    }
+    let mut last = u64::MAX;
+    let mut right = true;
+    for buttons in sent {
+        let seen = next_state();
+        right &= seen.left == (buttons & 1 != 0) && seen.right == (buttons & 2 != 0);
+        right &= seen.generation != last;
+        last = seen.generation;
+    }
+    let settled = next_state();
+    right &= !settled.left && !settled.right && settled.generation != last;
+    // More of them than there is room for: the newest count, none is made up.
+    for _ in 0..CHANGE_SLOTS {
+        inject_motion(1, 0, 0, 0);
+        inject_motion(0, 0, 0, 0);
+    }
+    let presses = (0..CHANGE_SLOTS * 2).filter(|_| next_state().left).count();
+    right &= presses == CHANGE_SLOTS / 2 && !next_state().left;
+    POS_X.store(place.0, Ordering::Relaxed);
+    POS_Y.store(place.1, Ordering::Relaxed);
+    right
 }
 
 pub fn ready() -> bool {
@@ -287,16 +345,16 @@ pub fn feed_byte(byte: u8) {
 /// 1 = right, 2 = middle; `dy_down` positive moves the pointer down; a
 /// positive `wheel` is a scroll away from the user (up).
 pub fn inject_motion(buttons: u8, delta_x: i32, dy_down: i32, wheel: i32) {
-    let pressed = buttons & 0x01 != 0 && BUTTONS.load(Ordering::Relaxed) & 1 == 0;
-    BUTTONS.store(buttons & 0x07, Ordering::Release);
     PACKETS.fetch_add(1, Ordering::Relaxed);
     if wheel != 0 {
         WHEEL.fetch_add(wheel.saturating_neg(), Ordering::AcqRel);
     }
     if delta_x == 0 && dy_down == 0 {
-        if pressed {
-            record_press(POS_X.load(Ordering::Relaxed), POS_Y.load(Ordering::Relaxed));
-        }
+        set_buttons(
+            buttons & 0x07,
+            POS_X.load(Ordering::Relaxed),
+            POS_Y.load(Ordering::Relaxed),
+        );
         return;
     }
     let packed = BOUNDS.load(Ordering::Acquire);
@@ -312,9 +370,7 @@ pub fn inject_motion(buttons: u8, delta_x: i32, dy_down: i32, wheel: i32) {
         .clamp(0, max_y);
     POS_X.store(next_x, Ordering::Release);
     POS_Y.store(next_y, Ordering::Release);
-    if pressed {
-        record_press(next_x, next_y);
-    }
+    set_buttons(buttons & 0x07, next_x, next_y);
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
@@ -322,8 +378,6 @@ pub fn inject_motion(buttons: u8, delta_x: i32, dy_down: i32, wheel: i32) {
 /// screen; buttons and wheel as in `inject_motion`.
 pub fn inject_absolute(buttons: u8, x: u32, y: u32, wheel: i32) {
     DEVICE_SEEN.store(true, Ordering::Release);
-    let pressed = buttons & 0x01 != 0 && BUTTONS.load(Ordering::Relaxed) & 1 == 0;
-    BUTTONS.store(buttons & 0x07, Ordering::Release);
     PACKETS.fetch_add(1, Ordering::Relaxed);
     if wheel != 0 {
         WHEEL.fetch_add(wheel.saturating_neg(), Ordering::AcqRel);
@@ -335,9 +389,7 @@ pub fn inject_absolute(buttons: u8, x: u32, y: u32, wheel: i32) {
     let next_y = (y.min(0xffff) as u64 * max_y as u64 / 0xffff) as i32;
     POS_X.store(next_x, Ordering::Release);
     POS_Y.store(next_y, Ordering::Release);
-    if pressed {
-        record_press(next_x, next_y);
-    }
+    set_buttons(buttons & 0x07, next_x, next_y);
     GENERATION.fetch_add(1, Ordering::Release);
 }
 
@@ -419,9 +471,6 @@ fn apply_vmmouse_packet(flags: u32, x: u32, y: u32) {
     if flags & VMMOUSE_MIDDLE != 0 {
         buttons |= 4;
     }
-    let pressed = buttons & 1 != 0 && BUTTONS.load(Ordering::Relaxed) & 1 == 0;
-    BUTTONS.store(buttons, Ordering::Release);
-
     let packed = BOUNDS.load(Ordering::Acquire);
     let max_x = ((packed >> 16) as i32 - 1).max(0);
     let max_y = ((packed & 0xffff) as i32 - 1).max(0);
@@ -438,9 +487,7 @@ fn apply_vmmouse_packet(flags: u32, x: u32, y: u32) {
     };
     POS_X.store(next_x.clamp(0, max_x), Ordering::Release);
     POS_Y.store(next_y.clamp(0, max_y), Ordering::Release);
-    if pressed {
-        record_press(next_x.clamp(0, max_x), next_y.clamp(0, max_y));
-    }
+    set_buttons(buttons, next_x.clamp(0, max_x), next_y.clamp(0, max_y));
     PACKETS.fetch_add(1, Ordering::Relaxed);
     GENERATION.fetch_add(1, Ordering::Release);
 }

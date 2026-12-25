@@ -111,8 +111,45 @@ pub fn unix_nanoseconds() -> u128 {
     base.saturating_add(monotonic.saturating_sub(started) as u128)
 }
 
+/// How far the running clock was put from the hardware clock (Windows keeps
+/// local time in that one).
+static CORRECTION: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
+
+/// Reads the hardware clock again after sleep; what the running clock was put
+/// right by still holds.
+pub fn resume() -> bool {
+    let verified = initialize().verified;
+    if verified {
+        let right = UNIX_BASE
+            .load(Ordering::Acquire)
+            .saturating_add_signed(CORRECTION.load(Ordering::Acquire));
+        UNIX_BASE.store(right, Ordering::Release);
+    }
+    verified
+}
+
+/// Sleep must not undo a clock that was put right.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+pub fn self_test() -> bool {
+    let before = unix_seconds();
+    set_unix_seconds(before.saturating_sub(7_200));
+    let read = resume();
+    let kept = unix_seconds().abs_diff(before.saturating_sub(7_200)) <= 3;
+    set_unix_seconds(unix_seconds().saturating_add(7_200));
+    let back = unix_seconds().abs_diff(before) <= 3;
+    crate::serial::format(format_args!(
+        "AEROS_CLOCK_SLEEP read={read} kept={kept} back={back} verified={}\n",
+        read && kept && back
+    ));
+    read && kept && back
+}
+
 /// Sets the running clock (not the hardware clock).
 pub fn set_unix_seconds(seconds: u64) {
+    let moved = (seconds as i64).saturating_sub(unix_seconds() as i64);
+    let _ = CORRECTION.fetch_update(Ordering::AcqRel, Ordering::Acquire, |by| {
+        Some(by.saturating_add(moved))
+    });
     UNIX_BASE.store(seconds, Ordering::Release);
     MONOTONIC_BASE.store(crate::time::monotonic_nanoseconds(), Ordering::Release);
     CLOCK_SETS.fetch_add(1, Ordering::AcqRel);

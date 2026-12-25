@@ -27,6 +27,7 @@ screen-log = []
 aero-probe = []
 
 [dependencies]
+search-ui = { path = "../search-ui" }
 
 [[bin]]
 name = "aeros-kernel"

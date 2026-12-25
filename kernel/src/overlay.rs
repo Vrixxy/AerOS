@@ -621,10 +621,10 @@ pub fn descriptor_metadata(descriptor: u32) -> Result<Metadata, VfsError> {
     })
 }
 
-pub fn descriptor_path(descriptor: u32) -> Option<([u8; 128], usize)> {
+pub fn descriptor_path(descriptor: u32) -> Option<([u8; vfs::PATH_BYTES], usize)> {
     let listing = snapshot(descriptor).ok()?;
     let text = listing.path.as_str();
-    let mut bytes = [0u8; 128];
+    let mut bytes = [0u8; vfs::PATH_BYTES];
     bytes[..text.len()].copy_from_slice(text.as_bytes());
     Some((bytes, text.len()))
 }

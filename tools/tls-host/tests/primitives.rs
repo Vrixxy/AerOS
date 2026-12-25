@@ -153,7 +153,7 @@ fn aes128_gcm_nist_cases() {
 #[test]
 fn kernel_self_test_passes() {
     let report = tls_host::tls::selftest::run();
-    assert!(report.hashes && report.key_schedule && report.x25519 && report.aead);
+    assert!(report.hashes && report.key_schedule && report.x25519 && report.mlkem && report.aead);
     assert_eq!(report.signatures, 4);
     assert!(report.rejects_bad_signatures);
     assert!(report.verified());

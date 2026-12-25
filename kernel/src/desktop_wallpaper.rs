@@ -25,7 +25,11 @@ pub(super) const CUSTOM: usize = VALLEY + 1;
 const DEFAULT: usize = 0;
 
 const CHOICE_PATH: &str = "/data/WALLPAPR.DAT";
-const PICTURE_PATH: &str = "/data/WALLPAPR.IMG";
+/// The user's own picture. A file in `/data` holds 4 KB at most when it is kept
+/// on the disk, so that is only for machines without a home volume.
+const HOME_PICTURE: &str = "/home/.wallpaper";
+const NEW_PICTURE: &str = "/home/.wallpaper.new";
+const DATA_PICTURE: &str = "/data/WALLPAPR.IMG";
 const CHOICE_MAGIC: &[u8; 4] = b"AEW1";
 const MAX_PICTURE_BYTES: u64 = 48 * 1024 * 1024;
 
@@ -164,7 +168,7 @@ pub(super) fn apply(index: usize) -> bool {
         install(None, VALLEY);
         return true;
     }
-    let Some(data) = read_all(PICTURE_PATH) else {
+    let Some(data) = read_all(picture_path()) else {
         return false;
     };
     let Some(image) = decode_rgba(data.as_slice()) else {
@@ -197,8 +201,34 @@ fn read_all(path: &str) -> Option<crate::memory::PageBuffer> {
     Some(buffer)
 }
 
-fn write_all(path: &str, data: &[u8]) -> bool {
-    let Ok(descriptor) = vfs::open_file(path, true, false, true, 0o600, true) else {
+fn picture_path() -> &'static str {
+    if crate::datafs::route("/home").is_some() {
+        HOME_PICTURE
+    } else {
+        DATA_PICTURE
+    }
+}
+
+/// Keeps the picture's bytes. On the home volume they are written beside the
+/// old ones and read back before they take their place.
+fn keep_picture(data: &[u8]) -> bool {
+    if picture_path() == DATA_PICTURE {
+        return write_all(DATA_PICTURE, false, data);
+    }
+    let _ = vfs::remove(NEW_PICTURE, false);
+    let kept = write_all(NEW_PICTURE, true, data)
+        && read_all(NEW_PICTURE)
+            .is_some_and(|copy| copy.as_slice().get(..data.len()) == Some(data))
+        && vfs::rename(NEW_PICTURE, HOME_PICTURE).is_ok();
+    if !kept {
+        let _ = vfs::remove(NEW_PICTURE, false);
+    }
+    kept
+}
+
+/// `fresh`: the file must not be there yet.
+fn write_all(path: &str, fresh: bool, data: &[u8]) -> bool {
+    let Ok(descriptor) = vfs::open_file(path, true, fresh, !fresh, 0o600, true) else {
         return false;
     };
     let mut written = 0;
@@ -220,7 +250,7 @@ fn save_choice() {
         CHOICE_MAGIC[3],
         current() as u8,
     ];
-    let saved = write_all(CHOICE_PATH, &record);
+    let saved = write_all(CHOICE_PATH, false, &record);
     serial::format(format_args!(
         "AEROS_WALLPAPER saved={saved} index={}\n",
         current()
@@ -243,7 +273,7 @@ pub(super) fn tell_start_menu() {
 /// The wallpaper picked last time (after the data disk is up).
 #[cfg_attr(feature = "boot-test", allow(dead_code))]
 pub(super) fn load_choice() {
-    HAS_CUSTOM.store(vfs::metadata(PICTURE_PATH).is_ok(), Ordering::Release);
+    HAS_CUSTOM.store(vfs::metadata(picture_path()).is_ok(), Ordering::Release);
     let mut record = [0u8; 8];
     let Ok(descriptor) = vfs::open_file(CHOICE_PATH, false, false, false, 0, false) else {
         return;
@@ -264,7 +294,7 @@ pub(super) fn load_choice() {
 pub(super) fn use_picture(path: &str) -> Result<(), &'static str> {
     let data = read_all(path).ok_or("can't read that picture")?;
     let image = decode_rgba(data.as_slice()).ok_or("not a picture AerOS can show")?;
-    if !write_all(PICTURE_PATH, data.as_slice()) {
+    if !keep_picture(data.as_slice()) {
         return Err("couldn't save the picture");
     }
     HAS_CUSTOM.store(true, Ordering::Release);
@@ -272,6 +302,35 @@ pub(super) fn use_picture(path: &str) -> Result<(), &'static str> {
     save_choice();
     tell_start_menu();
     Ok(())
+}
+
+/// AEROS_WALLPAPER_KEPT: a picture larger than a file in `/data` may be is kept
+/// and replaced whole, also after a copy that was cut off.
+#[cfg(feature = "boot-test")]
+pub(super) fn self_test() -> bool {
+    if picture_path() == DATA_PICTURE {
+        serial::line("AEROS_WALLPAPER_KEPT home=false verified=true");
+        return true;
+    }
+    let held = |data: &[u8]| {
+        read_all(HOME_PICTURE).is_some_and(|copy| copy.as_slice().get(..data.len()) == Some(data))
+    };
+    let first: Vec<u8> = (0..70_000u32).map(|at| (at * 7 >> 3) as u8).collect();
+    let second: Vec<u8> = first.iter().map(|byte| !byte).collect();
+    let kept = keep_picture(&first) && held(&first);
+    let replaced = keep_picture(&second) && held(&second);
+    let half = first.get(..30_000).unwrap_or_default();
+    let resumed = write_all(NEW_PICTURE, false, half)
+        && held(&second)
+        && keep_picture(&first)
+        && held(&first);
+    let clean = vfs::metadata(NEW_PICTURE).is_err();
+    let _ = vfs::remove(HOME_PICTURE, false);
+    let verified = kept && replaced && resumed && clean;
+    serial::format(format_args!(
+        "AEROS_WALLPAPER_KEPT kept={kept} replaced={replaced} resumed={resumed} clean={clean} verified={verified}\n"
+    ));
+    verified
 }
 
 pub(super) fn is_picture(name: &str) -> bool {
@@ -356,9 +415,7 @@ impl DesktopState {
             DesktopKey::Right | DesktopKey::Down | DesktopKey::Tab => {
                 self.show_background((current() + 1) % total)
             }
-            DesktopKey::Escape | DesktopKey::Activate | DesktopKey::Menu => {
-                self.close_backgrounds()
-            }
+            DesktopKey::Escape | DesktopKey::Activate => self.close_backgrounds(),
             _ => return Some(DesktopAction::Idle),
         }
         Some(DesktopAction::Redraw)

@@ -42,6 +42,8 @@ pub enum Dirty {
 }
 
 pub struct FrameBuffer {
+    /// The desktop's back buffer: writes are noted in `damage`.
+    tracked: bool,
     address: *mut u32,
     pixels: usize,
     width: usize,
@@ -56,11 +58,27 @@ static BRIGHTNESS_SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::Ato
 
 static BRIGHTNESS_WANTED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(100);
 
+/// Full brightness for the boot screen, whatever the saved level.
+static FULL_HOLD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Holds the screen at full brightness (the boot screen), or goes back to
+/// the level last asked for.
+pub fn hold_full_brightness(on: bool) {
+    FULL_HOLD.store(on, core::sync::atomic::Ordering::Relaxed);
+    let wanted = BRIGHTNESS_WANTED.load(core::sync::atomic::Ordering::Relaxed);
+    set_brightness(wanted.min(100) as u8);
+}
+
 /// Uses the panel's real backlight when a display driver offers one, and
 /// dims pixels as they are copied otherwise.
 pub fn set_brightness(percent: u8) {
     let percent = percent.clamp(5, 100) as u32;
     BRIGHTNESS_WANTED.store(percent, core::sync::atomic::Ordering::Relaxed);
+    let percent = if FULL_HOLD.load(core::sync::atomic::Ordering::Relaxed) {
+        100
+    } else {
+        percent
+    };
     #[cfg(feature = "linux-drivers")]
     let percent = if crate::linux::set_backlight(percent) {
         100
@@ -90,9 +108,186 @@ fn dim_pixel(value: u32, percent: u32) -> u32 {
     (value & 0xff00_0000) | scale(16) | scale(8) | scale(0)
 }
 
+/// What the desktop's back buffer holds, in square tiles: a frame then puts
+/// back only the wallpaper it painted over and sends the screen only what it
+/// touched, instead of every pixel of it twice. Only the bootstrap processor
+/// draws there, so plain loads and stores do.
+pub mod damage {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub const TILE: usize = 64;
+    /// Tiles per side, so a screen of up to 4096 pixels either way.
+    pub const GRID: usize = 64;
+    /// Tiles that differ from the wallpaper.
+    static PAINTED: [AtomicU64; GRID] = [const { AtomicU64::new(u64::MAX) }; GRID];
+    /// Tiles written since the last `take`.
+    static TOUCHED: [AtomicU64; GRID] = [const { AtomicU64::new(u64::MAX) }; GRID];
+    /// Which wallpaper the unpainted tiles show.
+    static BASE: AtomicU64 = AtomicU64::new(0);
+
+    /// `(x, y, width, height)` in pixels.
+    pub type Area = (usize, usize, usize, usize);
+
+    fn set(grid: &[AtomicU64; GRID], (x, y, width, height): Area) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (left, right) = (x / TILE, (x + width - 1) / TILE);
+        if right >= GRID {
+            return;
+        }
+        let bits = (u64::MAX >> (GRID - 1 - (right - left))) << left;
+        let rows = y / TILE..=((y + height - 1) / TILE).min(GRID - 1);
+        for row in grid.iter().take(*rows.end() + 1).skip(*rows.start()) {
+            let held = row.load(Relaxed);
+            if held & bits != bits {
+                row.store(held | bits, Relaxed);
+            }
+        }
+    }
+
+    /// Something other than the wallpaper was drawn over `area`.
+    pub fn painted(area: Area) {
+        set(&PAINTED, area);
+        set(&TOUCHED, area);
+    }
+
+    /// `painted` for one pixel.
+    #[inline(always)]
+    pub fn painted_pixel(x: usize, y: usize) {
+        let bit = 1u64 << (x / TILE % 64);
+        if let (Some(painted), Some(touched)) = (PAINTED.get(y / TILE), TOUCHED.get(y / TILE)) {
+            let (held, sent) = (painted.load(Relaxed), touched.load(Relaxed));
+            if held & sent & bit == 0 {
+                painted.store(held | bit, Relaxed);
+                touched.store(sent | bit, Relaxed);
+            }
+        }
+    }
+
+    /// `area` changed, back to what the wallpaper has there.
+    pub fn touched(area: Area) {
+        set(&TOUCHED, area);
+    }
+
+    /// The next `take` covers the whole screen.
+    pub fn touch_all() {
+        for row in &TOUCHED {
+            row.store(u64::MAX, Relaxed);
+        }
+    }
+
+    /// Starts a frame on wallpaper `key`: the tiles to copy in row `row` come
+    /// from `repaint`. False when the buffer shows another one, so all of it
+    /// has to be copied.
+    pub fn same_base(key: u64) -> bool {
+        BASE.swap(key, Relaxed) == key
+    }
+
+    /// The tiles of row `row` that no longer show the wallpaper; they count
+    /// as showing it, and as touched, from now on.
+    pub fn repaint(row: usize) -> u64 {
+        let bits = PAINTED.get(row).map_or(0, |row| row.swap(0, Relaxed));
+        if let Some(touched) = TOUCHED.get(row) {
+            touched.store(touched.load(Relaxed) | bits, Relaxed);
+        }
+        bits
+    }
+
+    /// The areas touched since the last call, at most `areas.len()` of them,
+    /// as bands from top to bottom. Their widths are multiples of `step`
+    /// where the screen allows it.
+    pub fn take(width: usize, height: usize, areas: &mut [Area]) -> usize {
+        let rows = height.div_ceil(TILE).min(GRID);
+        let mut grid = [0u64; GRID];
+        for (bits, row) in grid.iter_mut().zip(&TOUCHED) {
+            *bits = row.swap(0, Relaxed);
+        }
+        bands(grid.get(..rows).unwrap_or(&[]), width, height, areas)
+    }
+
+    fn bands(rows: &[u64], width: usize, height: usize, areas: &mut [Area]) -> usize {
+        let columns = width.div_ceil(TILE).clamp(1, GRID);
+        let inside = u64::MAX >> (GRID - columns);
+        // Tile columns and rows of each band: left, right, top, bottom.
+        let mut bands = [(0usize, 0usize, 0usize, 0usize); GRID];
+        let mut count = 0usize;
+        for (row, bits) in rows.iter().enumerate() {
+            let bits = bits & inside;
+            if bits == 0 {
+                continue;
+            }
+            let (left, right) = (
+                bits.trailing_zeros() as usize,
+                64 - bits.leading_zeros() as usize,
+            );
+            if let Some(last) = count.checked_sub(1).and_then(|last| bands.get_mut(last)) {
+                let joined = (last.0.min(left), last.1.max(right), last.2, row + 1);
+                let size =
+                    |band: &(usize, usize, usize, usize)| (band.1 - band.0) * (band.3 - band.2);
+                let apart = size(last) + right - left;
+                if count == areas.len() || size(&joined) * 4 <= apart * 5 {
+                    *last = joined;
+                    continue;
+                }
+            }
+            if let Some(band) = bands.get_mut(count) {
+                *band = (left, right, row, row + 1);
+                count += 1;
+            }
+        }
+        for (area, band) in areas.iter_mut().zip(bands.iter().take(count)) {
+            let (x, y) = (band.0 * TILE, band.2 * TILE);
+            *area = (
+                x,
+                y,
+                (band.1 * TILE).min(width) - x,
+                (band.3 * TILE).min(height) - y,
+            );
+        }
+        count.min(areas.len())
+    }
+
+    /// Every touched tile lies in exactly the bands, and bands stay inside
+    /// the screen.
+    #[cfg(feature = "boot-test")]
+    pub fn self_test() -> bool {
+        let (width, height) = (2880usize, 1800usize);
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut kept = true;
+        for round in 0..500 {
+            let mut rows = [0u64; 29];
+            for row in rows.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if seed % 5 < round % 5 {
+                    *row = 1 << (seed >> 8 & 63) | 1 << (seed >> 16 & 63);
+                }
+            }
+            let mut areas = [(0, 0, 0, 0); 8];
+            let count = bands(&rows, width, height, &mut areas);
+            for (index, bits) in rows.iter().enumerate() {
+                for column in (0..45).filter(|column| bits & (1 << column) != 0) {
+                    kept &= areas.iter().take(count).any(|&(x, y, w, h)| {
+                        (x..x + w).contains(&(column * TILE))
+                            && (y..y + h).contains(&(index * TILE))
+                    });
+                }
+            }
+            kept &= areas
+                .iter()
+                .take(count)
+                .all(|&(x, y, w, h)| w > 0 && h > 0 && x + w <= width && y + h <= height);
+        }
+        kept && bands(&[0; 29], width, height, &mut [(0, 0, 0, 0); 8]) == 0
+    }
+}
+
 impl FrameBuffer {
     pub unsafe fn new(info: FrameBufferInfo) -> Self {
         Self {
+            tracked: false,
             address: info.address,
             pixels: info.size / core::mem::size_of::<u32>(),
             width: info.width,
@@ -109,6 +304,74 @@ impl FrameBuffer {
     /// As for `new`.
     pub unsafe fn retarget(&mut self, info: FrameBufferInfo) {
         *self = unsafe { Self::new(info) };
+    }
+
+    /// Notes this buffer's writes in `damage`: it is the desktop's back buffer.
+    pub fn track(&mut self) {
+        const LIMIT: usize = damage::TILE * damage::GRID;
+        self.tracked = self.width <= LIMIT && self.height <= LIMIT;
+        if !self.tracked {
+            damage::touch_all();
+        }
+    }
+
+    pub fn tracked(mut self) -> Self {
+        self.track();
+        self
+    }
+
+    /// The brightness is not the one the screen was last drawn with.
+    pub fn brightness_changed(&self) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        BRIGHTNESS.load(Relaxed) != BRIGHTNESS_SHOWN.load(Relaxed)
+    }
+
+    /// Notes a write past this type (the graphics chip's, a raw copy).
+    pub fn note(&self, x: i32, y: i32, width: i32, height: i32) {
+        if !self.tracked {
+            return;
+        }
+        let clamp = |value: i32, limit: usize| value.clamp(0, limit as i32) as usize;
+        let (left, top) = (clamp(x, self.width), clamp(y, self.height));
+        let right = clamp(x.saturating_add(width), self.width);
+        let bottom = clamp(y.saturating_add(height), self.height);
+        damage::painted((
+            left,
+            top,
+            right.saturating_sub(left),
+            bottom.saturating_sub(top),
+        ));
+    }
+
+    /// Makes the buffer show the wallpaper `packed` (known by `key`) again.
+    pub fn restore_wallpaper(&mut self, packed: &[u32], key: u64) -> bool {
+        let active_pixels = self.stride.saturating_mul(self.height);
+        if active_pixels > self.pixels || active_pixels > packed.len() {
+            return false;
+        }
+        if !self.tracked || !damage::same_base(key) {
+            for row in 0..damage::GRID {
+                damage::repaint(row);
+            }
+            damage::touch_all();
+            return self.blit_packed(packed);
+        }
+        for tile_row in 0..self.height.div_ceil(damage::TILE) {
+            let mut bits = damage::repaint(tile_row);
+            let top = tile_row * damage::TILE;
+            let height = damage::TILE.min(self.height - top);
+            while bits != 0 {
+                let first = bits.trailing_zeros() as usize;
+                let run = (bits >> first).trailing_ones() as usize;
+                bits &= !((u64::MAX >> (64 - run)) << first);
+                let left = first * damage::TILE;
+                let right = ((first + run) * damage::TILE).min(self.width);
+                if left < right {
+                    self.blit_packed_region(packed, left, top, right - left, height);
+                }
+            }
+        }
+        true
     }
 
     pub fn width(&self) -> usize {
@@ -259,6 +522,9 @@ impl FrameBuffer {
         if y >= self.height || x.saturating_add(source.len() / 4) > self.width {
             return;
         }
+        if self.tracked {
+            damage::painted((x, y, source.len() / 4, 1));
+        }
         let base = y * self.stride + x;
         for (col, pixel) in source.chunks_exact(4).enumerate() {
             let value = match self.format {
@@ -274,18 +540,15 @@ impl FrameBuffer {
         if active_pixels > self.pixels || active_pixels > packed.len() {
             return false;
         }
-        for (index, value) in packed.iter().enumerate().take(active_pixels) {
-            unsafe {
-                core::ptr::write_volatile(self.address.add(index), *value);
-            }
+        // SAFETY: both hold `active_pixels`, checked above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(packed.as_ptr(), self.address, active_pixels);
         }
         true
     }
 
     /// Same as `blit_packed` but restricted to a sub-rectangle of `packed`
-    /// (which must share this framebuffer's stride/height layout). Each
-    /// pixel is a separate volatile MMIO write, so this is the cheap way to
-    /// refresh a small moving region without paying for the whole screen.
+    /// (which must share this framebuffer's stride/height layout).
     pub fn blit_packed_region(
         &mut self,
         packed: &[u32],
@@ -302,13 +565,17 @@ impl FrameBuffer {
         {
             return false;
         }
+        if self.tracked {
+            damage::touched((x, y, width, height));
+        }
         for row in 0..height {
-            let row_start = (y + row) * self.stride + x;
-            for col in 0..width {
-                let index = row_start + col;
-                unsafe {
-                    core::ptr::write_volatile(self.address.add(index), packed[index]);
-                }
+            let start = (y + row) * self.stride + x;
+            let Some(from) = packed.get(start..start + width) else {
+                return false;
+            };
+            // SAFETY: the run lies inside the frame, checked above.
+            unsafe {
+                core::ptr::copy_nonoverlapping(from.as_ptr(), self.address.add(start), width);
             }
         }
         true
@@ -353,12 +620,28 @@ impl FrameBuffer {
         let percent = BRIGHTNESS.load(core::sync::atomic::Ordering::Relaxed);
         let changed =
             BRIGHTNESS_SHOWN.swap(percent, core::sync::atomic::Ordering::Relaxed) != percent;
-        for (index, slot) in shadow.iter_mut().enumerate().take(active_pixels) {
-            let value = unsafe { core::ptr::read(source.address.add(index)) };
-            if changed || *slot != value {
-                *slot = value;
-                unsafe {
-                    core::ptr::write_volatile(self.address.add(index), dim_pixel(value, percent));
+        if self.stride == 0 {
+            return false;
+        }
+        for (row, shown) in shadow[..active_pixels].chunks_mut(self.stride).enumerate() {
+            let start = row * self.stride;
+            // SAFETY: a row of `source`, which holds `active_pixels`.
+            let wanted =
+                unsafe { core::slice::from_raw_parts(source.address.add(start), shown.len()) };
+            // Most rows of most frames are the same as before.
+            if !changed && *shown == *wanted {
+                continue;
+            }
+            for (column, (slot, &value)) in shown.iter_mut().zip(wanted).enumerate() {
+                if changed || *slot != value {
+                    *slot = value;
+                    // SAFETY: inside this frame's `active_pixels`.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            self.address.add(start + column),
+                            dim_pixel(value, percent),
+                        );
+                    }
                 }
             }
         }
@@ -394,10 +677,10 @@ impl FrameBuffer {
         }
         for row in y..y + height {
             let start = row * self.stride + x;
-            for index in start..start + width {
+            for (index, shown) in shadow.iter_mut().enumerate().skip(start).take(width) {
                 let value = unsafe { core::ptr::read(source.address.add(index)) };
-                if shadow[index] != value {
-                    shadow[index] = value;
+                if *shown != value {
+                    *shown = value;
                     unsafe {
                         core::ptr::write_volatile(
                             self.address.add(index),
@@ -433,6 +716,9 @@ impl FrameBuffer {
         {
             return false;
         }
+        if self.tracked {
+            damage::painted((x, y, width, height));
+        }
         for (row, &source_row) in rows.iter().enumerate() {
             let from = unsafe { source.add(source_row as usize * source_stride) };
             let to = unsafe { self.address.add((y + row) * self.stride + x) };
@@ -463,6 +749,9 @@ impl FrameBuffer {
             || (y + height).saturating_sub(1).saturating_mul(self.stride) + x + width > self.pixels
         {
             return false;
+        }
+        if self.tracked {
+            damage::painted((x, y, width, height));
         }
         for row in 0..height {
             unsafe {
@@ -506,28 +795,15 @@ impl FrameBuffer {
         {
             return false;
         }
-        for index in 0..active_pixels {
-            let value = unsafe { core::ptr::read(source.address.add(index)) };
-            unsafe {
-                core::ptr::write_volatile(self.address.add(index), value);
-            }
+        // SAFETY: both hold `active_pixels`, checked above.
+        unsafe {
+            core::ptr::copy_nonoverlapping(source.address, self.address, active_pixels);
         }
         true
     }
 
     pub fn clear(&mut self, color: Color) {
-        let packed = self.pack(color);
-        for y in 0..self.height {
-            let row = y * self.stride;
-            for x in 0..self.width {
-                let index = row + x;
-                if index < self.pixels {
-                    unsafe {
-                        core::ptr::write_volatile(self.address.add(index), packed);
-                    }
-                }
-            }
-        }
+        self.rectangle(0, 0, self.width as i32, self.height as i32, color);
     }
 
     pub fn vertical_gradient(&mut self, top: Color, bottom: Color) {
@@ -588,6 +864,9 @@ impl FrameBuffer {
         if start >= end || row_start.saturating_add(end - start) > self.pixels {
             return;
         }
+        if self.tracked {
+            damage::painted((start, y as usize, end - start, 1));
+        }
         if matches!(self.format, PixelFormat::Bitmask { .. }) {
             for px in start..end {
                 self.blend(px as i32, y, color, alpha);
@@ -601,22 +880,9 @@ impl FrameBuffer {
         let row =
             unsafe { core::slice::from_raw_parts_mut(self.address.add(row_start), end - start) };
         if alpha == 255 {
-            row.fill(packed);
-            return;
-        }
-        let alpha = alpha as u32;
-        let inverse = 255 - alpha;
-        let source = [
-            (packed & 0xff) * alpha,
-            ((packed >> 8) & 0xff) * alpha,
-            ((packed >> 16) & 0xff) * alpha,
-        ];
-        for pixel in row.iter_mut() {
-            let value = *pixel;
-            let c0 = ((value & 0xff) * inverse + source[0]) / 255;
-            let c1 = (((value >> 8) & 0xff) * inverse + source[1]) / 255;
-            let c2 = (((value >> 16) & 0xff) * inverse + source[2]) / 255;
-            *pixel = c0 | (c1 << 8) | (c2 << 16);
+            crate::arch::pixels::fill(row, packed);
+        } else {
+            crate::arch::pixels::blend(row, packed, alpha);
         }
     }
 
@@ -674,9 +940,15 @@ impl FrameBuffer {
             }
             return;
         }
+        if self.tracked {
+            damage::painted((x as usize, y as usize, n, 1));
+        }
         let swap = !matches!(self.format, PixelFormat::Bgr);
         // SAFETY: the run lies inside the frame (checked above).
         let row = unsafe { core::slice::from_raw_parts_mut(self.address.add(start), n) };
+        if !swap && crate::arch::pixels::blend_covered(row, values) {
+            return;
+        }
         for (pixel, value) in row.iter_mut().zip(values) {
             let coverage = value >> 24;
             if coverage == 0 {
@@ -715,10 +987,18 @@ impl FrameBuffer {
         let right = x.saturating_add(width).min(self.width as i32);
         let bottom = y.saturating_add(height).min(self.height as i32);
         let packed = self.pack(color);
+        let length = (right - left).max(0) as usize;
+        self.note(left, top, right - left, bottom - top);
         for py in top..bottom {
-            for px in left..right {
-                self.write(px as usize, py as usize, packed);
+            let start = (py as usize)
+                .saturating_mul(self.stride)
+                .saturating_add(left as usize);
+            if start.saturating_add(length) > self.pixels {
+                return;
             }
+            // SAFETY: the run lies inside the frame (checked above).
+            let row = unsafe { core::slice::from_raw_parts_mut(self.address.add(start), length) };
+            crate::arch::pixels::fill(row, packed);
         }
     }
 
@@ -755,6 +1035,9 @@ impl FrameBuffer {
     fn write(&mut self, x: usize, y: usize, value: u32) {
         let index = y.saturating_mul(self.stride).saturating_add(x);
         if index < self.pixels {
+            if self.tracked {
+                damage::painted_pixel(x, y);
+            }
             unsafe {
                 core::ptr::write_volatile(self.address.add(index), value);
             }

@@ -4,6 +4,7 @@
 #   wsl -d Debian -u root -- bash /mnt/c/Users/<you>/AerOS/tools/build-rootfs.sh
 # then copy the result to build/esp/ROOTFS.
 set -e
+REPO=$(cd "$(dirname "$0")/.." && pwd)
 rm -rf /tmp/bb && mkdir -p /tmp/bb && cd /tmp/bb
 apt-get download busybox-static >/dev/null 2>&1
 dpkg-deb -x busybox-static*.deb out
@@ -17,7 +18,7 @@ for a in $($R/bin/busybox --list); do
 done
 # virtio_net is a module in Debian's kernel: bring the initrd's copies (and
 # their two dependencies) along, decompressed, for busybox insmod.
-MODS=/mnt/c/Users/hkvla/AerOS/build/linux-extract/rootfs-tree/usr/lib/modules/6.12.107+deb13-amd64/kernel
+MODS=$REPO/build/linux-extract/rootfs-tree/usr/lib/modules/6.12.107+deb13-amd64/kernel
 mkdir -p $R/lib/modules $R/usr/share/udhcpc
 for m in net/core/failover drivers/net/net_failover drivers/net/virtio_net; do
   xz -dc $MODS/$m.ko.xz > $R/lib/modules/$(basename $m).ko
@@ -73,4 +74,4 @@ truncate -s 64M rootfs.img
 mkfs.ext4 -q -F -L aeros-root -d $R rootfs.img
 ls -la rootfs.img
 
-cp -f /tmp/bb/rootfs.img /mnt/c/Users/hkvla/AerOS/build/linux-extract/rootfs-new.img
+cp -f /tmp/bb/rootfs.img "$REPO/build/linux-extract/rootfs-new.img"

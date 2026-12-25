@@ -45,10 +45,13 @@ try {
     if ($LinuxDrivers) { $features += "linux-drivers" }
     # Extra features for one-off builds, e.g. $env:AEROS_EXTRA_FEATURES = "serial-stamps" to time a boot.
     if ($env:AEROS_EXTRA_FEATURES) { $features += $env:AEROS_EXTRA_FEATURES -split "," }
+    # $env:AEROS_PROFILE = "quick" compiles in a few minutes, for tests while working; never install that.
+    $profileName = if ($env:AEROS_PROFILE) { $env:AEROS_PROFILE } else { "release" }
+    $binary = $binary.Replace("\release\", "\$profileName\")
     if ($features.Count -gt 0) {
-        cargo build --release --target x86_64-unknown-uefi --features ($features -join ",")
+        cargo build --profile $profileName --target x86_64-unknown-uefi --features ($features -join ",")
     } else {
-        cargo build --release --target x86_64-unknown-uefi
+        cargo build --profile $profileName --target x86_64-unknown-uefi
     }
     # A failed build must not hand the previous image on as if it were new.
     if ($LASTEXITCODE -ne 0) {

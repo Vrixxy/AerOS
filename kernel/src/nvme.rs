@@ -16,7 +16,7 @@ const READY_TIMEOUT: usize = 20_000_000;
 const COMMAND_TIMEOUT: usize = 40_000_000;
 const MAX_TRANSFER: u32 = 128 * 1024;
 const TRANSFER_PAGES: u64 = MAX_TRANSFER as u64 / PAGE_SIZE;
-/// Commands a big read keeps the disk busy with at once.
+/// Commands a big transfer keeps the disk busy with at once.
 const BULK_COMMANDS: usize = 8;
 /// Their buffers, then a page each for the lists of those buffers' pages.
 const BULK_PAGES: u64 = BULK_COMMANDS as u64 * (TRANSFER_PAGES + 1);
@@ -96,7 +96,7 @@ struct NvmeState {
     queues: [Queue; 2],
     data: u64,
     prp_list: u64,
-    /// `BULK_PAGES` of DMA memory for big reads; 0 when it can't be used.
+    /// `BULK_PAGES` of DMA memory for big transfers; 0 when it can't be used.
     bulk: u64,
     max_bytes: u32,
     command_id: u16,
@@ -365,55 +365,100 @@ pub fn read_phys(lba: u64, sectors: u32, phys: u64) -> bool {
     NVME.lock().transfer_phys(false, lba, sectors, phys)
 }
 
+impl NvmeState {
+    /// How much one command of a bulk transfer moves; `None` when those can't
+    /// be used for `bytes`.
+    fn bulk_step(&self, bytes: usize) -> Option<usize> {
+        let step = (self.max_bytes.min(MAX_TRANSFER) as usize) & !0xfff;
+        let usable =
+            self.sector_bytes == 512 && self.bulk != 0 && step != 0 && bytes.is_multiple_of(512);
+        usable.then_some(step)
+    }
+
+    fn bulk_buffer(&self, index: usize) -> u64 {
+        self.bulk + index as u64 * u64::from(MAX_TRANSFER)
+    }
+
+    /// Moves `bytes` between the disk and the bulk buffers, `step` in each,
+    /// with one command per buffer and all of them at once.
+    fn bulk_run(&mut self, write: bool, lba: u64, bytes: usize, step: usize) -> bool {
+        let mut commands = [[0u32; 16]; BULK_COMMANDS];
+        let count = bytes.div_ceil(step);
+        if count > BULK_COMMANDS {
+            return false;
+        }
+        for (index, command) in commands.iter_mut().take(count).enumerate() {
+            let begin = index * step;
+            let sectors = ((bytes - begin).min(step) / 512) as u32;
+            let list = self.bulk_buffer(BULK_COMMANDS) + index as u64 * PAGE_SIZE;
+            let at = lba.saturating_add((begin / 512) as u64);
+            let Some(made) =
+                self.transfer_command(write, at, sectors, self.bulk_buffer(index), list)
+            else {
+                return false;
+            };
+            *command = made;
+        }
+        let first = self.command_id.wrapping_add(1);
+        for command in commands.iter().take(count) {
+            self.push(1, *command);
+        }
+        self.ring(1);
+        self.finish_run(first, count)
+    }
+}
+
 /// Reads a run of 512-byte sectors of any length into `buffer` with as few
 /// commands as the controller allows, several at once.
 pub fn read_bulk(lba: u64, buffer: &mut [u8]) -> bool {
     let mut state = NVME.lock();
-    let step = (state.max_bytes.min(MAX_TRANSFER) as usize) & !0xfff;
-    if state.sector_bytes != 512
-        || state.bulk == 0
-        || step == 0
-        || !buffer.len().is_multiple_of(512)
-    {
+    let Some(step) = state.bulk_step(buffer.len()) else {
         return false;
-    }
-    let bulk = state.bulk;
-    let place = |index: usize| bulk + index as u64 * u64::from(MAX_TRANSFER);
-    let lists = place(BULK_COMMANDS);
+    };
     let mut at = lba;
     for run in buffer.chunks_mut(step * BULK_COMMANDS) {
-        let mut commands = [[0u32; 16]; BULK_COMMANDS];
-        let mut count = 0;
-        for (index, part) in run.chunks(step).enumerate() {
-            let sectors = (part.len() / 512) as u32;
-            let list = lists + index as u64 * PAGE_SIZE;
-            let Some(command) = state.transfer_command(false, at, sectors, place(index), list)
-            else {
-                return false;
-            };
-            commands[index] = command;
-            count += 1;
-            at += u64::from(sectors);
-        }
-        let first = state.command_id.wrapping_add(1);
-        for command in commands.iter().take(count) {
-            state.push(1, *command);
-        }
-        state.ring(1);
-        if !state.finish_run(first, count) {
+        if !state.bulk_run(false, at, run.len(), step) {
             return false;
         }
+        at += (run.len() / 512) as u64;
         for (index, part) in run.chunks_mut(step).enumerate() {
             // SAFETY: the driver's bulk DMA memory holds `MAX_TRANSFER` bytes
             // per command and `part` is at most `step` of them.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    place(index) as usize as *const u8,
+                    state.bulk_buffer(index) as usize as *const u8,
                     part.as_mut_ptr(),
                     part.len(),
                 );
             }
         }
+    }
+    true
+}
+
+/// Writes a run of 512-byte sectors of any length the same way. When it
+/// fails, part of the run may be written.
+pub fn write_bulk(lba: u64, data: &[u8]) -> bool {
+    let mut state = NVME.lock();
+    let Some(step) = state.bulk_step(data.len()) else {
+        return false;
+    };
+    let mut at = lba;
+    for run in data.chunks(step * BULK_COMMANDS) {
+        for (index, part) in run.chunks(step).enumerate() {
+            // SAFETY: as in `read_bulk`; no command uses the buffers now.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    part.as_ptr(),
+                    state.bulk_buffer(index) as usize as *mut u8,
+                    part.len(),
+                );
+            }
+        }
+        if !state.bulk_run(true, at, run.len(), step) {
+            return false;
+        }
+        at += (run.len() / 512) as u64;
     }
     true
 }
@@ -438,12 +483,12 @@ pub fn write(lba: u64, sectors: u32, buffer: &[u8]) -> bool {
     NVME.lock().transfer(true, lba, sectors, &mut copy)
 }
 
-/// Whether one big read gives the same bytes as reads of a page each, with
+/// Whether big transfers move the same bytes as ones of a sector each, with
 /// `pattern` put at a sector past the first command's reach. Only for the
 /// test image.
 fn bulk_matches(bytes: usize, pattern: &[u8]) -> bool {
     const COUNT: usize = 2 * BULK_COMMANDS * MAX_TRANSFER as usize / 512 + 301;
-    if bytes != 512 || sectors() < COUNT as u64 {
+    if bytes != 512 || sectors() < 2 * COUNT as u64 {
         return true;
     }
     let Some(mut whole) = crate::memory::PageBuffer::new(COUNT * 512) else {
@@ -460,6 +505,32 @@ fn bulk_matches(bytes: usize, pattern: &[u8]) -> bool {
         .zip(0u64..)
         .all(|(part, lba)| read(lba, 1, &mut sector) && part == sector)
         && whole.as_slice().ends_with(&pattern[..512])
+        && written_matches(whole.as_mut_slice(), COUNT as u64)
+}
+
+/// The same for a big write of `data` at `lba`: every sector gets its own
+/// bytes, and the ones around the run stay as they were.
+fn written_matches(data: &mut [u8], lba: u64) -> bool {
+    for (word, value) in data.chunks_mut(8).zip(0u64..) {
+        word.copy_from_slice(
+            &value.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes()[..word.len()],
+        );
+    }
+    let mut around = [[0u8; 512]; 2];
+    let after = lba + (data.len() / 512) as u64;
+    let [before, behind] = &mut around;
+    if !read(lba - 1, 1, before) || (after < sectors() && !read(after, 1, behind)) {
+        return false;
+    }
+    let mut sector = [0u8; 512];
+    write_bulk(lba, data)
+        && data
+            .chunks(512)
+            .zip(lba..)
+            .all(|(part, lba)| read(lba, 1, &mut sector) && part == sector)
+        && read(lba - 1, 1, &mut sector)
+        && sector == around[0]
+        && (after >= sectors() || read(after, 1, &mut sector) && sector == around[1])
 }
 
 pub fn sectors() -> u64 {

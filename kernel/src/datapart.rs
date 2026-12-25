@@ -335,8 +335,9 @@ fn storage_round_trip(first: u64) -> bool {
         let count = vfs::read(handle, &mut back).unwrap_or(0);
         vfs::close(handle).is_ok() && back.get(..count) == Some(TEXT)
     });
+    let space = crate::linuxspace::self_test();
     let unmounted = crate::datafs::unmount_data().is_ok()
         && crate::datafs::route(PATH).is_none()
         && !crate::datafs::data_mounted();
-    listed && wrote && read && unmounted
+    listed && wrote && read && space && unmounted
 }

@@ -632,6 +632,11 @@ pub fn standby() {
     }
 }
 
+/// The engine isn't on its way up: ready, or not to be had.
+pub fn settled() -> bool {
+    ENGINE.lock().phase != Phase::Starting
+}
+
 /// Aero was opened: the weights are read in while the question is typed.
 pub fn wake() {
     {

@@ -5,6 +5,8 @@
 // Picture library for the Photos/Files/Screenshot apps (their UI is pending).
 #![allow(dead_code)]
 
+use alloc::vec::Vec;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InflateError {
     /// The compressed data ended early or is malformed.
@@ -14,6 +16,7 @@ pub enum InflateError {
 }
 
 const MAX_BITS: usize = 15;
+const MAX_MATCH: usize = 258;
 const LENGTH_BASE: [u16; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
     163, 195, 227, 258,
@@ -144,6 +147,15 @@ impl<'a> Bits<'a> {
         value
     }
 
+    /// Bits used so far, and those the input still has.
+    fn used(&self) -> usize {
+        (self.position * 8).saturating_sub(self.count as usize)
+    }
+
+    fn left(&self) -> usize {
+        (self.data.len() * 8).saturating_sub(self.used())
+    }
+
     /// True once bits beyond the real input have been consumed.
     fn overrun(&self) -> bool {
         // Bytes pulled in minus whole bytes still buffered, versus the input length.
@@ -215,12 +227,7 @@ pub fn inflate(input: &[u8], output: &mut [u8]) -> Result<usize, InflateError> {
             }
             1 | 2 => {
                 let (literal, distance) = if kind == 1 {
-                    let mut lengths = [0u8; 288];
-                    lengths[..144].fill(8);
-                    lengths[144..256].fill(9);
-                    lengths[256..280].fill(7);
-                    lengths[280..].fill(8);
-                    (Huffman::new(&lengths)?, Huffman::new(&[5u8; 30])?)
+                    fixed_tables()?
                 } else {
                     read_dynamic_tables(&mut bits)?
                 };
@@ -234,6 +241,206 @@ pub fn inflate(input: &[u8], output: &mut [u8]) -> Result<usize, InflateError> {
         if last == 1 {
             return Ok(written);
         }
+    }
+}
+
+fn fixed_tables() -> Result<(Huffman, Huffman), InflateError> {
+    let mut lengths = [0u8; 288];
+    lengths[..144].fill(8);
+    lengths[144..256].fill(9);
+    lengths[256..280].fill(7);
+    lengths[280..].fill(8);
+    Ok((Huffman::new(&lengths)?, Huffman::new(&[5u8; 30])?))
+}
+
+/// How far back a match may reach.
+const HISTORY: usize = 32_768;
+/// What one step can give at most.
+const PIECE: usize = 128 * 1024;
+/// More bits than the code tables of a block can take.
+const TABLES_MOST: usize = 600 * 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Block,
+    Tables,
+    Stored(u32),
+    Codes,
+    Done,
+}
+
+/// DEFLATE in pieces, for data that is larger than memory.
+pub struct Stream {
+    /// The last 32 KiB that came out, then room for more.
+    out: Vec<u8>,
+    filled: usize,
+    /// Bits of the input's first byte that were used already.
+    bit: u32,
+    mode: Mode,
+    last: bool,
+    literal: Huffman,
+    distance: Huffman,
+}
+
+/// What a step did: input bytes that aren't needed again, and what came out.
+pub struct Piece<'a> {
+    pub used: usize,
+    pub data: &'a [u8],
+    pub done: bool,
+}
+
+impl Stream {
+    pub fn new() -> Option<Self> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(HISTORY + PIECE).ok()?;
+        out.resize(HISTORY + PIECE, 0);
+        let (literal, distance) = fixed_tables().ok()?;
+        Some(Self {
+            out,
+            filled: 0,
+            bit: 0,
+            mode: Mode::Block,
+            last: false,
+            literal,
+            distance,
+        })
+    }
+
+    /// Forgets everything, for other data.
+    pub fn restart(&mut self) {
+        self.filled = 0;
+        self.bit = 0;
+        self.mode = Mode::Block;
+        self.last = false;
+    }
+
+    /// Goes on with `input`, which starts where the last step's `used` ended;
+    /// `whole` says that nothing comes after it. Give at least 1 KiB unless
+    /// it is the end.
+    pub fn step(&mut self, input: &[u8], whole: bool) -> Result<Piece<'_>, InflateError> {
+        if self.filled > HISTORY {
+            self.out.copy_within(self.filled - HISTORY..self.filled, 0);
+            self.filled = HISTORY;
+        }
+        let begin = self.filled;
+        let mut bits = Bits::new(input);
+        bits.take(self.bit);
+        while self.mode != Mode::Done && self.filled + MAX_MATCH <= self.out.len() {
+            let need = if self.mode == Mode::Tables {
+                TABLES_MOST
+            } else {
+                64
+            };
+            if !whole && bits.left() < need {
+                break;
+            }
+            self.mode = match self.mode {
+                Mode::Block => self.block(&mut bits)?,
+                Mode::Tables => {
+                    (self.literal, self.distance) = read_dynamic_tables(&mut bits)?;
+                    Mode::Codes
+                }
+                Mode::Stored(0) => self.next(),
+                Mode::Stored(left) => {
+                    let from = bits.used() / 8;
+                    let count = (left as usize)
+                        .min(self.out.len() - self.filled)
+                        .min(input.len().saturating_sub(from));
+                    let (Some(data), Some(room)) = (
+                        input.get(from..from + count),
+                        self.out.get_mut(self.filled..self.filled + count),
+                    ) else {
+                        return Err(InflateError::Corrupt);
+                    };
+                    if count == 0 {
+                        return Err(InflateError::Corrupt);
+                    }
+                    room.copy_from_slice(data);
+                    self.filled += count;
+                    bits = Bits::new(input);
+                    bits.position = from + count;
+                    Mode::Stored(left - count as u32)
+                }
+                Mode::Codes => self.symbol(&mut bits)?,
+                Mode::Done => Mode::Done,
+            };
+            if whole && bits.overrun() {
+                return Err(InflateError::Corrupt);
+            }
+        }
+        let used = bits.used();
+        self.bit = (used % 8) as u32;
+        let done = self.mode == Mode::Done;
+        Ok(Piece {
+            used: if done { used.div_ceil(8) } else { used / 8 }.min(input.len()),
+            data: self.out.get(begin..self.filled).unwrap_or(&[]),
+            done,
+        })
+    }
+
+    fn next(&self) -> Mode {
+        if self.last { Mode::Done } else { Mode::Block }
+    }
+
+    fn block(&mut self, bits: &mut Bits) -> Result<Mode, InflateError> {
+        self.last = bits.take(1) == 1;
+        match bits.take(2) {
+            0 => {
+                bits.align_to_byte();
+                let length = bits.take(16);
+                if bits.take(16) != length ^ 0xffff {
+                    return Err(InflateError::Corrupt);
+                }
+                Ok(Mode::Stored(length))
+            }
+            1 => {
+                (self.literal, self.distance) = fixed_tables()?;
+                Ok(Mode::Codes)
+            }
+            2 => Ok(Mode::Tables),
+            _ => Err(InflateError::Corrupt),
+        }
+    }
+
+    /// One byte or one match; the caller made sure of the room.
+    fn symbol(&mut self, bits: &mut Bits) -> Result<Mode, InflateError> {
+        let symbol = usize::from(bits.decode(&self.literal)?);
+        if symbol < 256 {
+            *self
+                .out
+                .get_mut(self.filled)
+                .ok_or(InflateError::Overflow)? = symbol as u8;
+            self.filled += 1;
+            return Ok(Mode::Codes);
+        }
+        if symbol == 256 {
+            return Ok(self.next());
+        }
+        let part = |bases: &[u16], extras: &[u8], index: usize| {
+            bases
+                .get(index)
+                .zip(extras.get(index))
+                .map(|(base, extra)| (usize::from(*base), u32::from(*extra)))
+                .ok_or(InflateError::Corrupt)
+        };
+        let (base, extra) = part(&LENGTH_BASE, &LENGTH_EXTRA, symbol - 257)?;
+        let length = base + bits.take(extra) as usize;
+        let code = usize::from(bits.decode(&self.distance)?);
+        let (base, extra) = part(&DISTANCE_BASE, &DISTANCE_EXTRA, code)?;
+        let back = base + bits.take(extra) as usize;
+        if back > self.filled || self.filled + length > self.out.len() {
+            return Err(InflateError::Corrupt);
+        }
+        let from = self.filled - back;
+        if back >= length {
+            self.out.copy_within(from..from + length, self.filled);
+        } else {
+            for offset in 0..length {
+                self.out[self.filled + offset] = self.out[from + offset];
+            }
+        }
+        self.filled += length;
+        Ok(Mode::Codes)
     }
 }
 

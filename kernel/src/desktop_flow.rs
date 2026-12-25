@@ -452,6 +452,74 @@ pub(super) fn draw_reset(
     );
 }
 
+/// A dark card over the dimmed screen, for the dialogs.
+pub(super) fn draw_sheet(painter: &mut Painter<'_>, layout: Layout, card: Rect) {
+    painter.fill_rounded_rect(
+        layout.rect(Rect::new(-60, -120, DESIGN_WIDTH + 120, 458 + 240)),
+        CornerRadii::all(0),
+        Rgba::new(0, 0, 0, 90),
+    );
+    let radii = layout.radii(CornerRadii::all(34));
+    painter.fill_rounded_rect(layout.rect(card), radii, Rgba::new(17, 17, 17, 255));
+    painter.stroke_rounded_rect(layout.rect(card), radii, 1, HAIRLINE);
+}
+
+pub(super) fn draw_sheet_button(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    bounds: Rect,
+    label: &str,
+    focused: bool,
+) {
+    field_pill(painter, layout, bounds);
+    if focused {
+        painter.stroke_rounded_rect(
+            layout.rect(bounds.expand(3)),
+            layout.radii(CornerRadii::all(bounds.height / 2 + 3)),
+            2,
+            Rgba::new(255, 255, 255, 220),
+        );
+    }
+    let size = (bounds.height * 2 / 5).clamp(10, 14);
+    centered_text(painter, layout, font, bounds, label, size, INK);
+}
+
+/// A field for something secret: its name while empty, dots once typed in.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_secret_field(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    bounds: Rect,
+    typed: usize,
+    label: &str,
+    focused: bool,
+    now: u64,
+) {
+    field_pill(painter, layout, bounds);
+    if focused {
+        painter.stroke_rounded_rect(
+            layout.rect(bounds.expand(2)),
+            layout.radii(CornerRadii::all(bounds.height / 2 + 2)),
+            1,
+            Rgba::new(46, 120, 232, 255),
+        );
+    }
+    let mut shown = ClockBuffer::new();
+    for _ in 0..typed.min(MAX_NAME) {
+        let _ = shown.write_str("*");
+    }
+    if focused && caret_on(now) {
+        let _ = shown.write_str("|");
+    }
+    if typed == 0 && !(focused && caret_on(now)) {
+        centered_text(painter, layout, font, bounds, label, 13, INK_SOFT);
+    } else {
+        centered_text(painter, layout, font, bounds, shown.as_str(), 14, INK);
+    }
+}
+
 /// A centred question with Cancel and a red confirming button (`RESET_OK`),
 /// over a dimmed screen; `focus` 1 is the confirming button.
 pub(super) fn draw_card(
@@ -463,18 +531,48 @@ pub(super) fn draw_card(
     confirm: &str,
     focus: u8,
 ) {
+    let buttons = [
+        (RESET_CANCEL, "Cancel", Rgba::new(14, 14, 14, 255)),
+        (RESET_OK, confirm, Rgba::new(92, 24, 20, 255)),
+    ];
+    let look = Question {
+        card: RESET_CARD,
+        title,
+        lines,
+        buttons: &buttons,
+    };
+    draw_question(painter, layout, font, &look, usize::from(focus));
+}
+
+/// A card with a title, some lines and its buttons: place, words, tint.
+pub(super) struct Question<'a> {
+    pub(super) card: Rect,
+    pub(super) title: &'a str,
+    pub(super) lines: &'a [&'a str],
+    pub(super) buttons: &'a [(Rect, &'a str, Rgba)],
+}
+
+/// Draws a question over a dimmed screen; `focus` is the button Enter means.
+pub(super) fn draw_question(
+    painter: &mut Painter<'_>,
+    layout: Layout,
+    font: RasterFont,
+    question: &Question<'_>,
+    focus: usize,
+) {
+    let card = question.card;
     painter.fill_rounded_rect(
         layout.rect(Rect::new(-60, -60, DESIGN_WIDTH + 120, 458 + 120)),
         CornerRadii::all(0),
         Rgba::new(0, 0, 0, 90),
     );
     painter.fill_rounded_rect(
-        layout.rect(RESET_CARD),
+        layout.rect(card),
         layout.radii(CornerRadii::all(34)),
         Rgba::new(17, 17, 17, 255),
     );
     painter.stroke_rounded_rect(
-        layout.rect(RESET_CARD),
+        layout.rect(card),
         layout.radii(CornerRadii::all(34)),
         1,
         HAIRLINE,
@@ -483,38 +581,25 @@ pub(super) fn draw_card(
         painter,
         layout,
         font,
-        Rect::new(RESET_CARD.x, RESET_CARD.y + 22, RESET_CARD.width, 28),
-        title,
+        Rect::new(card.x, card.y + 22, card.width, 28),
+        question.title,
         19,
         INK,
     );
-    for (index, line) in lines.iter().take(4).enumerate() {
+    for (index, line) in question.lines.iter().take(4).enumerate() {
         centered_text(
             painter,
             layout,
             font,
-            Rect::new(
-                RESET_CARD.x,
-                RESET_CARD.y + 62 + index as i32 * 22,
-                RESET_CARD.width,
-                22,
-            ),
+            Rect::new(card.x, card.y + 62 + index as i32 * 22, card.width, 22),
             line,
             13,
             INK_SOFT,
         );
     }
-    for (index, (bounds, label)) in [(RESET_CANCEL, "Cancel"), (RESET_OK, confirm)]
-        .iter()
-        .enumerate()
-    {
-        let tint = if index == 1 {
-            Rgba::new(92, 24, 20, 255)
-        } else {
-            Rgba::new(14, 14, 14, 255)
-        };
-        light_pill(painter, layout, *bounds, tint);
-        if focus as usize == index {
+    for (index, (bounds, label, tint)) in question.buttons.iter().enumerate() {
+        light_pill(painter, layout, *bounds, *tint);
+        if focus == index {
             painter.stroke_rounded_rect(
                 layout.rect(bounds.expand(3)),
                 layout.radii(CornerRadii::all(bounds.height / 2 + 3)),
@@ -608,9 +693,14 @@ fn dim_rgba(color: Rgba, alpha: u8) -> Rgba {
     )
 }
 
-/// The full-screen black start / restart / shutdown screen: the leaf on a
-/// dark tile that pops in and breathes, expanding halos, and either a pill
-/// progress bar (`progress` = Some) or a caption (`caption` non-empty).
+/// The new feather (Figma), 546 x 457 straight-alpha RGBA.
+const BOOT_FEATHER: &[u8] = include_bytes!("../../assets/boot-feather.rgba");
+const BOOT_FEATHER_W: usize = 546;
+const BOOT_FEATHER_H: usize = 457;
+
+/// The full-screen black start / restart / shutdown screen (Figma): the
+/// feather on black, popping in and breathing, with a white pill bar filling
+/// in #A1A1A1 (`progress` = Some) or a caption under it.
 /// `alpha` fades the whole screen in or out.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_boot_screen(
@@ -624,56 +714,47 @@ pub(super) fn draw_boot_screen(
     alpha: u8,
 ) {
     painter.fill_rounded_rect(screen, CornerRadii::all(0), Rgba::new(0, 0, 0, alpha));
-    let unit = |value: i32| layout.scale.logical(value);
-    let center_x = screen.x + screen.width / 2;
-    let center_y = screen.y + screen.height / 2 - unit(if progress.is_some() { 14 } else { 4 });
     let age = elapsed_ms.min(4_000) * 1_000_000;
     let pop = ease_out_back_milli(progress_of(age, 0, 720_000_000)).max(0);
-    let breath = wave_milli(elapsed_ms * 1_000_000 / 3_400_000) * 22 / 1000;
+    let breath = wave_milli(elapsed_ms * 1_000_000 / 3_400_000) * 15 / 1000;
     let fade = (elapsed_ms.min(600) * alpha as u64 / 600).min(255) as u8;
-    let size = unit(132) * (pop + breath) / 1000;
-    let radius = size * 27 / 100;
-    let tile = Rect::new(center_x - size / 2, center_y - size / 2, size, size);
-    painter.fill_rounded_rect(
-        tile.expand(1),
-        CornerRadii::all(radius + 1),
-        dim_rgba(Rgba::new(255, 255, 255, 28), fade),
-    );
-    painter.fill_rounded_rect(
-        tile,
-        CornerRadii::all(radius),
-        dim_rgba(Rgba::new(22, 22, 24, 255), fade),
-    );
-    let logo_w = size * 66 / 100;
-    let logo_h = crate::logo::height_for(logo_w);
-    let logo = Rect::new(center_x - logo_w / 2, center_y - logo_h / 2, logo_w, logo_h);
+    // Feather: 20.5% of the screen wide, centred at 42% of its height.
+    let width = (screen.width as i64 * 205 / 1000 * (pop + breath) as i64 / 1000) as i32;
+    let height = width * BOOT_FEATHER_H as i32 / BOOT_FEATHER_W as i32;
+    let center_x = screen.x + screen.width / 2;
+    let center_y = screen.y + screen.height * 42 / 100;
     painter.draw_rgba_scaled_alpha(
-        logo,
-        crate::logo::rgba(),
-        crate::logo::WIDTH,
-        crate::logo::HEIGHT,
+        Rect::new(center_x - width / 2, center_y - height / 2, width, height),
+        BOOT_FEATHER,
+        BOOT_FEATHER_W,
+        BOOT_FEATHER_H,
         fade,
     );
     if let Some(progress) = progress {
-        // Figma: 571 x 24 pill in the 1237-wide frame (x 0.608 to design
-        // units), light track #A1A1A1 with a dark #2F2F2F fill, low on screen.
-        let bar_w = unit(571) * 608 / 1000;
-        let bar_h = unit(24) * 608 / 1000;
-        let bar_y = (screen.y + screen.height * 72 / 100).max(tile.bottom() + unit(46));
-        let bar = Rect::new(center_x - bar_w / 2, bar_y, bar_w, bar_h);
+        // 46% of the screen wide, 3.1% high, centred at 74% down.
+        let bar_w = screen.width * 46 / 100;
+        let bar_h = (screen.height * 31 / 1000).max(4);
+        let bar = Rect::new(
+            center_x - bar_w / 2,
+            screen.y + screen.height * 74 / 100 - bar_h / 2,
+            bar_w,
+            bar_h,
+        );
         let pill = CornerRadii::all(bar_h / 2);
-        painter.fill_rounded_rect(bar, pill, dim_rgba(Rgba::new(161, 161, 161, 255), fade));
+        painter.fill_rounded_rect(bar, pill, dim_rgba(Rgba::new(255, 255, 255, 255), fade));
         let fill_w = ((bar_w as i64 * progress as i64 / 1000) as i32).max(bar_h);
         let fill = Rect::new(bar.x, bar.y, fill_w, bar_h);
-        painter.fill_rounded_rect(fill, pill, dim_rgba(Rgba::new(47, 47, 47, 255), fade));
+        painter.fill_rounded_rect(fill, pill, dim_rgba(Rgba::new(161, 161, 161, 255), fade));
     }
     if !caption.is_empty() {
-        let height = unit(22);
+        // Sized so the caption spans 29% of the screen, as designed.
+        let probe = layout.scale.logical(22).max(1);
+        let probe_w = font.text_width(caption, probe).max(1);
+        let height = (probe as i64 * (screen.width as i64 * 29 / 100) / probe_w as i64) as i32;
         let width = font.text_width(caption, height);
-        let dots = (elapsed_ms / 400 % 4) as i32;
         painter.text(
             font,
-            Point::new(center_x - width / 2, tile.bottom() + unit(38)),
+            Point::new(center_x - width / 2, screen.y + screen.height * 64 / 100),
             caption,
             height,
             mix_color(
@@ -682,6 +763,5 @@ pub(super) fn draw_boot_screen(
                 fade as i32 * 1000 / 255,
             ),
         );
-        let _ = dots;
     }
 }

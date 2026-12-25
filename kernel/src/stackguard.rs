@@ -22,6 +22,9 @@ static FAILURES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 
 /// Draws a fresh cookie. Must run before any protected frame that will
 /// return later is entered; `kernel_entry` does it first and never returns.
+/// Always part of its caller: with a frame of its own it would change the
+/// cookie under itself and fail its own check.
+#[inline(always)]
 pub fn randomize() {
     let mut value = 0u64;
     // SAFETY: CPUID and RDRAND/RDTSC are unprivileged instructions.

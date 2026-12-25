@@ -250,7 +250,7 @@ impl Player {
             let envelope = decay.min(attack + 24);
             let lead = sine(self.melody_phase) * envelope / 1024;
             let low = sine(self.bass_phase) / 2;
-            let mixed = (lead * 5 / 8 + low * 3 / 8) * volume / 100;
+            let mixed = (lead * 5 / 8 + low * 3 / 8) * volume / crate::audio::FULL;
             let value = mixed.clamp(-32_000, 32_000) as i16;
             frame[0] = value;
             frame[1] = value;
@@ -283,7 +283,7 @@ impl Ac97State {
         playing: false,
         stream_on: false,
         quiet: 0,
-        volume: 60,
+        volume: crate::audio::level(60),
         player: Player::new(0),
     };
 }
@@ -473,9 +473,9 @@ pub fn resume() {
     state.start_stream();
 }
 
-/// 0..=100 software volume (applied when samples are rendered).
-pub fn set_volume(percent: u8) {
-    AC97.lock().volume = percent.min(100) as i32;
+/// Software volume out of `audio::FULL` (applied when samples are rendered).
+pub fn set_level(level: i32) {
+    AC97.lock().volume = level;
 }
 
 /// Brings the controller and codec back after a sleep that cost them their

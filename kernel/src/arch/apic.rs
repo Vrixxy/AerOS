@@ -127,6 +127,23 @@ pub fn start_timer(frequency: u32) -> bool {
     true
 }
 
+/// The signal that makes a processor running a guest stop and look.
+#[cfg(feature = "linux-guest")]
+pub const GUEST_KICK: u8 = 55;
+
+/// One timer interrupt on this processor after `ticks` of a clock that runs
+/// at `hz`. Replaces whatever its timer was doing.
+#[cfg(feature = "linux-guest")]
+pub fn arm_timer(ticks: u64, hz: u64) {
+    let reference = u64::from(COUNTS_PER_100HZ.load(Ordering::Acquire));
+    let counts = ticks
+        .saturating_mul(reference * 100)
+        .checked_div(hz)
+        .unwrap_or(reference);
+    write(LVT_TIMER, TIMER_VECTOR);
+    write(INITIAL_COUNT, counts.clamp(1, u64::from(u32::MAX)) as u32);
+}
+
 pub fn stop_timer() {
     arch::disable_interrupts();
     TIMER_HZ.store(0, Ordering::Release);

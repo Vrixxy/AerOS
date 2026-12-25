@@ -1,7 +1,8 @@
 //! A TLS 1.3 client (RFC 8446) over any byte transport.
 //!
-//! One handshake shape is supported: X25519 key exchange, the
-//! TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_128_GCM_SHA256 suites, server
+//! One handshake shape is supported: X25519MLKEM768 key exchange (what is
+//! recorded today stays secret from a later quantum computer) or X25519
+//! alone with a server that doesn't know it, the TLS_CHACHA20_POLY1305_SHA256 and TLS_AES_128_GCM_SHA256 suites, server
 //! authentication by certificate chain, no client certificate, no
 //! resumption, no 0-RTT. Everything lives in the `Session`, which is plain
 //! data, so a kernel can keep a few of them in static memory.
@@ -13,6 +14,7 @@ use super::ecdsa::Curve;
 use super::hash::{
     HASH_LEN, HashAlg, constant_time_eq, derive_secret, expand_label, hkdf_extract, hmac_sha256,
 };
+use super::mlkem;
 use super::x509::{self, PublicKey, SignatureAlgorithm, TrustAnchor};
 use super::x25519;
 use crate::auth::Sha256;
@@ -21,6 +23,10 @@ pub const MAX_RECORD: usize = 16384;
 const RECORD_BUFFER: usize = 5 + MAX_RECORD + 256;
 const HANDSHAKE_BUFFER: usize = 24 * 1024;
 const OUT_PLAIN: usize = 4096;
+const CLIENT_HELLO: usize = 2048;
+
+const GROUP_X25519: u16 = 0x001d;
+const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 const OUT_BUFFER: usize = 5 + OUT_PLAIN + 1 + TAG_LEN;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +103,9 @@ pub struct Session {
     handshake: [u8; HANDSHAKE_BUFFER],
     handshake_length: usize,
     out: [u8; OUT_BUFFER],
+    /// This handshake's ML-KEM key; empty outside of one.
+    kem: [u8; mlkem::DECAPSULATION_KEY_LEN],
+    quantum_safe: bool,
     closed: bool,
 }
 
@@ -329,6 +338,8 @@ impl Session {
             handshake: [0; HANDSHAKE_BUFFER],
             handshake_length: 0,
             out: [0; OUT_BUFFER],
+            kem: [0; mlkem::DECAPSULATION_KEY_LEN],
+            quantum_safe: false,
             closed: false,
         }
     }
@@ -338,7 +349,14 @@ impl Session {
         self.closed
     }
 
+    /// Whether the keys come from ML-KEM-768 too, not from X25519 alone.
+    #[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+    pub fn quantum_safe(&self) -> bool {
+        self.quantum_safe
+    }
+
     fn reset(&mut self) {
+        self.quantum_safe = false;
         self.read = Keys::EMPTY;
         self.write = Keys::EMPTY;
         self.pending = (0, 0);
@@ -530,7 +548,9 @@ impl Session {
             writer.finish_u16(list);
             writer.finish_u16(body);
         }
-        writer.put(&[0, 10, 0, 4, 0, 2, 0, 0x1d]);
+        writer.put(&[0, 10, 0, 6, 0, 4]);
+        writer.put_u16(GROUP_X25519_MLKEM768);
+        writer.put_u16(GROUP_X25519);
         writer.put_u16(13);
         let body = writer.start_u16();
         writer.put(&[0, 12, 4, 3, 5, 3, 8, 4, 8, 5, 8, 6, 8, 7]);
@@ -543,7 +563,13 @@ impl Session {
         writer.put_u16(51);
         let body = writer.start_u16();
         let shares = writer.start_u16();
-        writer.put(&[0, 0x1d, 0, 32]);
+        writer.put_u16(GROUP_X25519_MLKEM768);
+        let share = writer.start_u16();
+        writer.put(mlkem::encapsulation_key(&self.kem));
+        writer.put(public);
+        writer.finish_u16(share);
+        writer.put_u16(GROUP_X25519);
+        writer.put_u16(32);
         writer.put(public);
         writer.finish_u16(shares);
         writer.finish_u16(body);
@@ -567,37 +593,65 @@ impl Session {
             return Err(Error::Unsupported);
         }
         let mut secret = [0u8; 32];
-        let mut random = [0u8; 32];
-        let mut session_id = [0u8; 32];
+        let mut seeds = [[0u8; 32]; 2];
         (config.random)(&mut secret);
-        (config.random)(&mut random);
-        (config.random)(&mut session_id);
-        let public = x25519::public_key(&secret);
+        (config.random)(&mut seeds[0]);
+        (config.random)(&mut seeds[1]);
+        mlkem::key_pair(&seeds[0], &seeds[1], &mut self.kem);
+        crate::auth::wipe(seeds.as_flattened_mut());
+        let result = self.handshake(transport, config, &secret);
+        crate::auth::wipe(&mut secret);
+        crate::auth::wipe(&mut self.kem);
+        result
+    }
 
-        let hello_length = self.build_client_hello(config, &public, &random, &session_id);
+    /// Sends the ClientHello and begins the transcript with it.
+    fn send_client_hello<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        config: &Config<'_>,
+        public: &[u8; 32],
+        session_id: &[u8; 32],
+    ) -> Result<Sha256, Error> {
+        let mut random = [0u8; 32];
+        (config.random)(&mut random);
+        let length = self.build_client_hello(config, public, &random, session_id);
+        let mut copy = [0u8; CLIENT_HELLO];
+        let hello = copy.get_mut(..length).ok_or(Error::TooLarge)?;
+        hello.copy_from_slice(&self.out[..length]);
         let mut transcript = Sha256::new();
-        let mut hello = [0u8; 512];
-        hello
-            .get_mut(..hello_length)
-            .ok_or(Error::TooLarge)?
-            .copy_from_slice(&self.out[..hello_length]);
-        transcript.update(&hello[..hello_length]);
-        self.write_record(transport, TYPE_HANDSHAKE, &hello[..hello_length])?;
+        transcript.update(hello);
+        self.write_record(transport, TYPE_HANDSHAKE, hello)?;
+        Ok(transcript)
+    }
+
+    fn handshake<T: Transport>(
+        &mut self,
+        transport: &mut T,
+        config: &Config<'_>,
+        secret: &[u8; 32],
+    ) -> Result<(), Error> {
+        let mut session_id = [0u8; 32];
+        (config.random)(&mut session_id);
+        let public = x25519::public_key(secret);
+        let mut transcript = self.send_client_hello(transport, config, &public, &session_id)?;
 
         let (kind, total) = self.next_handshake(transport)?;
         if kind != HS_SERVER_HELLO {
             return Err(Error::Protocol);
         }
         transcript.update(&self.handshake[..total]);
-        let (suite, server_share) = parse_server_hello(&self.handshake[4..total], &session_id)?;
+        let (suite, group, share) = parse_server_hello(&self.handshake[4..total], &session_id)?;
+        let (mut shared, length) = agree(group, share, secret, &self.kem)?;
+        self.quantum_safe = group == GROUP_X25519_MLKEM768;
         self.consume_handshake(total);
         self.suite = suite;
-        let shared = x25519::shared_secret(&secret, &server_share).ok_or(Error::Protocol)?;
 
         let empty_hash = crate::auth::sha256(b"");
         let early = hkdf_extract(&[0; 32], &[0; 32]);
         let derived = derive_secret(&early, b"derived", &empty_hash);
-        let handshake_secret = hkdf_extract(&derived, &shared);
+        let handshake_secret = hkdf_extract(&derived, &shared[..length]);
+        crate::auth::wipe(&mut shared);
         let hello_hash = transcript.clone().finish();
         let client_secret = derive_secret(&handshake_secret, b"c hs traffic", &hello_hash);
         let server_secret = derive_secret(&handshake_secret, b"s hs traffic", &hello_hash);
@@ -789,7 +843,39 @@ fn next_keys(keys: &Keys, suite: Suite) -> Keys {
     Keys::from_secret(&secret, suite)
 }
 
-fn parse_server_hello(body: &[u8], session_id: &[u8; 32]) -> Result<(Suite, [u8; 32]), Error> {
+/// The secret both sides have after the server's key share, and its length:
+/// ML-KEM's and X25519's one after the other (draft-ietf-tls-ecdhe-mlkem),
+/// so both would have to be broken, or X25519's alone.
+fn agree(
+    group: u16,
+    share: &[u8],
+    secret: &[u8; 32],
+    kem: &[u8; mlkem::DECAPSULATION_KEY_LEN],
+) -> Result<([u8; 64], usize), Error> {
+    let mut shared = [0u8; 64];
+    let (at, public) = match group {
+        GROUP_X25519_MLKEM768 => {
+            let (sealed, public) = share
+                .split_first_chunk::<{ mlkem::CIPHERTEXT_LEN }>()
+                .ok_or(Error::Protocol)?;
+            shared[..32].copy_from_slice(&mlkem::decapsulate(kem, sealed));
+            (32, public)
+        }
+        GROUP_X25519 => (0, share),
+        _ => return Err(Error::Unsupported),
+    };
+    let public: &[u8; 32] = public.try_into().map_err(|_| Error::Protocol)?;
+    let mut classic = x25519::shared_secret(secret, public).ok_or(Error::Protocol)?;
+    shared[at..at + 32].copy_from_slice(&classic);
+    crate::auth::wipe(&mut classic);
+    Ok((shared, at + 32))
+}
+
+/// The cipher suite, and the group and bytes of the server's key share.
+fn parse_server_hello<'a>(
+    body: &'a [u8],
+    session_id: &[u8; 32],
+) -> Result<(Suite, u16, &'a [u8]), Error> {
     let mut cursor = Cursor { data: body };
     let protocol = Error::Protocol;
     if cursor.u16().ok_or(protocol)? != 0x0303 {
@@ -830,22 +916,18 @@ fn parse_server_hello(body: &[u8], session_id: &[u8; 32]) -> Result<(Suite, [u8;
             }
             51 => {
                 let mut entry = Cursor { data };
-                if entry.u16().ok_or(protocol)? != 0x001d {
-                    return Err(Error::Unsupported);
-                }
+                let group = entry.u16().ok_or(protocol)?;
                 let key = entry.vec16().ok_or(protocol)?;
-                let mut stored = [0u8; 32];
-                if key.len() != 32 {
+                if !entry.is_empty() {
                     return Err(Error::Protocol);
                 }
-                stored.copy_from_slice(key);
-                share = Some(stored);
+                share = Some((group, key));
             }
             _ => return Err(Error::Protocol),
         }
     }
     match (version, share) {
-        (true, Some(share)) => Ok((suite, share)),
+        (true, Some((group, share))) => Ok((suite, group, share)),
         _ => Err(Error::Protocol),
     }
 }

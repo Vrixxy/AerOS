@@ -80,4 +80,4 @@ Animation should be driven by `now_ns` and stored transition timestamps. Paintin
 
 ## Integration location
 
-The finished component lives in `C:\Users\hkvla\AerOS\kernel\src\button.rs` and is registered by the kernel entry point. Desktop callers provide logical bounds and use the shared scaled and translated paint path for both dock and app-switcher instances.
+The finished component lives in `kernel/src/button.rs` and is registered by the kernel entry point. Desktop callers provide logical bounds and use the shared scaled and translated paint path for both dock and app-switcher instances.

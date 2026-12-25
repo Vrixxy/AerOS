@@ -1,0 +1,29 @@
+[package]
+name = "search-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "The interface of the Search browser (Office Commun), ported from SwiftUI to no_std Rust"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+fontdue = "0.9"
+png = "0.18"
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.test]
+opt-level = 0
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"

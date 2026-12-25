@@ -11,6 +11,7 @@ components' own files.
 |---|---|
 | AMD display driver (`amdgpu`), DRM and TTM, through FreeBSD's `drm-kmod` | MIT. One header, `amdgpu_vkms.h`, is marked GPL-2.0-or-later |
 | `linuxkpi` pieces from `drm-kmod` | BSD-2-Clause, MIT |
+| `search-ui`: the look of the browser, translated from Search by Office Commun (Swift) to Rust | MIT, copyright 2026 Office Commun; text in `search-ui/LICENSE` |
 | Wi-Fi and Bluetooth: written for AerOS after Linux's `mt76` and `btusb` drivers (register names, firmware protocol) | `mt76` is ISC |
 | Plus Jakarta Sans | SIL Open Font License 1.1, copyright 2020 The Plus Jakarta Sans Project Authors |
 | Roboto Mono | SIL Open Font License 1.1, copyright 2015 The Roboto Mono Project Authors |
@@ -40,7 +41,9 @@ it isn't linked with them.
 | `virtio_snd`, rebuilt with one fix from newer Linux (`tools/build-virtio-snd.sh`) | GPL-2.0 |
 | Debian 13 packages in `ROOTFS`: `LICENSES/DEBIAN-PACKAGES.txt` lists each with its version | each its own |
 | Firefox ESR, as Debian builds it | MPL-2.0. Firefox is a trademark of the Mozilla Foundation |
-| WPE WebKit 2.48.3 and Cog | LGPL-2.1, BSD, MIT |
+| WebKitGTK 2.54, the engine of AerOS's browser, as Debian builds it | LGPL-2.1, BSD, MIT |
+| WPE WebKit 2.48.3 and Cog, only in Linux images up to AerOS 0.2.0; built with `tools/build-webkit.sh` and the changes in `tools/webkit-patches` | LGPL-2.1, BSD, MIT |
+| EasyList and EasyPrivacy, the ad lists of AerOS's browser, turned into WebKit rules by `tools/web-filters.py` (https://easylist.to) | CC BY-SA 3.0 (their other choice is GPL-3.0); the text is in the image beside the rules |
 
 ## Starting the PC
 

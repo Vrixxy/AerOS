@@ -15,7 +15,7 @@
 # doesn't carry (evdev).
 set -euo pipefail
 
-WIN=${WIN:-/mnt/c/Users/hkvla/AerOS}
+WIN=${WIN:-$(cd "$(dirname "$0")/.." && pwd)}
 WORK=/var/tmp/aeros-rootfs
 KVER=6.12.107+deb13-amd64
 SIZE_MB=${SIZE_MB:-420}
@@ -28,15 +28,8 @@ OUT_NAME=linux-extract/rootfs-debian.img
 if [ -n "${FULL:-}" ]; then
   WORK=/var/tmp/aeros-rootfs-full
   SIZE_MB=${FULL_SIZE_MB:-1600}
-  BROWSER="netsurf-gtk firefox-esr"
+  BROWSER=firefox-esr
   OUT_NAME=${FULL_OUT:-rootfs-disk.img}
-fi
-# The WPE WebKit + Cog packages from tools/build-webkit.sh, installed into the
-# FULL image when present (aeros-webkit launches them).
-WEBKIT_DEBS=${WEBKIT_DEBS:-$WIN/build/webkit}
-WEBKIT=
-if [ -n "${FULL:-}" ] && ls "$WEBKIT_DEBS"/libwpewebkit-2.0-1_*.deb "$WEBKIT_DEBS"/cog_*.deb >/dev/null 2>&1; then
-  WEBKIT=1
 fi
 
 export DEBIAN_FRONTEND=noninteractive
@@ -58,12 +51,6 @@ debootstrap --variant=minbase --arch=amd64 --include="$BASE" trixie "$WORK" http
 mount -t proc proc "$WORK/proc"
 mount --bind /dev "$WORK/dev"
 chroot "$WORK" apt-get install -y --no-install-recommends $BROWSER
-if [ -n "$WEBKIT" ]; then
-  mkdir -p "$WORK/tmp/webkit"
-  cp "$WEBKIT_DEBS"/libwpewebkit-2.0-1_*.deb "$WEBKIT_DEBS"/cog_*.deb "$WORK/tmp/webkit/"
-  chroot "$WORK" sh -c 'apt-get install -y --no-install-recommends /tmp/webkit/*.deb libgl1-mesa-dri libegl-mesa0 libgles2'
-  rm -rf "$WORK/tmp/webkit"
-fi
 
 # ---- kernel modules the initrd lacks (evdev), plus what depmod needs ------
 CLOUD=/mnt/aeros-cloud
@@ -83,7 +70,7 @@ fi
 # w3m fetches and renders web pages for AerOS's browser (real TLS through
 # libssl + the CA bundle); the overlay kernel module lets the store's apt
 # installs write into a RAM layer over the read-only root.
-EXTRAS="w3m ca-certificates gpgv sqv debian-archive-keyring"
+EXTRAS="e2fsprogs w3m ca-certificates gpgv sqv debian-archive-keyring"
 NEED=""
 for pkg in $EXTRAS; do chroot "$WORK" dpkg -s $pkg >/dev/null 2>&1 || NEED="$NEED $pkg"; done
 if [ -n "$NEED" ]; then
@@ -142,77 +129,21 @@ chmod 755 "$WORK/usr/share/udhcpc/default.script"
 # (same Debian release).
 dpkg -s libx11-dev libxfixes-dev libxcomposite-dev libxdamage-dev libxext-dev >/dev/null 2>&1 || apt-get install -y -qq libx11-dev libxfixes-dev libxcomposite-dev libxdamage-dev libxext-dev
 mkdir -p "$WORK/usr/local/bin"
-cat > "$WORK/usr/local/bin/aeros-firefox" <<'FFOX'
-#!/bin/sh
-# Firefox tuned for this environment: no GPU, no sandbox (user namespaces are
-# not available), one content process, a throwaway profile in RAM.
-export GDK_BACKEND=x11 NO_AT_BRIDGE=1 MOZ_DBUS_REMOTE=0 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_GPU_SANDBOX=1
-P=/tmp/home/ffprofile
-mkdir -p $P
-cat > $P/user.js <<'PREFS'
-user_pref("layers.acceleration.disabled", true);
-user_pref("gfx.webrender.software", true);
-user_pref("security.sandbox.content.level", 0);
-user_pref("dom.ipc.processCount", 1);
-user_pref("browser.shell.checkDefaultBrowser", false);
-user_pref("browser.startup.homepage", "about:blank");
-user_pref("datareporting.policy.dataSubmissionEnabled", false);
-user_pref("app.update.enabled", false);
-user_pref("media.hardware-video-decoding.enabled", false);
-// The guest network is IPv4-only (QEMU user-mode NAT): don't try AAAA
-// addresses first, and skip DNS-over-HTTPS so the guest's resolver is used.
-user_pref("network.dns.disableIPv6", true);
-user_pref("network.trr.mode", 5);
-user_pref("network.proxy.type", 0);
-// Skip the first-run onboarding pages.
-user_pref("browser.aboutwelcome.enabled", false);
-user_pref("trailhead.firstrun.didSeeAboutWelcome", true);
-user_pref("browser.startup.homepage_override.mstone", "ignore");
-user_pref("startup.homepage_welcome_url", "");
-user_pref("startup.homepage_welcome_url.additional", "");
-user_pref("browser.newtabpage.enabled", false);
-// Performance on a software-rendered, emulated machine: no animations or
-// smooth scrolling, a small frame rate, no background network chatter.
-user_pref("general.smoothScroll", false);
-user_pref("toolkit.cosmeticAnimations.enabled", false);
-user_pref("layout.frame_rate", 30);
-user_pref("ui.prefersReducedMotion", 1);
-user_pref("browser.sessionstore.interval", 600000);
-user_pref("browser.cache.disk.enable", false);
-user_pref("browser.cache.memory.capacity", 65536);
-user_pref("browser.safebrowsing.malware.enabled", false);
-user_pref("browser.safebrowsing.phishing.enabled", false);
-user_pref("network.captive-portal-service.enabled", false);
-user_pref("network.connectivity-service.enabled", false);
-user_pref("extensions.pocket.enabled", false);
-user_pref("browser.discovery.enabled", false);
-user_pref("toolkit.telemetry.enabled", false);
-user_pref("browser.tabs.animate", false);
-user_pref("image.mem.decode_bytes_at_a_time", 65536);
-user_pref("dom.ipc.keepProcessesAlive.web", 1);
-user_pref("gfx.canvas.accelerated", false);
-PREFS
-# Read the big libraries sequentially first (1 MiB readahead) instead of
-# letting Firefox demand-page them in thousands of small reads.
-for f in /usr/lib/firefox-esr/libxul.so /usr/lib/firefox-esr/firefox-esr; do
-  [ -f $f ] && cat $f >/dev/null 2>&1
+for tool in aeros-firefox aeros-ffprofile; do
+  install -D -m 755 "$WIN/tools/$tool.sh" "$WORK/usr/local/bin/$tool"
 done
-exec firefox-esr --no-remote --profile $P "$@"
-FFOX
-chmod 755 "$WORK/usr/local/bin/aeros-firefox"
-if [ -n "$WEBKIT" ]; then
-cat > "$WORK/usr/local/bin/aeros-webkit" <<'WPE'
-#!/bin/sh
-# Cog on WPE WebKit in an X11 window, rendered with Mesa's software GL.
-export LIBGL_ALWAYS_SOFTWARE=1 WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 NO_AT_BRIDGE=1
-mkdir -p /tmp/home/cog
-export XDG_CACHE_HOME=/tmp/home/cog XDG_DATA_HOME=/tmp/home/cog
-exec cog --platform=x11 "${@:-https://duckduckgo.com/}"
-WPE
-chmod 755 "$WORK/usr/local/bin/aeros-webkit"
+install -D -m 755 "$WIN/tools/aeros-warm.sh" "$WORK/usr/local/sbin/aeros-warm"
+# Made by tools/make-firefox-profile.sh; without it Firefox starts from nothing.
+if [ -d "${FFPROFILE:-/root/aeros-ffprofile}" ]; then
+  mkdir -p "$WORK/usr/share/aeros/ffprofile"
+  cp -a "${FFPROFILE:-/root/aeros-ffprofile}/." "$WORK/usr/share/aeros/ffprofile/"
 fi
 sh "$(dirname "$0")/guest-app-list.sh" "$WORK"
-install -D -m 755 "$WIN/tools/aeros-install.sh" "$WORK/usr/local/bin/aeros-install"
+for tool in install run; do
+  install -D -m 755 "$WIN/tools/aeros-$tool.py" "$WORK/usr/local/bin/aeros-$tool"
+done
+install -D -m 755 "$WIN/tools/aeros-downloads.py" "$WORK/usr/local/sbin/aeros-downloads"
+install -D -m 755 "$WIN/tools/aeros-net.sh" "$WORK/usr/local/bin/aeros-net"
 gcc -O2 -Wall -o "$WORK/usr/local/bin/aeros-agent" "$WIN/tools/aeros-agent.c" -lX11 -lXfixes -lXcomposite -lXdamage -lXext
 gcc -O2 -Wall -o "$WORK/usr/local/bin/aeros-mmap-test" "$WIN/tools/mmap-test.c"
 
@@ -221,27 +152,21 @@ gcc -O2 -Wall -o "$WORK/usr/local/bin/aeros-mmap-test" "$WIN/tools/mmap-test.c"
 sed '0,/<\/applications>/s##<application class="*"><decor>no</decor></application></applications>#' \
   "$WORK/etc/xdg/openbox/rc.xml" > "$WORK/etc/aeros/openbox-rc.xml"
 
-# xterm: selecting text also fills the CLIPBOARD (so it reaches the AerOS
-# clipboard), and Ctrl+V / Ctrl+Shift+V paste it (Ctrl+Shift+C copies).
-cat > "$WORK/etc/aeros/Xresources" <<'XRES'
-XTerm*selectToClipboard: true
-XTerm*VT100.translations: #override \n\
-  Ctrl Shift <Key>C: copy-selection(CLIPBOARD) \n\
-  Ctrl Shift <Key>V: insert-selection(CLIPBOARD) \n\
-  Ctrl <Key>V: insert-selection(CLIPBOARD)
-XRES
-
 cat > "$WORK/etc/aeros/xinitrc" <<XINIT
 #!/bin/sh
 xrdb -merge /etc/aeros/Xresources
 xsetroot -solid '#1c2b36'
 openbox --config-file /etc/aeros/openbox-rc.xml &
+aeros-app-entries 2>/dev/null
 aeros-agent &
+(for try in 1 2 3 4 5 6; do sleep 30; aeros-install audio >/dev/null 2>&1 && break; done) &
 wait
 XINIT
 chmod 755 "$WORK/etc/aeros/xinitrc"
 
 install -D -m 755 "$WIN/tools/aeros-share.sh" "$WORK/usr/local/sbin/aeros-share"
+install -D -m 755 "$WIN/tools/aeros-space.sh" "$WORK/usr/local/sbin/aeros-space"
+gcc -O2 -static -pthread -o "$WORK/usr/local/sbin/aeros-guest-bench" "$WIN/tools/guest-bench.c"
 
 cat > "$WORK/sbin/init" <<'INIT'
 #!/bin/busybox sh
@@ -252,6 +177,8 @@ $BB mount -t devtmpfs devtmpfs /dev 2>/dev/null
 $BB mkdir -p /dev/pts /dev/shm
 $BB mount -t devpts devpts /dev/pts
 $BB mount -t tmpfs tmpfs /dev/shm
+# Scripts (Chrome's is one) expect these.
+$BB ln -sfn /proc/self/fd /dev/fd
 # The root disk is read-only: every directory something writes to is a tmpfs.
 for d in /tmp /run /var/log /var/tmp; do
   $BB mkdir -p $d 2>/dev/null
@@ -268,15 +195,16 @@ echo "AEROS_LINUX_CPUS $($BB grep -c '^processor' /proc/cpuinfo)"
 # A RAM layer over the read-only root for the store's installs: apt writes
 # into overlays on the directories it touches (gone after a reboot).
 # The writable data area behind the root on the same disk (a loop device at
-# an offset): the layers and Flatpak live there and so persist across boots.
+# an offset): the layers and the apps' home live there and so persist across boots.
 DATA=""
 if [ -f /etc/aeros-data-offset ] && modprobe loop 2>/dev/null; then
   read DATA_OFF < /etc/aeros-data-offset
   $BB mkdir -p /run/data
   if $BB losetup -o $DATA_OFF /dev/loop0 /dev/vda 2>/dev/null; then
-    /sbin/e2fsck -p /dev/loop0 >/dev/null 2>&1
+    /usr/local/sbin/aeros-space check /dev/loop0
     if $BB mount -t ext4 /dev/loop0 /run/data 2>/dev/null; then
       DATA=1
+      /usr/local/sbin/aeros-space grow /dev/loop0
       echo "AEROS_LINUX_DATA_OK $($BB df -k /run/data | $BB tail -n 1 | $BB tr -s ' ')"
       # Push dirty data to the disk regularly (there is no clean shutdown).
       ( while $BB sleep 10; do $BB sync; done ) &
@@ -292,7 +220,9 @@ if modprobe overlay 2>/dev/null; then
   else
     $BB mount -t tmpfs -o size=420m tmpfs /run/ov
   fi
-  for d in /usr /etc /var/lib /var/cache /opt; do
+  # Packages put files in all of these; one that is missing here stays read-only
+  # and stops their install (LibreOffice: /var/spool).
+  for d in /usr /etc /var/lib /var/cache /opt /var/spool /var/mail /var/opt /var/www /var/games /srv; do
     [ -d $d ] || continue
     n=$(echo $d | $BB tr '/' '_')
     $BB mkdir -p /run/ov/$n /run/ov/$n.w
@@ -306,27 +236,26 @@ for d in /var/lib/xkb /var/lib/dbus; do
   $BB mkdir -p $d 2>/dev/null
   $BB mount -t tmpfs tmpfs $d
 done
-# Flatpak's store (Flathub runtimes are big): its own roomy RAM disk.
-$BB mkdir -p /var/lib/flatpak 2>/dev/null
-if [ -n "$DATA" ]; then
-  $BB mkdir -p /run/data/flatpak
-  $BB mount --bind /run/data/flatpak /var/lib/flatpak
-else
-  $BB mount -t tmpfs -o size=1200m tmpfs /var/lib/flatpak
-fi
 # AerOS's home folder for Linux apps (tools/aeros-share.sh).
 [ -x /usr/local/sbin/aeros-share ] && /usr/local/sbin/aeros-share
+# Notices apps a browser downloaded (tools/aeros-downloads.py).
+[ -x /usr/local/sbin/aeros-downloads ] && /usr/local/sbin/aeros-downloads &
+# A program hands whole pictures to the X server through its connection, which
+# holds 200 KB by default: with room for one, that goes up to 2.8 times faster.
+echo 33554432 > /proc/sys/net/core/wmem_default 2>/dev/null
 # Big readahead on the virtio disk: demand-paging a large program (Firefox)
 # otherwise turns into thousands of small requests through the emulated disk.
 echo 1024 > /sys/block/vda/queue/read_ahead_kb 2>/dev/null
 # SMP self-test of NMI IPIs: ask every CPU for a backtrace (the guest sends
-# an NMI to the others; each prints "NMI backtrace for cpu N").
-if [ "$($BB grep -c '^processor' /proc/cpuinfo)" -gt 1 ]; then
+# an NMI to the others; each prints "NMI backtrace for cpu N"). Only in the
+# test that reads it: the report is hundreds of lines.
+if $BB grep -qw debug /proc/cmdline && [ "$($BB grep -c '^processor' /proc/cpuinfo)" -gt 1 ]; then
   ( $BB sleep 12; echo l > /proc/sysrq-trigger ) &
 fi
 
 # Networking: virtio-net, DHCP from the host's user-mode network.
 $BB ifconfig lo up
+$BB hostname aeros
 NIC=$(ls /sys/class/net | $BB grep -v '^lo$' | $BB head -n 1)
 if [ -n "$NIC" ] && $BB ifconfig $NIC up; then
   ( $BB udhcpc -i $NIC -n -q -t 10 -T 3 -s /usr/share/udhcpc/default.script >/dev/null 2>&1 \
@@ -366,16 +295,17 @@ udev_entry() {
 udev_entry "$KBD" ID_INPUT_KEYBOARD
 udev_entry "$MOUSE" ID_INPUT_MOUSE
 # An absolute pointer with buttons is what udev calls a mouse (like
-# VMware's); libinput then reports exact positions.
+# VMware's); libinput then reports exact positions. GTK takes one for a
+# touchscreen, which has no right button, unless its name has "pointer" in it.
 udev_entry "$TABLET" ID_INPUT_MOUSE
 TABLET_SECTION=; TABLET_LAYOUT=
 if [ -n "$TABLET" ]; then
   TABLET_SECTION="Section \"InputDevice\"
-  Identifier \"Tablet0\"
+  Identifier \"AerOS Pointer\"
   Driver \"libinput\"
   Option \"Device\" \"$TABLET\"
 EndSection"
-  TABLET_LAYOUT='  InputDevice "Tablet0" "SendCoreEvents"'
+  TABLET_LAYOUT='  InputDevice "AerOS Pointer" "SendCoreEvents"'
 fi
 cat > /tmp/xorg.conf <<XCONF
 Section "ServerFlags"
@@ -437,31 +367,24 @@ setsid -c xinit /etc/aeros/xinitrc -- /usr/bin/Xorg :0 vt1 -config /tmp/xorg.con
   echo "AEROS_LINUX_XINPUT_LOG:"
   $BB grep -a -i -E 'Mouse0|Keyboard0|libinput|/dev/input|event[0-9]' /tmp/Xorg.log | $BB tail -n 14 | $BB cut -c1-200 ) &
 
-# Warm the page cache with the launcher apps' binaries and libraries once the
-# session is up, so starting them (or several at once) from the host doesn't
-# wait on the emulated disk.
-( $BB sleep 25
-  for p in /usr/bin/xterm /usr/bin/netsurf-gtk; do
-    [ -x $p ] || continue
-    $BB cat $p >/dev/null 2>&1
-    for l in $(ldd $p 2>/dev/null | $BB awk '/=>/ {print $3}'); do
-      $BB cat $l >/dev/null 2>&1
-    done
-  done
-  echo "AEROS_LINUX_PREFETCH_OK"
-  true ) &
+# The apps' files, read in before anyone asks for them (tools/aeros-warm.sh).
+[ -x /usr/local/sbin/aeros-warm ] && /usr/local/sbin/aeros-warm &
 
 # Status heartbeat on the serial console: which session processes are alive
 # and the newest X errors (debugging aid; the desktop has no serial shell).
 ( while :; do
     $BB sleep 20
-    echo "AEROS_LINUX_STATUS pids: $($BB pidof Xorg openbox xterm netsurf-gtk aeros-agent firefox-esr firefox-bin cog WPEWebProcess | $BB tr '\n' ' ') mem: $($BB grep -E 'MemAvailable' /proc/meminfo | $BB tr -s ' ')"
+    echo "AEROS_LINUX_STATUS pids: $($BB pidof Xorg openbox xterm aeros-agent firefox-esr firefox-bin aeros-web WebKitWebProcess | $BB tr '\n' ' ') mem: $($BB grep -E 'MemAvailable' /proc/meminfo | $BB tr -s ' ') $($BB awk '/^Tcp: [0-9]/ {print "tcp_in=" $11 " tcp_sent_again=" $13}' /proc/net/snmp)"
     $BB tail -n 4 /tmp/aeros-spawn.log 2>/dev/null | $BB cut -c1-160
     $BB tail -n 3 /tmp/aeros-install.log 2>/dev/null | $BB cut -c1-160
     $BB grep -a '(EE)' /tmp/Xorg.log 2>/dev/null | $BB tail -n 2
     $BB tail -n 2 /tmp/xinit.log 2>/dev/null
     $BB grep -E 'i8042' /proc/interrupts 2>/dev/null | $BB tr -s ' '
   done ) &
+
+# How fast the virtual hardware is (tools/guest-bench.c), once, when the
+# start is over: four lines for GUEST.LOG.
+[ -x /usr/local/sbin/aeros-guest-bench ] && ( $BB sleep 45; /usr/local/sbin/aeros-guest-bench ) &
 
 echo "Welcome to Linux inside AerOS"
 # A root shell stays on the serial console for debugging.
@@ -475,13 +398,13 @@ chmod 755 "$WORK/sbin/init"
 # nothing here uses OpenGL. Then make sure the programs we start still
 # resolve every library.
 LIBDIR="$WORK/usr/lib/x86_64-linux-gnu"
-# (WebKit renders through EGL, so the WEBKIT image keeps Mesa.)
-if [ -z "$WEBKIT" ]; then
+# (AerOS's browser renders through EGL, so the FULL image keeps Mesa.)
+if [ -z "${FULL:-}" ]; then
   rm -f "$LIBDIR"/libLLVM* "$LIBDIR"/libgallium* "$LIBDIR"/libz3*
   rm -rf "$LIBDIR/dri"
 fi
 rm -f "$LIBDIR"/libgs.so*
-for b in usr/local/bin/aeros-agent usr/lib/xorg/Xorg usr/bin/xterm usr/bin/openbox usr/bin/netsurf-gtk usr/bin/xinit $( [ -n "${FULL:-}" ] && echo usr/lib/firefox-esr/firefox-esr ) $( [ -n "$WEBKIT" ] && echo usr/bin/cog ); do
+for b in usr/local/bin/aeros-agent usr/lib/xorg/Xorg usr/bin/xterm usr/bin/openbox usr/bin/xinit $( [ -n "${FULL:-}" ] && echo usr/lib/firefox-esr/firefox-esr || echo usr/bin/netsurf-gtk ); do
   chroot "$WORK" ldd "/$b" 2>&1 | grep 'not found' | sed "s|^|MISSING for $b: |" || true
 done
 
@@ -489,12 +412,18 @@ chroot "$WORK" fc-cache -f
 chroot "$WORK" apt-get clean
 rm -rf "$WORK"/var/lib/apt/lists/* "$WORK"/usr/share/doc/* "$WORK"/usr/share/man/* \
        "$WORK"/usr/share/info/* "$WORK"/var/cache/apt/* "$WORK"/var/log/*
+bash "$WIN/tools/guest-looks.sh" "$WORK"
+bash "$WIN/tools/guest-terminal.sh" "$WORK"
 find "$WORK"/usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' -exec rm -rf {} + 2>/dev/null || true
 
 umount "$WORK/dev" "$WORK/proc" 2>/dev/null || true
+if [ -n "${FULL:-}" ]; then
+  bash "$WIN/tools/guest-base.sh" "$WORK"
+  bash "$WIN/tools/guest-web.sh" "$WORK"
+fi
 # Mount points the read-only root needs, and the console nodes the kernel opens
 # for PID 1 before devtmpfs exists.
-mkdir -p "$WORK"/{tmp,run,var/log,var/tmp,var/lib/xkb,var/lib/dbus,dev/pts,dev/shm,proc,sys}
+mkdir -p "$WORK"/{tmp,run,var/log,var/tmp,var/spool,var/mail,var/opt,var/www,var/games,srv,var/lib/xkb,var/lib/dbus,dev/pts,dev/shm,proc,sys}
 for node in "console c 5 1 600" "null c 1 3 666" "tty1 c 4 1 620"; do
   set -- $node
   [ -e "$WORK/dev/$1" ] || mknod -m "$5" "$WORK/dev/$1" $2 $3 $4

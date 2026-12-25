@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Browser pages
+Comment=The web pages of AerOS's own browser window
+Exec=/usr/local/bin/aeros-web --inside
+Icon=aeros-web
+Terminal=false
+NoDisplay=true
+StartupWMClass=aeros-web

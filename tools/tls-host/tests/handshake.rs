@@ -66,7 +66,13 @@ impl Drop for Server {
     }
 }
 
+const HYBRID: &str = "X25519MLKEM768";
+
 fn start_server(chain: &Chain, suite: &str, tag: &str) -> Server {
+    start_server_with(chain, suite, HYBRID, tag)
+}
+
+fn start_server_with(chain: &Chain, suite: &str, group: &str, tag: &str) -> Server {
     let directory = std::env::temp_dir().join(format!("aeros-tls-{}-{tag}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let cert = directory.join("leaf.pem");
@@ -96,7 +102,7 @@ fn start_server(chain: &Chain, suite: &str, tag: &str) -> Server {
             "-ciphersuites",
             suite,
             "-groups",
-            "X25519",
+            group,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -125,7 +131,18 @@ fn connect_within(server: &Server, seconds: u64) -> Stream {
 }
 
 fn fetch(chain: &Chain, suite: &str, host: &str, now: u64, tag: &str) -> Result<String, Error> {
-    let server = start_server(chain, suite, tag);
+    fetch_with(chain, suite, HYBRID, host, now, tag)
+}
+
+fn fetch_with(
+    chain: &Chain,
+    suite: &str,
+    group: &str,
+    host: &str,
+    now: u64,
+    tag: &str,
+) -> Result<String, Error> {
+    let server = start_server_with(chain, suite, group, tag);
     let anchors = [anchor_of(chain.root)];
     let config = Config {
         host,
@@ -136,6 +153,7 @@ fn fetch(chain: &Chain, suite: &str, host: &str, now: u64, tag: &str) -> Result<
     let mut stream = connect(&server);
     let mut session = Box::new(Session::new());
     session.connect(&mut stream, &config)?;
+    assert_eq!(session.quantum_safe(), group == HYBRID);
     session.write(&mut stream, b"GET / HTTP/1.0\r\n\r\n")?;
     let mut body = Vec::new();
     let mut buffer = [0u8; 2048];
@@ -157,10 +175,18 @@ fn handshake_with_openssl_every_chain_and_suite() {
         if matches!(chain.name, "not-a-ca" | "other-root") {
             continue;
         }
-        for suite in ["TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256"] {
+        for (suite, group) in [
+            ("TLS_CHACHA20_POLY1305_SHA256", HYBRID),
+            ("TLS_AES_128_GCM_SHA256", HYBRID),
+            ("TLS_AES_128_GCM_SHA256", "X25519"),
+        ] {
             counter += 1;
-            let reply = fetch(chain, suite, "aeros.test", NOW, &format!("a{counter}"))
-                .unwrap_or_else(|error| panic!("{} {suite}: {error:?}", chain.name));
+            let tag = format!("a{counter}");
+            let reply = fetch_with(chain, suite, group, "aeros.test", NOW, &tag)
+                .unwrap_or_else(|error| panic!("{} {suite} {group}: {error:?}", chain.name));
+            if counter == 1 {
+                println!("{reply}");
+            }
             assert!(
                 reply.starts_with("HTTP/1.0 200 ok"),
                 "{} {suite}: {}",

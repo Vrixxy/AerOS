@@ -368,7 +368,7 @@ extern "sysv64" fn resume_entry() -> ! {
         arch::outb(0xa1, 0xff);
     }
     time::resume(saved.monotonic);
-    let clock = rtc::initialize().verified;
+    let clock = rtc::resume();
     let events = acpi_events::initialize(&acpi, arch::apic::current_id());
     stage(13);
     serial::format(format_args!(

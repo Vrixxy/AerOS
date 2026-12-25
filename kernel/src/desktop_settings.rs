@@ -35,6 +35,10 @@ const SETTING_ROW: Rect = Rect::new(0, 0, 152, 37);
 const INFO_BOX: Rect = Rect::new(0, 0, 179, 108);
 const SLIDER_ROW: Rect = Rect::new(0, 0, 239, 43);
 const STACK_GAP: i32 = 12;
+/// The two boxes and the two rows of the About page, which has the most to
+/// show: together they end where the window does.
+const ABOUT_BOX: i32 = 92;
+const ABOUT_ROW: i32 = 27;
 
 /// A rectangle from the Settings design (2000 x 1214 px) inside the window.
 fn design(base: Rect, x: i32, y: i32, width: i32, height: i32) -> Rect {
@@ -210,10 +214,19 @@ fn list_row(pane: Rect, page: u8, slot: usize) -> Rect {
 fn screen_limit_button(pane: Rect) -> Rect {
     Rect::new(
         pane.x + SETTING_ROW.width + 24,
-        pane.y + 168,
+        pane.y + 141,
         INFO_BOX.width,
-        SETTING_ROW.height,
+        POWER_PILL,
     )
+}
+
+/// The three pills under the boxes of Settings > Power end where the
+/// buttons beside them do.
+const POWER_PILL: i32 = 28;
+
+fn screen_off_button(pane: Rect) -> Rect {
+    let limit = screen_limit_button(pane);
+    Rect::new(limit.x, limit.y + 32, limit.width, POWER_PILL)
 }
 
 const SCREEN_LIMIT_STEPS: [u64; 6] = [0, 60, 120, 180, 240, 360];
@@ -221,11 +234,11 @@ const SCREEN_LIMIT_STEPS: [u64; 6] = [0, 60, 120, 180, 240, 360];
 /// Settings > About: what Trash and temporary files take up, and the button
 /// that clears them.
 fn cleanup_row(pane: Rect) -> Rect {
-    Rect::new(pane.x, pane.y + 265, SLIDER_ROW.width, SETTING_ROW.height)
+    Rect::new(pane.x, pane.y + 194, SLIDER_ROW.width, ABOUT_ROW)
 }
 
 /// Settings > About: the Linux drivers column right of the System box.
-const DRIVER_ROWS: usize = 3;
+const DRIVER_ROWS: usize = 2;
 
 fn driver_row(pane: Rect, index: usize) -> Rect {
     Rect::new(pane.x + 250, pane.y + 18 + index as i32 * 36, 140, 32)
@@ -324,21 +337,16 @@ fn draw_drivers(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, pan
 fn cleanup_button(pane: Rect) -> Rect {
     Rect::new(
         pane.x + SLIDER_ROW.width + 12,
-        pane.y + 265,
+        cleanup_row(pane).y,
         120,
-        SETTING_ROW.height,
+        ABOUT_ROW,
     )
 }
 
 /// Settings > About: the AerOS data partition, under Clean up.
 fn data_row(pane: Rect) -> Rect {
     let above = cleanup_row(pane);
-    Rect::new(
-        above.x,
-        above.y + below(SETTING_ROW.height),
-        above.width,
-        above.height,
-    )
+    Rect::new(above.x, above.y + ABOUT_ROW + 5, above.width, above.height)
 }
 
 fn data_button(pane: Rect) -> Rect {
@@ -399,9 +407,11 @@ fn draw_data_disk(painter: &mut Painter<'_>, layout: Layout, font: RasterFont, p
     centered_text(painter, layout, font, button, label, 12, INK);
 }
 
-/// The folders the cleaner empties: (path, folders inside go too).
-fn cleanup_folders() -> [(&'static str, bool); 2] {
-    [(trash_directory(), true), ("/tmp", false)]
+/// What the cleaner removes from `/tmp`; folders and hidden files there
+/// belong to running parts of the system.
+fn temporary_files() -> impl Iterator<Item = DirEntryRow> {
+    let (rows, _) = folder::every_item("/tmp", MOST_ITEMS, false);
+    rows.into_iter().filter(|row| !row.is_dir)
 }
 
 /// (bytes, items) the cleaner would free; refreshed every few seconds.
@@ -411,19 +421,10 @@ static CLEANABLE: crate::sync::TicketLock<(u64, u64, usize)> =
 fn cleanable(now: u64) -> (u64, usize) {
     let mut cache = CLEANABLE.lock();
     if cache.0 == 0 || now.saturating_sub(cache.0) > 3_000_000_000 {
-        let mut bytes = 0;
-        let mut items = 0;
-        let mut rows = [DirEntryRow::EMPTY; 64];
-        for (folder, folders) in cleanup_folders() {
-            let (count, _) = list_directory(folder, &mut rows);
-            for row in &rows[..count] {
-                if row.name_str() != ".origins"
-                    && (folders || (!row.is_dir && !row.name_str().starts_with('.')))
-                {
-                    bytes += row.size;
-                    items += 1;
-                }
-            }
+        let (mut bytes, mut items) = trash::size();
+        for row in temporary_files() {
+            bytes += row.size;
+            items += 1;
         }
         *cache = (now.max(1), bytes, items);
     }
@@ -436,37 +437,13 @@ fn forget_cleanable() {
 
 /// Empties Trash and the temporary folder. Returns (bytes, items) freed.
 pub(super) fn clean_up_storage() -> (u64, usize) {
-    let mut freed = 0;
-    let mut removed = 0;
-    let mut rows = [DirEntryRow::EMPTY; 64];
-    for (folder, folders) in cleanup_folders() {
-        // A pass removes what one listing shows; repeat for big folders.
-        for _ in 0..8 {
-            let (count, more) = list_directory(folder, &mut rows);
-            let mut progress = false;
-            for row in &rows[..count] {
-                // Folders and hidden files in /tmp belong to running parts of the system.
-                if row.name_str() == ".origins"
-                    || (!folders && (row.is_dir || row.name_str().starts_with('.')))
-                {
-                    continue;
-                }
-                let mut path: shell::Text<256> = shell::Text::new();
-                let _ = shell::normalize_path(folder, row.name_str(), &mut path);
-                if vfs::remove(path.as_str(), row.is_dir).is_ok() {
-                    freed += row.size;
-                    removed += 1;
-                    progress = true;
-                }
-            }
-            if !more || !progress {
-                break;
-            }
+    let (mut freed, mut removed) = trash::empty();
+    for row in temporary_files() {
+        let path = alloc::format!("/tmp/{}", row.name_str());
+        if vfs::remove(&path, false).is_ok() {
+            freed += row.size;
+            removed += 1;
         }
-    }
-    let mut probe = [DirEntryRow::EMPTY; 2];
-    if list_directory(trash_directory(), &mut probe).0 <= 1 {
-        let _ = vfs::remove(trash_origins_path().as_str(), false);
     }
     crate::serial::format(format_args!(
         "AEROS_CLEANUP items={removed} bytes={freed}\n"
@@ -556,9 +533,9 @@ fn heal_toggle(pane: Rect) -> Rect {
 fn heal_status(pane: Rect) -> Rect {
     Rect::new(
         pane.x + SETTING_ROW.width + 24,
-        heal_toggle(pane).y,
+        screen_off_button(pane).y + 32,
         INFO_BOX.width,
-        SETTING_ROW.height,
+        POWER_PILL,
     )
 }
 
@@ -759,6 +736,10 @@ impl DesktopState {
                     self.toggle_self_heal();
                     return Some(DesktopAction::Redraw);
                 }
+                if screen_off_button(pane).contains(point) {
+                    self.next_screen_off();
+                    return Some(DesktopAction::Redraw);
+                }
                 if screen_limit_button(pane).contains(point) {
                     let now = SCREEN_LIMIT_MINUTES.load(core::sync::atomic::Ordering::Relaxed);
                     let next = SCREEN_LIMIT_STEPS
@@ -813,23 +794,11 @@ impl DesktopState {
                     return Some(DesktopAction::Redraw);
                 }
                 if account_button(pane, 1).contains(point) {
-                    self.set_app(DesktopApp::Terminal);
-                    let command = b"passwd";
-                    self.terminal_input[..command.len()].copy_from_slice(command);
-                    self.terminal_input_len = command.len();
+                    self.open_secret(false);
                     return Some(DesktopAction::Redraw);
                 }
                 if account_button(pane, 2).contains(point) {
-                    self.set_app(DesktopApp::Terminal);
-                    self.terminal_passwd_stage = Some(PasswdStage::Current);
-                    self.terminal_passwd_duress = true;
-                    self.terminal_push_line(
-                        "Duress PIN: signing in with it opens a decoy session with locked",
-                    );
-                    self.terminal_push_line(
-                        "folders, hidden items and hidden apps gone. Leave it empty to remove it.",
-                    );
-                    self.terminal_push_line("Current password:");
+                    self.open_secret(true);
                     return Some(DesktopAction::Redraw);
                 }
             }
@@ -1042,8 +1011,23 @@ fn draw_info_box(
         1,
         OUTLINE,
     );
+    // Less air between the lines when the box is too low for all of them.
+    let count = lines.len().max(1) as i32;
+    let step = ((bounds.height - 14) / count).clamp(12, 17);
+    let top = ((bounds.height - step * (count - 1) - 10) / 2).clamp(5, 13);
     for (index, (label, value)) in lines.iter().enumerate() {
-        let y = bounds.y + 13 + index as i32 * 17;
+        let y = bounds.y + top + index as i32 * step;
+        // Values line up, except next to a name that needs more room.
+        let name = layout
+            .scale
+            .invert(font.text_width(label, layout.scale.logical(10)));
+        let indent = (18 + name + 8).max(78);
+        let room = layout.scale.logical(bounds.width - indent - 12);
+        let size = [10, 9, 8]
+            .into_iter()
+            .find(|&size| font.text_width(value, layout.scale.logical(size)) <= room)
+            .unwrap_or(9);
+        let value = fitted_text(font, value, layout.scale.logical(size), room);
         text(
             painter,
             layout,
@@ -1057,9 +1041,9 @@ fn draw_info_box(
             painter,
             layout,
             font,
-            Point::new(bounds.x + 78, y),
-            value,
-            10,
+            Point::new(bounds.x + indent, y),
+            value.as_str(),
+            size,
             INK,
         );
     }
@@ -1969,9 +1953,9 @@ pub(super) fn draw_settings(
                 font,
                 Rect::new(
                     pane.x + SETTING_ROW.width + 24,
-                    pane.y + 84,
+                    pane.y + 80,
                     INFO_BOX.width,
-                    72,
+                    53,
                 ),
                 &[
                     ("Screen time", today.as_str()),
@@ -2000,6 +1984,25 @@ pub(super) fn draw_settings(
                 font,
                 limit_button,
                 limit_label.as_str(),
+                12,
+                INK,
+            );
+            let off_button = screen_off_button(pane);
+            painter.stroke_rounded_rect(
+                layout.rect(off_button),
+                layout.radii(CornerRadii::all(off_button.height / 2)),
+                1,
+                OUTLINE,
+            );
+            let mut off_label = ClockBuffer56::new();
+            let choice = idle::CHOICES[state.idle.choice as usize % idle::CHOICES.len()].0;
+            let _ = write!(off_label, "Screen off: {choice}");
+            centered_text(
+                painter,
+                layout,
+                font,
+                off_button,
+                off_label.as_str(),
                 12,
                 INK,
             );
@@ -2051,7 +2054,7 @@ pub(super) fn draw_settings(
                 info_rect(pane, 0),
                 &[
                     ("User name", state.username_str()),
-                    ("Password", "Forgot it? Use the sign-in screen"),
+                    ("Password", "Forgot it? Reset it at sign-in"),
                 ],
             );
             for (index, label) in ["Lock now", "Change password", "Duress PIN"]
@@ -2099,7 +2102,7 @@ pub(super) fn draw_settings(
                 painter,
                 layout,
                 font,
-                Rect::new(pane.x, pane.y, SLIDER_ROW.width, INFO_BOX.height + 17),
+                Rect::new(pane.x, pane.y, SLIDER_ROW.width, ABOUT_BOX),
                 &[
                     ("System", "AerOS (x86-64, UEFI)"),
                     ("Processor", processor),
@@ -2118,7 +2121,7 @@ pub(super) fn draw_settings(
                 painter,
                 layout,
                 font,
-                Rect::new(pane.x, pane.y + 135, pane.width, 120),
+                Rect::new(pane.x, pane.y + ABOUT_BOX + 5, pane.width, ABOUT_BOX),
             );
             let (bytes, items) = cleanable(crate::time::monotonic_nanoseconds());
             let mut waste = ClockBuffer56::new();
@@ -2384,6 +2387,8 @@ impl DesktopState {
             battery_saver: self.battery_saver,
             adblock_off: self.adblock_off,
             live_wallpaper: super::wallpaper::live_enabled(),
+            screen_off: self.idle.choice,
+            files_sort: self.files_sort as u8,
         }
     }
 
@@ -2404,6 +2409,8 @@ impl DesktopState {
         self.bluetooth = prefs.bluetooth;
         self.airplane = prefs.airplane;
         self.adblock_off = prefs.adblock_off;
+        self.idle.choice = prefs.screen_off.min(idle::CHOICES.len() as u8 - 1);
+        self.files_sort = SortBy::from_saved(prefs.files_sort);
         super::wallpaper::set_live_enabled(prefs.live_wallpaper);
         if prefs.battery_saver {
             self.set_battery_saver(true);

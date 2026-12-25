@@ -168,11 +168,12 @@ static inline int mmap_read_trylock(struct mm_struct *mm) { (void)mm; return 1; 
 #define VM_FAULT_HWPOISON 0x10u
 #define VM_FAULT_ERROR (VM_FAULT_OOM | VM_FAULT_SIGBUS | VM_FAULT_HWPOISON)
 typedef unsigned int vm_fault_t;
-/* No user address spaces on the Linux side: CPU mappings of buffers fail. */
+/* Only aeros_drm_map (lib/drm_bridge.c) maps buffers: it notes their pages. */
+int aeros_vm_insert(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn);
 static inline vm_fault_t vmf_insert_pfn_prot(struct vm_area_struct *vma, unsigned long addr, unsigned long pfn,
 					     pgprot_t pgprot)
 {
-	(void)vma; (void)addr; (void)pfn; (void)pgprot;
-	return VM_FAULT_SIGBUS;
+	(void)pgprot;
+	return aeros_vm_insert(vma, addr, pfn) ? VM_FAULT_SIGBUS : VM_FAULT_NOPAGE;
 }
 #endif

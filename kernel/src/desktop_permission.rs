@@ -12,7 +12,6 @@ type Detail = crate::shell::Text<200>;
 pub(super) enum Asker {
     Aero,
     /// An app by its icon (see `draw_icon`).
-    #[allow(dead_code)]
     App(usize),
 }
 
@@ -25,6 +24,8 @@ pub(super) enum Allowed {
     AeroLook,
     /// Erase everything Aero remembers.
     AeroForget,
+    /// Install the app Linux offers under this number (a download).
+    Install(u32),
     /// Look this up on the web, now and for the rest of this session.
     AeroSearch(crate::shell::Text<{ crate::brain::ACTION_MAX }>),
 }
@@ -156,6 +157,16 @@ impl DesktopState {
 
     fn permission_refused(&mut self, now: u64) {
         let refused = self.permission.take();
+        if let Some(Allowed::Install(_)) = refused.map(|prompt| prompt.then) {
+            let store = crate::store::get();
+            store.refused = store.refused.saturating_add(1);
+            crate::notify::push(
+                1,
+                crate::store::NAME,
+                "Not installed. To do it later, open the file in Downloads.",
+            );
+            return;
+        }
         // Aero may have said already that it would.
         let reply = match refused.map(|prompt| prompt.then) {
             _ if !self.aero_open => return,
@@ -163,7 +174,7 @@ impl DesktopState {
             Some(Allowed::AeroOpen(_)) => "Okay, I won't open it.",
             Some(Allowed::AeroSearch(_)) => "Okay, I won't search for it.",
             Some(Allowed::AeroForget | Allowed::Power(_)) => "Okay, I won't.",
-            None => return,
+            Some(Allowed::Install(_)) | None => return,
         };
         self.aero_instead(reply, now);
     }
@@ -182,6 +193,14 @@ impl DesktopState {
         self.permission = None;
         match prompt.then {
             Allowed::Power(action) => self.start_power_action(action),
+            Allowed::Install(number) => {
+                crate::store::get().install_offer(number, now);
+                crate::notify::push(
+                    1,
+                    crate::store::NAME,
+                    "Installing. You can go on working; AerOS says when it's ready.",
+                );
+            }
             Allowed::AeroOpen(found) => {
                 self.aero_opens(found);
                 if self.aero_open && self.aero_answer_len == 0 {
@@ -274,7 +293,11 @@ pub(super) fn draw_permission(
     paragraph(prompt.title.as_str(), 12, 15, 2, Color::rgb(255, 255, 255));
     paragraph(prompt.detail.as_str(), 8, 10, 4, Color::rgb(150, 150, 156));
 
-    for (index, (rect, label)) in [(DENY, "Don't Allow"), (ALLOW, "Allow")].iter().enumerate() {
+    let labels = match prompt.then {
+        Allowed::Install(_) => ["Not Now", "Install"],
+        _ => ["Don't Allow", "Allow"],
+    };
+    for (index, (rect, label)) in [DENY, ALLOW].iter().zip(labels).enumerate() {
         let edge = if prompt.focus as usize == index {
             150
         } else {

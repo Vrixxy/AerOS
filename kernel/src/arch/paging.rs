@@ -698,11 +698,12 @@ pub fn map_heap(
     state: &PagingState,
     frames: &mut FrameAllocator,
     pages: usize,
+    most: usize,
 ) -> Option<HeapMapping> {
-    if pages == 0 {
+    if pages == 0 || most < pages {
         return None;
     }
-    let table_count = pages.div_ceil(ENTRY_COUNT);
+    let table_count = most.div_ceil(ENTRY_COUNT);
     if table_count == 0 || table_count > ENTRY_COUNT {
         return None;
     }
@@ -764,11 +765,131 @@ pub fn map_heap(
         core::ptr::write_volatile(pdpt as usize as *mut u64, directory | branch_flags);
         write_cr3(state.root_physical);
     }
+    *HEAP_ROOM.lock() = Some(HeapRoom {
+        base: canonical_base(heap_index),
+        first_table,
+        pages: most,
+        leaf_flags,
+    });
     Some(HeapMapping {
         virtual_base: canonical_base(heap_index),
         physical_base: first_physical,
         size: pages * PAGE_SIZE as usize,
     })
+}
+
+/// The heap's page tables, made in full at the start: every process's root
+/// points at them, so a page added here is there for all.
+struct HeapRoom {
+    base: u64,
+    first_table: u64,
+    pages: usize,
+    leaf_flags: u64,
+}
+
+static HEAP_ROOM: crate::sync::TicketLock<Option<HeapRoom>> = crate::sync::TicketLock::new(None);
+
+/// Bytes the heap may have at most.
+pub fn heap_limit() -> usize {
+    HEAP_ROOM
+        .lock()
+        .as_ref()
+        .map_or(0, |room| room.pages * PAGE_SIZE as usize)
+}
+
+/// Maps `pages` pages from `physical` at `end`, the present end of the heap.
+/// False when they are more than the heap may have or something is there.
+pub fn extend_heap(end: usize, physical: u64, pages: u64) -> bool {
+    let guard = HEAP_ROOM.lock();
+    let Some(room) = guard.as_ref() else {
+        return false;
+    };
+    let Some(offset) = (end as u64).checked_sub(room.base) else {
+        return false;
+    };
+    let first = (offset / PAGE_SIZE) as usize;
+    let last = first.saturating_add(pages as usize);
+    if !offset.is_multiple_of(PAGE_SIZE) || last > room.pages {
+        return false;
+    }
+    // SAFETY: entry `page` < `room.pages` of the heap's own tables, which lie
+    // one after the other from `first_table` (identity-mapped).
+    let slot = |page: usize| unsafe { (room.first_table as usize as *mut u64).add(page) };
+    // SAFETY: as above.
+    if (first..last).any(|page| unsafe { core::ptr::read_volatile(slot(page)) } != 0) {
+        return false;
+    }
+    for page in first..last {
+        let frame = physical + (page - first) as u64 * PAGE_SIZE;
+        // SAFETY: as above. The entry was empty, so no processor remembers it.
+        unsafe { core::ptr::write_volatile(slot(page), frame | room.leaf_flags) };
+    }
+    true
+}
+
+/// Whether the page tables in use or the running stack lie in `start..end`.
+fn in_use_now(start: u64, end: u64) -> bool {
+    const HUGE: u64 = 1 << 7;
+    let inside = |address: u64| address < end && address.saturating_add(PAGE_SIZE) > start;
+    let marker = 0u8;
+    let root = read_cr3() & ADDRESS_MASK;
+    if inside(core::ptr::addr_of!(marker) as u64) || inside(root) {
+        return true;
+    }
+    let below = |table: u64, last: bool| {
+        (0..ENTRY_COUNT).filter_map(move |index| {
+            // SAFETY: a page table of the running processor, identity-mapped;
+            // `index` < 512.
+            let entry =
+                unsafe { core::ptr::read_volatile((table as usize as *const u64).add(index)) };
+            (entry & PRESENT != 0 && (last || entry & HUGE == 0)).then_some(entry & ADDRESS_MASK)
+        })
+    };
+    below(root, true).any(|directories| {
+        inside(directories)
+            || below(directories, false)
+                .any(|directory| inside(directory) || below(directory, false).any(inside))
+    })
+}
+
+/// Gives what the boot loader left in memory to `frames`, except this
+/// kernel's own image and anything still in use. Returns the pages given and
+/// the pages kept.
+pub fn take_loader_memory(
+    state: &PagingState,
+    frames: &mut FrameAllocator,
+    map: &crate::memory::BootMemoryMap,
+) -> (u64, u64) {
+    let Some((image, size)) = kernel_image() else {
+        return (0, 0);
+    };
+    let image_end = (image + size).next_multiple_of(PAGE_SIZE);
+    let (mut given, mut all) = (0, 0);
+    for region in map.regions() {
+        let Some(end) = region.end() else { continue };
+        if region.kind != crate::memory::MemoryKind::Loader {
+            continue;
+        }
+        all += region.pages;
+        let pieces = if region.start < image_end && end > image {
+            // What lies before and after the image.
+            [(region.start, image), (image_end, end)]
+        } else {
+            [(region.start, end), (end, end)]
+        };
+        for (from, to) in pieces {
+            let from = from.max(LOW_WINDOW_END);
+            if from < to && !in_use_now(from, to) {
+                make_range_writable(state.root_physical, from, to);
+                if frames.adopt(from, to) {
+                    given += (to - from) / PAGE_SIZE;
+                }
+            }
+        }
+    }
+    // SAFETY: the root in use; loading it again forgets old read-only entries.
+    unsafe { write_cr3(state.root_physical) };
+    (given, all - given)
 }
 
 pub fn map_user_probe(state: &PagingState, frames: &mut FrameAllocator) -> Option<UserMapping> {

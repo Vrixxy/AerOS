@@ -33,9 +33,42 @@ pub fn resume() {
     }
 }
 
+/// Sound at its own level, the most any volume gives.
+pub const FULL: i32 = 4096;
+
+/// The volume slider as a level out of `FULL`. Ears hear ratios, so it is
+/// squared: every step sounds alike, and half way is about -12 dB.
+pub const fn level(percent: u8) -> i32 {
+    let percent = if percent > 100 { 100 } else { percent as i32 };
+    let level = FULL * percent * percent / 10_000;
+    if percent > 0 && level == 0 { 1 } else { level }
+}
+
 pub fn set_volume(percent: u8) {
-    hda::set_volume(percent);
-    ac97::set_volume(percent);
+    hda::set_level(level(percent));
+    ac97::set_level(level(percent));
+}
+
+/// AEROS_VOLUME: 100 leaves sound as it is, mute is silence for system sounds
+/// too, and every step up is louder.
+#[cfg(feature = "boot-test")]
+pub fn volume_self_test() -> bool {
+    let full = level(100) == FULL && level(255) == FULL;
+    let rises = (1..=100u8).all(|at| level(at) >= level(at - 1) && level(at) > 0);
+    let even = level(50) * 4 == FULL;
+    let heard = |level: i32| {
+        crate::sfx::start(crate::sfx::Effect::AeroOpen);
+        let mut out = [0i16; 4096];
+        crate::sfx::mix(&mut out, level);
+        let _ = crate::sfx::stop();
+        out.iter().map(|sample| i32::from(*sample).abs()).max()
+    };
+    let silent = level(0) == 0 && heard(0) == Some(0) && heard(FULL) > Some(0);
+    let verified = full && rises && even && silent;
+    crate::serial::format(format_args!(
+        "AEROS_VOLUME full={full} rises={rises} even={even} silent={silent} verified={verified}\n"
+    ));
+    verified
 }
 
 pub fn pump() {
@@ -144,11 +177,11 @@ pub fn guest_playing() -> bool {
         .any(|ring| ring.active || ring.len > 0)
 }
 
-/// Adds waiting guest sound into `out` at `volume` percent; true while the
+/// Adds waiting guest sound into `out` at `volume` out of `FULL`; true while the
 /// guest is playing (so the stream stays on). Never waits: from the timer
 /// interrupt a busy lock just adds nothing this time.
 pub fn guest_mix(out: &mut [i16], volume: i32) -> bool {
-    let gain = volume.clamp(0, 100);
+    let gain = volume.clamp(0, FULL);
     let guest = guest_take(out, gain);
     let voice = voice_take(out, gain);
     guest || voice
@@ -164,7 +197,7 @@ fn guest_take(out: &mut [i16], gain: i32) -> bool {
     for ring in mixer.rings.iter_mut() {
         let take = ring.len.min(out.len());
         for slot in out.iter_mut().take(take) {
-            let sample = i32::from(ring.data[ring.read]) * gain / 100;
+            let sample = i32::from(ring.data[ring.read]) * gain / FULL;
             *slot = (i32::from(*slot) + sample).clamp(-32_768, 32_767) as i16;
             ring.read = (ring.read + 1) % GUEST_CAPACITY;
         }
@@ -225,7 +258,7 @@ fn voice_take(out: &mut [i16], gain: i32) -> bool {
         let value = VOICE_DATA
             .get(index)
             .map_or(0, |cell| cell.load(Ordering::Relaxed));
-        let sample = i32::from(value) * gain / 100;
+        let sample = i32::from(value) * gain / FULL;
         *slot = (i32::from(*slot) + sample).clamp(-32_768, 32_767) as i16;
         played += 1;
     }
@@ -298,7 +331,7 @@ pub fn voice_self_test() -> bool {
         voice_clear();
         voice_write(&[100, 300, -200]);
         let mut out = [0i16; 16];
-        let mixed = voice_take(&mut out, 100);
+        let mixed = voice_take(&mut out, FULL);
         let expected = [
             50, 50, 100, 100, 200, 200, 300, 300, 50, 50, -200, -200, 0, 0, 0, 0,
         ];
@@ -306,7 +339,7 @@ pub fn voice_self_test() -> bool {
         voice_write(&[1000; 8]);
         voice_clear();
         let mut rest = [0i16; 8];
-        let cleared = !voice_take(&mut rest, 100) && rest == [0; 8];
+        let cleared = !voice_take(&mut rest, FULL) && rest == [0; 8];
         voice_clear();
         mixed && out == expected && drained && cleared
     })

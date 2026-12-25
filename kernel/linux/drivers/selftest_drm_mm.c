@@ -8,6 +8,7 @@
 #include <drm/drm_mm.h>
 #include <drm/drm_print.h>
 #include <linux/seq_file.h>
+#include <aeros/ops.h>
 
 #define NODES 384
 #define SPACE (1ull << 18)
@@ -129,4 +130,4 @@ bad:
 	return -EINVAL;
 }
 
-module_init(drm_mm_selftest);
+selftest_init(drm_mm_selftest);

@@ -45,6 +45,13 @@ pub fn start(effect: Effect) {
     );
 }
 
+/// Silences the boot chime if it is still playing; true if it was.
+pub fn stop_boot_chime() -> bool {
+    ACTIVE
+        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
 pub fn active() -> bool {
     ACTIVE.load(Ordering::Acquire) != 0
 }
@@ -56,7 +63,17 @@ fn sample(bytes: &[u8], index: usize) -> i32 {
         .unwrap_or(0)
 }
 
-/// Adds the current effect to interleaved stereo 48 kHz `out`.
+/// Ends the current effect.
+#[cfg(feature = "boot-test")]
+pub fn stop() -> bool {
+    ACTIVE.swap(0, Ordering::AcqRel) != 0
+}
+
+/// Low volumes still let system sounds through at this level; mute does not.
+const LEAST: i32 = crate::audio::level(20);
+
+/// Adds the current effect to interleaved stereo 48 kHz `out`, at `volume` out
+/// of `audio::FULL`.
 pub fn mix(out: &mut [i16], volume: i32) {
     let effect = ACTIVE.load(Ordering::Acquire);
     if effect == 0 {
@@ -65,7 +82,10 @@ pub fn mix(out: &mut [i16], volume: i32) {
     let bytes = data(effect);
     let count = bytes.len() / 2;
     let mut position = POSITION.load(Ordering::Acquire) as usize;
-    let gain = volume.clamp(0, 100).max(35);
+    let gain = match volume.clamp(0, crate::audio::FULL) {
+        0 => 0,
+        level => level.max(LEAST),
+    };
     for frame in out.chunks_exact_mut(2) {
         let index = position / 2;
         if index + 1 >= count {
@@ -79,7 +99,7 @@ pub fn mix(out: &mut [i16], volume: i32) {
         } else {
             (first + second) / 2
         } * gain
-            / 100;
+            / crate::audio::FULL;
         for channel in frame.iter_mut() {
             *channel = (*channel as i32 + value).clamp(-32_768, 32_767) as i16;
         }

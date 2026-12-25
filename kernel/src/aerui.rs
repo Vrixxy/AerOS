@@ -590,6 +590,37 @@ pub fn frost_profile_take() -> [u64; 5] {
     out
 }
 
+/// Says once per size in LINUX.LOG which glass the processor had to draw and
+/// why: on a large screen each piece costs tens of milliseconds.
+fn slow_glass(area: Rect, why: &str) {
+    #[cfg(feature = "linux-drivers")]
+    {
+        const KEPT: usize = 24;
+        static SEEN: TicketLock<([(i32, i32); KEPT], usize)> = TicketLock::new(([(0, 0); KEPT], 0));
+        let mut seen = SEEN.lock();
+        let (sizes, count) = &mut *seen;
+        let size = (area.width, area.height);
+        if sizes.iter().take(*count).any(|s| *s == size) {
+            return;
+        }
+        let Some(slot) = sizes.get_mut(*count) else {
+            return;
+        };
+        *slot = size;
+        *count += 1;
+        crate::linux::log_line(format_args!(
+            "glass on the processor ({why}): {}x{} at {},{}",
+            area.width, area.height, area.x, area.y
+        ));
+        crate::serial::format(format_args!(
+            "AEROS_GLASS_SLOW {}x{} at {},{}: {why}\n",
+            area.width, area.height, area.x, area.y
+        ));
+    }
+    #[cfg(not(feature = "linux-drivers"))]
+    let _ = (area, why);
+}
+
 struct FrostScratch {
     source: [FrostPixel; MAX_FROST_PIXELS],
     horizontal: [FrostPixel; MAX_FROST_PIXELS],
@@ -673,10 +704,31 @@ impl<'a> Painter<'a> {
         source_height: usize,
         source_stride: usize,
     ) {
-        if source.is_null() || source_width == 0 || source_height == 0 {
+        if source_width == 0 || source_height == 0 {
             return;
         }
         let fitted = fit_rect(dest, source_width, source_height);
+        // SAFETY: as the caller promises.
+        unsafe {
+            self.blit_stretched(fitted, source, source_width, source_height, source_stride);
+        }
+    }
+
+    /// `blit_scaled`, but filling `fitted` whatever the picture's shape.
+    ///
+    /// # Safety
+    /// As for `blit_scaled`.
+    pub unsafe fn blit_stretched(
+        &mut self,
+        fitted: Rect,
+        source: *const u32,
+        source_width: usize,
+        source_height: usize,
+        source_stride: usize,
+    ) {
+        if source.is_null() || source_width == 0 || source_height == 0 {
+            return;
+        }
         if fitted.width <= 0 || fitted.height <= 0 {
             return;
         }
@@ -789,8 +841,105 @@ impl<'a> Painter<'a> {
 
     /// Draws an `sw` x `sh` straight-alpha RGBA bitmap scaled into `dest`
     /// with bilinear sampling (alpha-weighted so transparent edges stay clean).
+    ///
+    /// Icons are drawn at the same few sizes frame after frame, so small ones
+    /// are kept scaled.
     pub fn draw_rgba_scaled(&mut self, dest: Rect, src: &[u8], sw: usize, sh: usize) {
-        self.draw_rgba_scaled_alpha(dest, src, sw, sh, 255);
+        self.draw_rgba_scaled_kept(dest, src, sw, sh, 255);
+    }
+
+    /// `draw_rgba_scaled` with an extra overall opacity (0..=255).
+    pub fn draw_rgba_scaled_kept(
+        &mut self,
+        dest: Rect,
+        src: &[u8],
+        sw: usize,
+        sh: usize,
+        opacity: u8,
+    ) {
+        let Some(area) = dest.intersect(self.clip) else {
+            return;
+        };
+        let pixels = frame_area(dest);
+        if pixels == 0 || pixels > SCALED_PIXELS || src.len() < sw * sh * 4 || sw < 2 || sh < 2 {
+            self.draw_rgba_scaled_alpha(dest, src, sw, sh, opacity);
+            return;
+        }
+        // By content: a bitmap's memory is reused for others.
+        let mut key = (dest.width as u64) << 32 | dest.height as u64;
+        for word in src[..sw * sh * 4].chunks_exact(8) {
+            key = (key
+                ^ word
+                    .iter()
+                    .rev()
+                    .fold(0, |sum, &byte| sum << 8 | u64::from(byte)))
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            key ^= key >> 29;
+        }
+        let mut kept = SCALED.lock();
+        let slot = if let Some(found) = kept.iter().position(|entry| entry.0 == key) {
+            found
+        } else {
+            let mut scaled = alloc::vec::Vec::new();
+            // A size seen once may be a step of an animation: keeping those
+            // would push out the pictures every frame needs.
+            if !SCALED_SEEN.lock().again(key) || scaled.try_reserve_exact(pixels).is_err() {
+                drop(kept);
+                self.draw_rgba_scaled_alpha(dest, src, sw, sh, opacity);
+                return;
+            }
+            scale_rgba(dest, dest, src, (sw, sh), 255, |_, _, color, alpha| {
+                scaled.push(
+                    u32::from(alpha) << 24
+                        | u32::from(color.red) << 16
+                        | u32::from(color.green) << 8
+                        | u32::from(color.blue),
+                );
+            });
+            if kept.len() >= SCALED_KEPT {
+                kept.remove(0);
+            }
+            kept.push((key, scaled));
+            kept.len() - 1
+        };
+        let Some((_, scaled)) = kept.get(slot) else {
+            return;
+        };
+        let left = (area.x - dest.x) as usize;
+        for y in area.y..area.bottom() {
+            let start = (y - dest.y) as usize * dest.width as usize + left;
+            let Some(row) = scaled.get(start..start + area.width as usize) else {
+                continue;
+            };
+            if opacity == 255 {
+                self.frame.put_coverage_row(area.x, y, row);
+                continue;
+            }
+            for (value, x) in row.iter().zip(area.x..) {
+                let alpha = ((value >> 24) * u32::from(opacity) / 255) as u8;
+                if alpha != 0 {
+                    let color = Color::rgb((value >> 16) as u8, (value >> 8) as u8, *value as u8);
+                    self.frame.blend(x, y, color, alpha);
+                }
+            }
+        }
+        // The one just used goes last, so the first is the one to drop.
+        kept[slot..].rotate_left(1);
+    }
+
+    /// Draws a picture as large as `bounds`, its coverage in the top bytes
+    /// (see `round_picture`).
+    pub fn draw_picture(&mut self, bounds: Rect, pixels: &[u32]) {
+        let Some(area) = bounds.intersect(self.clip) else {
+            return;
+        };
+        let left = (area.x - bounds.x) as usize;
+        for y in area.y..area.bottom() {
+            let start = (y - bounds.y) as usize * bounds.width as usize + left;
+            if let Some(row) = pixels.get(start..start + area.width as usize) {
+                self.frame.put_coverage_row(area.x, y, row);
+            }
+        }
     }
 
     /// `draw_rgba_scaled` with an extra overall opacity (0..=255).
@@ -811,49 +960,12 @@ impl<'a> Painter<'a> {
         let Some(area) = dest.intersect(self.clip) else {
             return;
         };
-        let max_x = (sw as i64 - 1) * 256;
-        let max_y = (sh as i64 - 1) * 256;
-        for y in area.y..area.bottom() {
-            let v = ((((y - dest.y) * 2 + 1) as i64 * sh as i64 * 128) / dest.height as i64 - 128)
-                .clamp(0, max_y);
-            let (y0, fy) = ((v >> 8) as usize, v & 255);
-            let y1 = (y0 + 1).min(sh - 1);
-            for x in area.x..area.right() {
-                let u = ((((x - dest.x) * 2 + 1) as i64 * sw as i64 * 128) / dest.width as i64
-                    - 128)
-                    .clamp(0, max_x);
-                let (x0, fx) = ((u >> 8) as usize, u & 255);
-                let x1 = (x0 + 1).min(sw - 1);
-                let taps = [
-                    (x0, y0, (256 - fx) * (256 - fy)),
-                    (x1, y0, fx * (256 - fy)),
-                    (x0, y1, (256 - fx) * fy),
-                    (x1, y1, fx * fy),
-                ];
-                let (mut sum_a, mut sum_r, mut sum_g, mut sum_b) = (0i64, 0i64, 0i64, 0i64);
-                for (tx, ty, weight) in taps {
-                    let pixel = &src[(ty * sw + tx) * 4..(ty * sw + tx) * 4 + 4];
-                    let wa = weight * pixel[3] as i64;
-                    sum_a += wa;
-                    sum_r += wa * pixel[0] as i64;
-                    sum_g += wa * pixel[1] as i64;
-                    sum_b += wa * pixel[2] as i64;
-                }
-                if sum_a == 0 {
-                    continue;
-                }
-                let alpha = ((sum_a / 65536).clamp(0, 255) * opacity as i64 / 255) as u8;
-                if alpha == 0 {
-                    continue;
-                }
-                let color = Color::rgb(
-                    (sum_r / sum_a) as u8,
-                    (sum_g / sum_a) as u8,
-                    (sum_b / sum_a) as u8,
-                );
-                self.frame.blend(x, y, color, alpha);
+        let frame = &mut *self.frame;
+        scale_rgba(dest, area, src, (sw, sh), opacity, |x, y, color, alpha| {
+            if alpha != 0 {
+                frame.blend(x, y, color, alpha);
             }
-        }
+        });
     }
 
     /// Copies a screen rectangle out to `dst` (row-major, `width * height`
@@ -873,10 +985,13 @@ impl<'a> Painter<'a> {
         }
         for row in 0..h {
             let start = (y + row) * info.stride + x;
-            for col in 0..w {
-                // SAFETY: bounds were checked against the framebuffer size.
-                dst[row * w + col] =
-                    unsafe { core::ptr::read_volatile(info.address.add(start + col)) };
+            // SAFETY: both runs were checked against their buffer's size.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    info.address.add(start),
+                    dst[row * w..(row + 1) * w].as_mut_ptr(),
+                    w,
+                );
             }
         }
         true
@@ -896,19 +1011,61 @@ impl<'a> Painter<'a> {
         if x + w > info.width || y + h > info.height || w * h > src.len() {
             return false;
         }
+        self.frame
+            .note(bounds.x, bounds.y, bounds.width, bounds.height);
         for row in 0..h {
             let start = (y + row) * info.stride + x;
-            for col in 0..w {
-                // SAFETY: bounds were checked against the framebuffer size.
-                unsafe {
-                    core::ptr::write_volatile(info.address.add(start + col), src[row * w + col])
-                };
+            // SAFETY: both runs were checked against their buffer's size.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src[row * w..(row + 1) * w].as_ptr(),
+                    info.address.add(start),
+                    w,
+                );
             }
         }
         true
     }
 
+    /// Makes the whole screen show `src` (known by `key`), copying only what
+    /// was painted over it when it already did in the last frame.
+    pub fn show_base(&mut self, src: &[u32], key: u64) -> bool {
+        self.frame.restore_wallpaper(src, key)
+    }
+
     /// `write_region`, leaving the pixels saved as `skip` as they are.
+    /// `write_region_keyed` for the part of `bounds` inside `area` only.
+    pub fn write_region_keyed_in(&mut self, bounds: Rect, src: &[u32], skip: u32, area: Rect) {
+        let info = self.frame.info();
+        let screen = Rect::new(0, 0, info.width as i32, info.height as i32);
+        let inside = bounds
+            .intersect(area)
+            .and_then(|part| part.intersect(screen));
+        let Some(part) = inside else {
+            return;
+        };
+        self.frame.note(part.x, part.y, part.width, part.height);
+        let (x, width) = (part.x as usize, part.width as usize);
+        for y in part.y as usize..part.bottom() as usize {
+            let from = (y as i32 - bounds.y) as usize * bounds.width as usize
+                + (part.x - bounds.x) as usize;
+            let Some(row) = src.get(from..from + width) else {
+                return;
+            };
+            for (column, &pixel) in row.iter().enumerate() {
+                if pixel != skip {
+                    // SAFETY: `part` is inside the screen (intersected above).
+                    unsafe {
+                        core::ptr::write_volatile(
+                            info.address.add(y * info.stride + x + column),
+                            pixel,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     pub fn write_region_keyed(&mut self, bounds: Rect, src: &[u32], skip: u32) -> bool {
         let info = self.frame.info();
         let (Ok(x), Ok(y), Ok(w), Ok(h)) = (
@@ -922,6 +1079,8 @@ impl<'a> Painter<'a> {
         if x + w > info.width || y + h > info.height || w * h > src.len() {
             return false;
         }
+        self.frame
+            .note(bounds.x, bounds.y, bounds.width, bounds.height);
         for row in 0..h {
             let start = (y + row) * info.stride + x;
             for (col, &pixel) in src[row * w..row * w + w].iter().enumerate() {
@@ -963,16 +1122,59 @@ impl<'a> Painter<'a> {
                     color.alpha,
                 );
             }
-            for x in area.x..area.right() {
-                if x >= plain_left && x < plain_right {
-                    continue;
-                }
-                let coverage = rounded_coverage(bounds, radii, Point::new(x, y));
-                if coverage != 0 {
-                    self.frame
-                        .blend(x, y, color.color(), multiply_alpha(color.alpha, coverage));
-                }
-            }
+            self.fill_corner_row(
+                bounds,
+                radii,
+                color,
+                y,
+                area.x,
+                plain_left.min(area.right()),
+            );
+            self.fill_corner_row(
+                bounds,
+                radii,
+                color,
+                y,
+                plain_right.max(plain_left).max(area.x),
+                area.right(),
+            );
+        }
+    }
+
+    /// Row `y` of a rounded fill from `from` to `to`, all of it on one side of
+    /// the shape's middle: there the coverage only rises or only falls, so
+    /// the curve is found by halving and what lies inside it is a plain run.
+    fn fill_corner_row(
+        &mut self,
+        bounds: Rect,
+        radii: CornerRadii,
+        color: Rgba,
+        y: i32,
+        from: i32,
+        to: i32,
+    ) {
+        if from >= to {
+            return;
+        }
+        let cover = |x: i32| rounded_coverage(bounds, radii, Point::new(x, y));
+        let rising = cover(to - 1) >= cover(from);
+        let (solid_from, solid_to, edge_from, edge_to) = if rising {
+            let solid = first_where(from, to, |x| cover(x) == 255);
+            (solid, to, first_where(from, to, |x| cover(x) != 0), solid)
+        } else {
+            let edge = first_where(from, to, |x| cover(x) != 255);
+            (from, edge, edge, first_where(from, to, |x| cover(x) == 0))
+        };
+        self.frame.blend_span(
+            solid_from,
+            y,
+            solid_to - solid_from,
+            color.color(),
+            color.alpha,
+        );
+        for x in edge_from..edge_to {
+            self.frame
+                .blend(x, y, color.color(), multiply_alpha(color.alpha, cover(x)));
         }
     }
 
@@ -1026,13 +1228,13 @@ impl<'a> Painter<'a> {
         let radii = radii.fit(bounds);
         let inner = bounds.inset(Insets::all(width as i32));
         let inner_radii = radii.inset(width as i32);
-        let band_top = bounds.y + radii.top_left.max(radii.top_right);
-        let band_bottom = bounds.bottom() - radii.bottom_left.max(radii.bottom_right);
         let edge = width as i32;
+        let band_top = bounds.y + radii.top_left.max(radii.top_right).max(edge);
+        let band_bottom = bounds.bottom() - radii.bottom_left.max(radii.bottom_right).max(edge);
         let plain_left = bounds.x + radii.top_left.max(radii.bottom_left);
         let plain_right = bounds.right() - radii.top_right.max(radii.bottom_right);
         for y in area.y..area.bottom() {
-            if y >= band_top && y < band_bottom {
+            if y >= band_top && y < band_bottom && plain_left <= plain_right {
                 // Straight sides: only the two edge strips are inked.
                 for x in area.x..area.right().min(bounds.x + edge) {
                     self.frame.blend(x, y, color.color(), color.alpha);
@@ -1042,15 +1244,30 @@ impl<'a> Painter<'a> {
                 }
                 continue;
             }
-            for x in area.x..area.right() {
-                if x >= plain_left && x < plain_right {
-                    // Between the corner squares only the top and bottom
-                    // edge strips are inked.
-                    if y < bounds.y + edge || y >= bounds.bottom() - edge {
-                        self.frame.blend(x, y, color.color(), color.alpha);
-                    }
-                    continue;
-                }
+            // Between the corner squares only the top and bottom edge strips
+            // are inked.
+            if y < bounds.y + edge || y >= bounds.bottom() - edge {
+                let (from, to) = (plain_left.max(area.x), plain_right.min(area.right()));
+                self.frame
+                    .blend_span(from, y, to - from, color.color(), color.alpha);
+            }
+            // Beside them only the ring between the two outlines is: it
+            // starts where the outer one does and ends inside the inner one.
+            let outside = |x: i32| rounded_coverage(bounds, radii, Point::new(x, y)) == 0;
+            let within = |x: i32| {
+                inner.is_some_and(|inner| {
+                    rounded_coverage(inner, inner_radii, Point::new(x, y)) == 255
+                })
+            };
+            let (left_end, right_start) = (
+                plain_left.min(area.right()).max(area.x),
+                plain_right.max(plain_left).clamp(area.x, area.right()),
+            );
+            let left = first_where(area.x, left_end, |x| !outside(x))
+                ..first_where(area.x, left_end, within);
+            let right = first_where(right_start, area.right(), |x| !within(x))
+                ..first_where(right_start, area.right(), outside);
+            for x in left.chain(right) {
                 let point = Point::new(x, y);
                 let outer_coverage = rounded_coverage(bounds, radii, point);
                 let inner_coverage = inner
@@ -1073,7 +1290,7 @@ impl<'a> Painter<'a> {
         height: i32,
         color: Color,
     ) {
-        font.draw(self.frame, origin.x, origin.y, value, height, color);
+        font.draw_inside(self.frame, self.clip, origin, value, height, color);
     }
 
     /// What is already drawn at `point`.
@@ -1153,6 +1370,7 @@ impl<'a> Painter<'a> {
                 };
             }
         }
+        slow_glass(area, "plain frost");
         if pixels > MAX_FROST_PIXELS {
             self.fill_rounded_rect(bounds, radii, style.tint);
             self.stroke_rounded_rect(bounds, radii, style.border_width, style.border);
@@ -1431,23 +1649,39 @@ impl<'a> Painter<'a> {
             .max(radii.bottom_right)
             .max(radii.bottom_left);
         let color = style.shadow.color();
+        let strength = |x: i32, y: i32| {
+            let count = if x >= shape.x + corner
+                && x < shape.right() - corner
+                && y >= shape.y
+                && y < shape.bottom()
+                || y >= shape.y + corner
+                    && y < shape.bottom() - corner
+                    && x >= shape.x
+                    && x < shape.right()
+            {
+                layers
+            } else {
+                let distance = outside_distance(shape, radii, Point::new(x, y));
+                (layers - (distance - spread).max(0)).clamp(0, layers)
+            };
+            table[count as usize]
+        };
         for y in area.y..area.bottom() {
-            for x in area.x..area.right() {
-                let count = if x >= shape.x + corner
-                    && x < shape.right() - corner
-                    && y >= shape.y
-                    && y < shape.bottom()
-                    || y >= shape.y + corner
-                        && y < shape.bottom() - corner
-                        && x >= shape.x
-                        && x < shape.right()
-                {
-                    layers
-                } else {
-                    let distance = outside_distance(shape, radii, Point::new(x, y));
-                    (layers - (distance - spread).max(0)).clamp(0, layers)
-                };
-                let alpha = table[count as usize];
+            // Between the corners the whole row has one strength; beside
+            // them, where the sides are straight, it reaches the edges.
+            let inset = if y >= shape.y + corner && y < shape.bottom() - corner {
+                0
+            } else {
+                corner
+            };
+            let left = (shape.x + inset).clamp(area.x, area.right());
+            let right = (shape.right() - inset).clamp(left, area.right());
+            if left < right {
+                self.frame
+                    .blend_span(left, y, right - left, color, strength(left, y));
+            }
+            for x in (area.x..left).chain(right..area.right()) {
+                let alpha = strength(x, y);
                 if alpha != 0 {
                     self.frame.blend(x, y, color, alpha);
                 }
@@ -1557,6 +1791,146 @@ impl<'a> Painter<'a> {
     }
 }
 
+/// Pixels of the largest bitmap kept scaled, and how many are.
+const SCALED_PIXELS: usize = 360 * 360;
+const SCALED_KEPT: usize = 48;
+
+/// The last sizes asked for that weren't kept.
+struct SeenKeys {
+    keys: [u64; 64],
+    next: usize,
+}
+
+impl SeenKeys {
+    /// Whether `key` was asked for before; remembers it if not.
+    fn again(&mut self, key: u64) -> bool {
+        if self.keys.contains(&key) {
+            return true;
+        }
+        if let Some(slot) = self.keys.get_mut(self.next) {
+            *slot = key;
+        }
+        self.next = (self.next + 1) % self.keys.len();
+        false
+    }
+}
+
+static SCALED_SEEN: TicketLock<SeenKeys> = TicketLock::new(SeenKeys {
+    keys: [0; 64],
+    next: 0,
+});
+/// Bitmaps at a size they were drawn at (0xAARRGGBB), by what they show.
+#[allow(clippy::type_complexity)]
+static SCALED: TicketLock<alloc::vec::Vec<(u64, alloc::vec::Vec<u32>)>> =
+    TicketLock::new(alloc::vec::Vec::new());
+
+fn frame_area(bounds: Rect) -> usize {
+    bounds.width.max(0) as usize * bounds.height.max(0) as usize
+}
+
+/// Scales the `sw` x `sh` straight-alpha RGBA bitmap `src` to `dest` with
+/// alpha-weighted bilinear sampling and hands every pixel of `area` (inside
+/// `dest`) to `put` as position, colour and opacity.
+fn scale_rgba(
+    dest: Rect,
+    area: Rect,
+    src: &[u8],
+    (sw, sh): (usize, usize),
+    opacity: u8,
+    mut put: impl FnMut(i32, i32, Color, u8),
+) {
+    let max_x = (sw as i64 - 1) * 256;
+    let max_y = (sh as i64 - 1) * 256;
+    for y in area.y..area.bottom() {
+        let v = ((((y - dest.y) * 2 + 1) as i64 * sh as i64 * 128) / dest.height as i64 - 128)
+            .clamp(0, max_y);
+        let (y0, fy) = ((v >> 8) as usize, v & 255);
+        let y1 = (y0 + 1).min(sh - 1);
+        let (Some(upper), Some(lower)) = (
+            src.get(y0 * sw * 4..(y0 + 1) * sw * 4),
+            src.get(y1 * sw * 4..(y1 + 1) * sw * 4),
+        ) else {
+            return;
+        };
+        // Where the column lies in the bitmap, stepped instead of divided
+        // out for every pixel: `at` + `rest` / width.
+        let width = dest.width as i64;
+        let step = sw as i64 * 256;
+        let first = ((area.x - dest.x) as i64 * 2 + 1) * sw as i64 * 128;
+        let (mut at, mut rest) = (first / width, first % width);
+        for x in area.x..area.right() {
+            let u = (at - 128).clamp(0, max_x);
+            at += step / width;
+            rest += step % width;
+            if rest >= width {
+                rest -= width;
+                at += 1;
+            }
+            let (x0, fx) = ((u >> 8) as usize, (u & 255) as u32);
+            let x1 = (x0 + 1).min(sw - 1);
+            let fy = fy as u32;
+            let taps = [
+                (upper, x0, (256 - fx) * (256 - fy)),
+                (upper, x1, fx * (256 - fy)),
+                (lower, x0, (256 - fx) * fy),
+                (lower, x1, fx * fy),
+            ];
+            // The weights add up to 65536, so the largest sum is
+            // 65536 * 255 * 255 and fits.
+            let (mut sum_a, mut sum_r, mut sum_g, mut sum_b) = (0u32, 0u32, 0u32, 0u32);
+            for (row, column, weight) in taps {
+                let Some(&[red, green, blue, alpha]) = row.get(column * 4..column * 4 + 4) else {
+                    continue;
+                };
+                let wa = weight * u32::from(alpha);
+                sum_a += wa;
+                sum_r += wa * u32::from(red);
+                sum_g += wa * u32::from(green);
+                sum_b += wa * u32::from(blue);
+            }
+            if sum_a == 0 {
+                put(x, y, Color::rgb(0, 0, 0), 0);
+                continue;
+            }
+            let alpha = ((sum_a >> 16).min(255) * u32::from(opacity) / 255) as u8;
+            let color = Color::rgb(
+                (sum_r / sum_a) as u8,
+                (sum_g / sum_a) as u8,
+                (sum_b / sum_a) as u8,
+            );
+            put(x, y, color, alpha);
+        }
+    }
+}
+
+/// The first of `from..to` for which `test` holds, given that it then holds
+/// for all later ones; `to` when it never does.
+fn first_where(from: i32, to: i32, test: impl Fn(i32) -> bool) -> i32 {
+    let (mut low, mut high) = (from, to.max(from));
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if test(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    low
+}
+
+/// Gives a `width` x `height` XRGB picture rounded corners: each pixel's
+/// coverage goes in its top byte.
+pub fn round_picture(pixels: &mut [u32], width: i32, height: i32, radii: CornerRadii) {
+    let bounds = Rect::new(0, 0, width, height);
+    let radii = radii.fit(bounds);
+    for (row, y) in pixels.chunks_mut(width.max(1) as usize).zip(0..) {
+        for (pixel, x) in row.iter_mut().zip(0..) {
+            let coverage = rounded_coverage(bounds, radii, Point::new(x, y));
+            *pixel = u32::from(coverage) << 24 | *pixel & 0x00ff_ffff;
+        }
+    }
+}
+
 fn rounded_coverage(bounds: Rect, radii: CornerRadii, point: Point) -> u8 {
     if !bounds.contains(point) {
         return 0;
@@ -1611,6 +1985,21 @@ fn rounded_coverage(bounds: Rect, radii: CornerRadii, point: Point) -> u8 {
             let center_y = center.y as i64 * 8;
             let radius = radius as i64 * 8;
             let radius_squared = radius * radius;
+            // Nearly every pixel is wholly inside or outside: its sample
+            // nearest to the centre and the one farthest from it decide.
+            let span = |at: i32, from: i64| {
+                let (first, last) = (at as i64 * 8 + 1 - from, at as i64 * 8 + 7 - from);
+                let near = if first > 0 { first } else { last.min(0) };
+                (near * near, first.abs().max(last.abs()).pow(2))
+            };
+            let (near_x, far_x) = span(point.x, center_x);
+            let (near_y, far_y) = span(point.y, center_y);
+            if far_x + far_y <= radius_squared {
+                return 255;
+            }
+            if near_x + near_y > radius_squared {
+                return 0;
+            }
             for offset_y in [1i64, 3, 5, 7] {
                 for offset_x in [1i64, 3, 5, 7] {
                     let dx = point.x as i64 * 8 + offset_x - center_x;
@@ -1767,7 +2156,16 @@ fn horizontal_blur(
     height: usize,
     radius: usize,
 ) {
-    for y in 0..height {
+    let destination = &mut destination[..width * height];
+    crate::bands::share_rows(destination, width, &|first, rows| {
+        let from = first * width;
+        blur_rows(&source[from..from + rows.len()], rows, width, radius);
+    });
+}
+
+/// `horizontal_blur` for some of the rows.
+fn blur_rows(source: &[FrostPixel], destination: &mut [FrostPixel], width: usize, radius: usize) {
+    for y in 0..destination.len() / width.max(1) {
         let mut start = 0usize;
         let mut end = radius.min(width - 1);
         let mut red = 0u32;
@@ -1862,6 +2260,156 @@ pub struct UiRenderReport {
     pub changed: bool,
     pub corner_clipped: bool,
     pub verified: bool,
+}
+
+/// The quick ways of drawing rounded shapes, outlines and scaled pictures
+/// against their plain per-pixel rules, on shapes at random.
+#[cfg(feature = "boot-test")]
+pub fn drawing_self_test() -> bool {
+    const SIDE: usize = 112;
+    static PIXELS: TicketLock<[[u32; SIDE * SIDE]; 2]> = TicketLock::new([[0; SIDE * SIDE]; 2]);
+    let mut pixels = PIXELS.lock();
+    let [drawn, expected] = &mut *pixels;
+    let info = |address: *mut u32| crate::framebuffer::FrameBufferInfo {
+        address,
+        size: SIDE * SIDE * 4,
+        width: SIDE,
+        height: SIDE,
+        stride: SIDE,
+        format: crate::framebuffer::PixelFormat::Bgr,
+    };
+    // Every one of the 16 samples, as `rounded_coverage` counts them.
+    let plain = |bounds: Rect, radius: i32, x: i32, y: i32| -> u8 {
+        if !bounds.contains(Point::new(x, y)) {
+            return 0;
+        }
+        let axis = |at: i32, low: i32, high: i32| {
+            if at < low + radius {
+                Some(low + radius)
+            } else if at >= high - radius {
+                Some(high - radius)
+            } else {
+                None
+            }
+        };
+        let (Some(cx), Some(cy)) = (
+            axis(x, bounds.x, bounds.right()),
+            axis(y, bounds.y, bounds.bottom()),
+        ) else {
+            return 255;
+        };
+        let inside = (0..16)
+            .filter(|sample| {
+                let dx = (x - cx) * 8 + 1 + 2 * (sample % 4);
+                let dy = (y - cy) * 8 + 1 + 2 * (sample / 4);
+                dx * dx + dy * dy <= radius * radius * 64
+            })
+            .count();
+        ((inside * 255 + 8) / 16) as u8
+    };
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |limit: i32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        ((seed >> 20) as u32 % limit.max(1) as u32) as i32
+    };
+    let mut kept = true;
+    for round in 0..240 {
+        for (index, (a, b)) in drawn.iter_mut().zip(expected.iter_mut()).enumerate() {
+            *a = (index as u32).wrapping_mul(0x0001_0f3d) & 0xff_ffff;
+            *b = *a;
+        }
+        let bounds = Rect::new(next(40) - 10, next(40) - 10, 14 + next(90), 14 + next(90));
+        let radius = next(bounds.width.min(bounds.height) / 2 + 1);
+        let color = Rgba::new(
+            next(256) as u8,
+            next(256) as u8,
+            next(256) as u8,
+            next(256) as u8,
+        );
+        let clip = Rect::new(next(20), next(20), 60 + next(52), 60 + next(52));
+        // SAFETY: each describes its own static buffer.
+        let (mut frame, mut plainly) = unsafe {
+            (
+                FrameBuffer::new(info(drawn.as_mut_ptr())),
+                FrameBuffer::new(info(expected.as_mut_ptr())),
+            )
+        };
+        let mut painter = Painter::new(&mut frame);
+        let _ = painter.set_clip(clip);
+        let clip = painter.clip();
+        let width = 1 + round % 3;
+        let outline = round % 2 == 1;
+        if outline {
+            painter.stroke_rounded_rect(bounds, CornerRadii::all(radius), width as u8, color);
+        } else {
+            painter.fill_rounded_rect(bounds, CornerRadii::all(radius), color);
+        }
+        let inner = Rect::new(
+            bounds.x + width,
+            bounds.y + width,
+            bounds.width - 2 * width,
+            bounds.height - 2 * width,
+        );
+        for y in clip.y..clip.bottom() {
+            for x in clip.x..clip.right() {
+                let mut cover = plain(bounds, radius, x, y);
+                if outline {
+                    cover = cover.saturating_sub(plain(inner, (radius - width).max(0), x, y));
+                }
+                if cover != 0 {
+                    plainly.blend(x, y, color.color(), multiply_alpha(color.alpha, cover));
+                }
+            }
+        }
+        if kept && drawn != expected {
+            let at = drawn.iter().zip(expected.iter()).position(|(a, b)| a != b);
+            crate::serial::format(format_args!(
+                "AEROS_DRAWING_DIFFERS outline={outline} width={width} {}x{} at {},{} radius={radius} clip={},{} {}x{} first={},{}\n",
+                bounds.width,
+                bounds.height,
+                bounds.x,
+                bounds.y,
+                clip.x,
+                clip.y,
+                clip.width,
+                clip.height,
+                at.unwrap_or(0) % SIDE,
+                at.unwrap_or(0) / SIDE
+            ));
+        }
+        kept &= drawn == expected;
+    }
+    // A kept picture is drawn like one scaled on the spot.
+    let mut picture = [0u8; 24 * 24 * 4];
+    for byte in picture.iter_mut() {
+        *byte = next(256) as u8;
+    }
+    let mut place = (Rect::new(0, 0, 1, 1), 255);
+    for round in 0..72 {
+        drawn.fill(0x20_4060);
+        expected.fill(0x20_4060);
+        // Each size three times: it is kept from the second one on.
+        if round % 3 == 0 {
+            place = (
+                Rect::new(next(30) - 12, next(30) - 12, 8 + next(80), 8 + next(80)),
+                if round % 2 == 0 { 255 } else { next(256) as u8 },
+            );
+        }
+        let (dest, opacity) = place;
+        // SAFETY: as above.
+        let (mut frame, mut plainly) = unsafe {
+            (
+                FrameBuffer::new(info(drawn.as_mut_ptr())),
+                FrameBuffer::new(info(expected.as_mut_ptr())),
+            )
+        };
+        Painter::new(&mut frame).draw_rgba_scaled_kept(dest, &picture, 24, 24, opacity);
+        Painter::new(&mut plainly).draw_rgba_scaled_alpha(dest, &picture, 24, 24, opacity);
+        kept &= drawn == expected;
+    }
+    kept
 }
 
 pub fn render_self_test(frame: &mut FrameBuffer) -> UiRenderReport {
@@ -2168,7 +2716,46 @@ fn vertical_blur(
     height: usize,
     radius: usize,
 ) {
-    for x in 0..width {
+    /// The destination, written by several processors, each its own columns.
+    struct Cells(*mut FrostPixel, usize);
+    // SAFETY: only `put` uses the pointer, and no two bands share a column.
+    unsafe impl Sync for Cells {}
+    impl Cells {
+        fn put(&self, index: usize, pixel: FrostPixel) {
+            if index < self.1 {
+                // SAFETY: inside the destination, in a column of this band.
+                unsafe { *self.0.add(index) = pixel };
+            }
+        }
+    }
+    const COLUMNS: usize = 128;
+    let cells = Cells(destination.as_mut_ptr(), destination.len());
+    let cells = &cells;
+    let columns = |from: usize, to: usize| {
+        blur_columns(
+            source,
+            &|index, pixel| cells.put(index, pixel),
+            width,
+            height,
+            radius,
+            from..to,
+        );
+    };
+    crate::bands::share(width.div_ceil(COLUMNS), &|band| {
+        columns(band * COLUMNS, ((band + 1) * COLUMNS).min(width));
+    });
+}
+
+/// `vertical_blur` for some of the columns.
+fn blur_columns(
+    source: &[FrostPixel],
+    put: &dyn Fn(usize, FrostPixel),
+    width: usize,
+    height: usize,
+    radius: usize,
+    columns: core::ops::Range<usize>,
+) {
+    for x in columns {
         let (mut start, mut end) = (0usize, radius.min(height - 1));
         let mut sum = [0u32; 3];
         for y in start..=end {
@@ -2179,11 +2766,14 @@ fn vertical_blur(
         }
         for y in 0..height {
             let samples = (end - start + 1) as u32;
-            destination[y * width + x] = FrostPixel {
-                red: (sum[0] / samples) as u8,
-                green: (sum[1] / samples) as u8,
-                blue: (sum[2] / samples) as u8,
-            };
+            put(
+                y * width + x,
+                FrostPixel {
+                    red: (sum[0] / samples) as u8,
+                    green: (sum[1] / samples) as u8,
+                    blue: (sum[2] / samples) as u8,
+                },
+            );
             if y + 1 == height {
                 break;
             }
@@ -2244,10 +2834,6 @@ impl Painter<'_> {
         let width = (right - left).max(0) as usize;
         if width == 0 {
             return true;
-        }
-        let rows = (MAX_FROST_PIXELS / width) as i32 - 2 * margin;
-        if rows < 4 {
-            return false;
         }
         let pointer = *GLASS_POINTER.lock();
         let mut light_x = sin256(optics.light_angle as i32 + 90);
@@ -2324,12 +2910,30 @@ impl Painter<'_> {
             checking,
             pointer.map(|(x, y, amount)| [x, y, amount, physical(55), physical(70)]),
         );
+        #[cfg(not(feature = "linux-drivers"))]
+        let gpu_ran = false;
         #[cfg(feature = "linux-drivers")]
         frost_prof(1, gpu_started);
         #[cfg(feature = "linux-drivers")]
         if gpu_ran && !checking {
             crate::desktop::pump_cursor();
             return true;
+        }
+        // Only the processor works in strips: a wide sheet with a big blur
+        // leaves none, but the GPU above takes it whole.
+        let rows = (MAX_FROST_PIXELS / width) as i32 - 2 * margin;
+        slow_glass(
+            area,
+            if gpu_ran {
+                "first check"
+            } else if rows < 4 {
+                "GPU refused, too wide for strips"
+            } else {
+                "GPU refused"
+            },
+        );
+        if rows < 4 {
+            return false;
         }
         let mut contrast: Option<(i32, i32)> = None;
         let mut scratch = FROST_SCRATCH.lock();
@@ -2406,118 +3010,123 @@ impl Painter<'_> {
                     (256, (150 - mean).max(0))
                 }
             });
-            for y in strip..strip_end {
-                let local_y = y - top;
-                for x in area.x..area.right() {
-                    let slot = (y - strip) as usize * area.width as usize + (x - area.x) as usize;
-                    let (distance, nx, ny) = rounded_sdf(shape, radii, x, y);
-                    if distance <= -8 {
-                        held[slot] = 0;
-                        continue;
-                    }
-                    let coverage = ((distance + 8) * 255 / 16).clamp(0, 255) as u8;
-                    let local_x = x - left;
-                    // Under the pointer the glass swells like a soft magnifier.
-                    let (swell_x, swell_y, glow) = match pointer {
-                        Some((px, py, amount)) => {
-                            let (dx, dy) = ((x - px) as i64, (y - py) as i64);
-                            let d2 = dx * dx + dy * dy;
-                            let reach = physical(55) as i64;
-                            let k = soft_falloff(d2, reach * reach * 2) * amount as i64 / 1000;
-                            let light = physical(70) as i64;
-                            let g = soft_falloff(d2, light * light * 2) * amount as i64 / 1000;
-                            (
-                                (-dx * k * 16 * 13 / 100 / 1024) as i32,
-                                (-dy * k * 16 * 13 / 100 / 1024) as i32,
-                                g as i32,
-                            )
+            let shade_rows = |first: usize, held: &mut [u32]| {
+                for (index, held) in held.chunks_mut(area.width as usize).enumerate() {
+                    let y = strip + (first + index) as i32;
+                    let local_y = y - top;
+                    for x in area.x..area.right() {
+                        let slot = (x - area.x) as usize;
+                        let (distance, nx, ny) = rounded_sdf(shape, radii, x, y);
+                        if distance <= -8 {
+                            held[slot] = 0;
+                            continue;
                         }
-                        None => (0, 0, 0),
-                    };
-                    let flat = distance >= splay || bend == 0;
-                    let mut rgb = if flat && swell_x == 0 && swell_y == 0 {
-                        let p = blurred[local_y as usize * width + local_x as usize];
-                        [p.red as i32, p.green as i32, p.blue as i32]
-                    } else {
-                        let shift = if flat {
-                            0
+                        let coverage = ((distance + 8) * 255 / 16).clamp(0, 255) as u8;
+                        let local_x = x - left;
+                        // Under the pointer the glass swells like a soft magnifier.
+                        let (swell_x, swell_y, glow) = match pointer {
+                            Some((px, py, amount)) => {
+                                let (dx, dy) = ((x - px) as i64, (y - py) as i64);
+                                let d2 = dx * dx + dy * dy;
+                                let reach = physical(55) as i64;
+                                let k = soft_falloff(d2, reach * reach * 2) * amount as i64 / 1000;
+                                let light = physical(70) as i64;
+                                let g = soft_falloff(d2, light * light * 2) * amount as i64 / 1000;
+                                (
+                                    (-dx * k * 16 * 13 / 100 / 1024) as i32,
+                                    (-dy * k * 16 * 13 / 100 / 1024) as i32,
+                                    g as i32,
+                                )
+                            }
+                            None => (0, 0, 0),
+                        };
+                        let flat = distance >= splay || bend == 0;
+                        let mut rgb = if flat && swell_x == 0 && swell_y == 0 {
+                            let p = blurred[local_y as usize * width + local_x as usize];
+                            [p.red as i32, p.green as i32, p.blue as i32]
                         } else {
-                            bend * lens_profile((splay - distance) * 256 / splay) / 256
+                            let shift = if flat {
+                                0
+                            } else {
+                                bend * lens_profile((splay - distance) * 256 / splay) / 256
+                            };
+                            let sample = |percent: i32, index: usize| {
+                                let s = shift * percent / 100;
+                                bilinear(
+                                    blurred,
+                                    width,
+                                    height,
+                                    local_x * 16 + nx * s / 256 + swell_x,
+                                    local_y * 16 + ny * s / 256 + swell_y,
+                                    index,
+                                )
+                            };
+                            [
+                                sample(100 + spread, 0),
+                                sample(100, 1),
+                                sample(100 - spread, 2),
+                            ]
                         };
-                        let sample = |percent: i32, index: usize| {
-                            let s = shift * percent / 100;
-                            bilinear(
-                                blurred,
-                                width,
-                                height,
-                                local_x * 16 + nx * s / 256 + swell_x,
-                                local_y * 16 + ny * s / 256 + swell_y,
-                                index,
-                            )
+                        for value in rgb.iter_mut() {
+                            *value = *value * gain / 256;
+                            *value += (255 - *value) * lift / 255;
+                        }
+                        let graded = transform_frost(
+                            FrostPixel {
+                                red: rgb[0].clamp(0, 255) as u8,
+                                green: rgb[1].clamp(0, 255) as u8,
+                                blue: rgb[2].clamp(0, 255) as u8,
+                            },
+                            style,
+                            x,
+                            y,
+                            seed,
+                        );
+                        let mut out = [graded.red as i32, graded.green as i32, graded.blue as i32];
+                        let facing = (nx * light_x + ny * light_y) / 256;
+                        // Specular rim facing the light, a weaker one on the far side.
+                        let mut highlight = if distance < rim {
+                            let side = if facing > 0 { 256 } else { BACK_RIM };
+                            intensity * facing / 256 * facing / 256 * side / 256 * (rim - distance)
+                                / rim
+                                * 255
+                                / 100
+                        } else {
+                            0
                         };
-                        [
-                            sample(100 + spread, 0),
-                            sample(100, 1),
-                            sample(100 - spread, 2),
-                        ]
-                    };
-                    for value in rgb.iter_mut() {
-                        *value = *value * gain / 256;
-                        *value += (255 - *value) * lift / 255;
-                    }
-                    let graded = transform_frost(
-                        FrostPixel {
-                            red: rgb[0].clamp(0, 255) as u8,
-                            green: rgb[1].clamp(0, 255) as u8,
-                            blue: rgb[2].clamp(0, 255) as u8,
-                        },
-                        style,
-                        x,
-                        y,
-                        seed,
-                    );
-                    let mut out = [graded.red as i32, graded.green as i32, graded.blue as i32];
-                    let facing = (nx * light_x + ny * light_y) / 256;
-                    // Specular rim facing the light, a weaker one on the far side.
-                    let mut highlight = if distance < rim {
-                        let side = if facing > 0 { 256 } else { BACK_RIM };
-                        intensity * facing / 256 * facing / 256 * side / 256 * (rim - distance)
-                            / rim
-                            * 255
-                            / 100
-                    } else {
-                        0
-                    };
-                    if distance < shade {
-                        let inside = (shade - distance) * 256 / shade;
-                        highlight += EDGE_GLOW * inside / 256 * inside / 256;
-                    }
-                    if glow > 0 {
-                        // Light poured into the glass: brighter, richer colour.
-                        let luma = (out[0] * 54 + out[1] * 183 + out[2] * 19) / 256;
-                        for value in out.iter_mut() {
-                            *value = luma + (*value - luma) * (1024 + 287 * glow / 1024) / 1024;
-                            *value = *value * (1024 + 389 * glow / 1024) / 1024;
+                        if distance < shade {
+                            let inside = (shade - distance) * 256 / shade;
+                            highlight += EDGE_GLOW * inside / 256 * inside / 256;
                         }
-                        if distance < rim * 2 {
-                            let near = (rim * 2 - distance) * 256 / (rim * 2);
-                            highlight += 192 * glow / 1024 * near / 256 * near / 256;
+                        if glow > 0 {
+                            // Light poured into the glass: brighter, richer colour.
+                            let luma = (out[0] * 54 + out[1] * 183 + out[2] * 19) / 256;
+                            for value in out.iter_mut() {
+                                *value = luma + (*value - luma) * (1024 + 287 * glow / 1024) / 1024;
+                                *value = *value * (1024 + 389 * glow / 1024) / 1024;
+                            }
+                            if distance < rim * 2 {
+                                let near = (rim * 2 - distance) * 256 / (rim * 2);
+                                highlight += 192 * glow / 1024 * near / 256 * near / 256;
+                            }
                         }
+                        let highlight = highlight.min(255);
+                        for (index, value) in out.iter_mut().enumerate() {
+                            *value = (*value * (255 - crystal.alpha as i32)
+                                + filter[index] * crystal.alpha as i32)
+                                / 255;
+                            *value = (*value).clamp(0, 255);
+                            *value += (255 - *value) * highlight / 256;
+                        }
+                        held[slot] = (coverage as u32) << 24
+                            | (out[0].clamp(0, 255) as u32) << 16
+                            | (out[1].clamp(0, 255) as u32) << 8
+                            | out[2].clamp(0, 255) as u32;
                     }
-                    let highlight = highlight.min(255);
-                    for (index, value) in out.iter_mut().enumerate() {
-                        *value = (*value * (255 - crystal.alpha as i32)
-                            + filter[index] * crystal.alpha as i32)
-                            / 255;
-                        *value = (*value).clamp(0, 255);
-                        *value += (255 - *value) * highlight / 256;
-                    }
-                    held[slot] = (coverage as u32) << 24
-                        | (out[0].clamp(0, 255) as u32) << 16
-                        | (out[1].clamp(0, 255) as u32) << 8
-                        | out[2].clamp(0, 255) as u32;
                 }
-            }
+            };
+            let area_rows = (strip_end - strip) as usize * area.width as usize;
+            crate::bands::share_rows(&mut held[..area_rows], area.width as usize, &shade_rows);
             held_rows = Some((strip, strip_end));
             strip = strip_end;
             frost_prof(4, t_shade);
@@ -2708,6 +3317,9 @@ impl Painter<'_> {
         };
         if !crate::linux::gpu_glass(&args) {
             return false;
+        }
+        if in_place.is_some() {
+            self.frame.note(area.x, area.y, area.width, area.height);
         }
         if !checking && in_place.is_none() {
             self.flush_held(&result[..], area, area.y, area.bottom());

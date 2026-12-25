@@ -71,7 +71,7 @@ static EVENTS_RUN: AtomicU32 = AtomicU32::new(0);
 /// firmware announced, so a reader can tell when to look again.
 static DEVICE_CHANGES: AtomicU32 = AtomicU32::new(0);
 
-fn without_interrupts<R>(body: impl FnOnce() -> R) -> R {
+pub fn without_interrupts<R>(body: impl FnOnce() -> R) -> R {
     let flags: u64;
     // SAFETY: reads the flags register through the stack.
     unsafe { core::arch::asm!("pushfq", "pop {}", out(reg) flags, options(preserves_flags)) };

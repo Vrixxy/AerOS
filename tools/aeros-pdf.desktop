@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PDF Viewer
+Comment=Read, sign and rearrange PDFs
+Exec=/usr/local/bin/aeros-pdf %f
+Icon=aeros-pdf
+Terminal=false
+Categories=Office;
+MimeType=application/pdf;

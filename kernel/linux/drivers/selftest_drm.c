@@ -7,6 +7,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_device.h>
 #include <drm/drm_gem.h>
+#include <aeros/ops.h>
 
 static int freed;
 
@@ -66,4 +67,4 @@ static int __init drm_selftest(void)
 	return 0;
 }
 
-module_init(drm_selftest);
+selftest_init(drm_selftest);

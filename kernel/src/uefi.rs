@@ -524,7 +524,6 @@ pub struct Relocation {
     entropy: AtomicU32,
     /// Why it did not move (0 = it did).
     reason: AtomicU32,
-    freed: AtomicU32,
 }
 
 static RELOCATION: Relocation = Relocation {
@@ -533,7 +532,6 @@ static RELOCATION: Relocation = Relocation {
     slots: AtomicU32::new(0),
     entropy: AtomicU32::new(0),
     reason: AtomicU32::new(0),
-    freed: AtomicU32::new(0),
 };
 
 pub struct RelocationReport {
@@ -811,33 +809,4 @@ pub unsafe fn relocate(system_table: *mut SystemTable, entry: usize) -> Option<u
         (*record).reason.store(0, Ordering::Relaxed);
     }
     Some(new_base + pe.entry_rva)
-}
-
-/// In the copy: hands the firmware the pages of the original image back.
-///
-/// # Safety
-/// Firmware boot services must still be running.
-pub unsafe fn release_origin(system_table: *mut SystemTable) {
-    let origin = RELOCATION.origin.load(Ordering::Relaxed);
-    if origin == 0 || RELOCATION.freed.swap(1, Ordering::Relaxed) != 0 || system_table.is_null() {
-        return;
-    }
-    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
-    let services = unsafe { (*system_table).boot_services };
-    if services.is_null() {
-        return;
-    }
-    let Some(base) = image_base(release_origin as *const () as usize) else {
-        return;
-    };
-    let Some(pe) =
-        // SAFETY: the first page of the loaded image (its headers).
-        crate::aslr::parse(unsafe { core::slice::from_raw_parts(base as *const u8, 4096) })
-    else {
-        return;
-    };
-    // SAFETY: a firmware table or boot service, valid until boot services are exited (not yet).
-    let free_pages: unsafe extern "efiapi" fn(u64, usize) -> Status =
-        unsafe { core::mem::transmute((*services).free_pages) };
-    unsafe { free_pages(origin as u64, pe.size_of_image.div_ceil(4096)) };
 }

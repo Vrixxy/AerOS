@@ -17,40 +17,6 @@ use super::{
 };
 use crate::memory::FrameAllocator;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, Ordering};
-
-/// Where the GPU glass time goes, summed until `take_stats`.
-static STAT_CALLS: AtomicU64 = AtomicU64::new(0);
-static STAT_PIXELS: AtomicU64 = AtomicU64::new(0);
-static STAT_UPLOAD_NS: AtomicU64 = AtomicU64::new(0);
-static STAT_TO_NS: AtomicU64 = AtomicU64::new(0);
-static STAT_DRAW_NS: AtomicU64 = AtomicU64::new(0);
-static STAT_FROM_NS: AtomicU64 = AtomicU64::new(0);
-static STAT_DOWNLOAD_NS: AtomicU64 = AtomicU64::new(0);
-
-fn now() -> u64 {
-    crate::time::monotonic_nanoseconds()
-}
-
-fn add(counter: &AtomicU64, since: u64) -> u64 {
-    let current = now();
-    counter.fetch_add(current.saturating_sub(since), Ordering::Relaxed);
-    current
-}
-
-/// (calls, pixels, upload, to-host, draw, from-host, download) in
-/// microseconds, reset on read.
-pub fn take_stats() -> [u64; 7] {
-    [
-        STAT_CALLS.swap(0, Ordering::Relaxed),
-        STAT_PIXELS.swap(0, Ordering::Relaxed),
-        STAT_UPLOAD_NS.swap(0, Ordering::Relaxed) / 1000,
-        STAT_TO_NS.swap(0, Ordering::Relaxed) / 1000,
-        STAT_DRAW_NS.swap(0, Ordering::Relaxed) / 1000,
-        STAT_FROM_NS.swap(0, Ordering::Relaxed) / 1000,
-        STAT_DOWNLOAD_NS.swap(0, Ordering::Relaxed) / 1000,
-    ]
-}
 
 const CMD_GET_CAPSET_INFO: u32 = 0x0108;
 const CMD_CTX_CREATE: u32 = 0x0200;
@@ -858,11 +824,9 @@ pub fn frost_pass(
     let radius = (radius as usize).min(MAX_RADIUS);
     let stride = state.width as usize * 4;
     let total = stride * state.height as usize;
-    let mark = now();
     let source =
         unsafe { core::slice::from_raw_parts_mut(state.src_backing as usize as *mut u8, total) };
     upload(source, stride);
-    let mark = add(&STAT_UPLOAD_NS, mark);
     if !transfer(
         gpu,
         CMD_TRANSFER_TO_HOST_3D,
@@ -873,7 +837,6 @@ pub fn frost_pass(
     ) {
         return false;
     }
-    let mark = add(&STAT_TO_NS, mark);
     let texel_u = 1.0 / state.width as f32;
     let texel_v = 1.0 / state.height as f32;
     let weight = 1.0 / (2 * radius + 1) as f32;
@@ -927,7 +890,6 @@ pub fn frost_pass(
     if !submit(gpu, state, &stream) {
         return false;
     }
-    let mark = add(&STAT_DRAW_NS, mark);
     if !transfer(
         gpu,
         CMD_TRANSFER_FROM_HOST_3D,
@@ -938,13 +900,9 @@ pub fn frost_pass(
     ) {
         return false;
     }
-    let mark = add(&STAT_FROM_NS, mark);
     let result =
         unsafe { core::slice::from_raw_parts(state.dst_backing as usize as *const u8, total) };
     download(result, stride);
-    add(&STAT_DOWNLOAD_NS, mark);
-    STAT_CALLS.fetch_add(1, Ordering::Relaxed);
-    STAT_PIXELS.fetch_add(width as u64 * height as u64, Ordering::Relaxed);
     true
 }
 

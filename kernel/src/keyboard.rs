@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::TicketLock;
 use crate::{acpi::AcpiInfo, arch, ioapic};
@@ -15,6 +15,8 @@ const QUEUE_SIZE: usize = 128;
 /// a lock its own processor holds. `READ`/`WRITE` stay atomics so
 /// `has_pending` can peek without it.
 static QUEUE: TicketLock<[u8; QUEUE_SIZE]> = TicketLock::new([0; QUEUE_SIZE]);
+/// How many changes of the mouse buttons came before each byte.
+static CLICKS_BEFORE: [AtomicU32; QUEUE_SIZE] = [const { AtomicU32::new(0) }; QUEUE_SIZE];
 static READ: AtomicUsize = AtomicUsize::new(0);
 static WRITE: AtomicUsize = AtomicUsize::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -89,8 +91,10 @@ pub fn push_scancodes(bytes: &[u8]) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let clicks = crate::mouse::changes_made();
     for (offset, byte) in bytes.iter().enumerate() {
         queue[(write + offset) % QUEUE_SIZE] = *byte;
+        CLICKS_BEFORE[(write + offset) % QUEUE_SIZE].store(clicks, Ordering::Relaxed);
     }
     WRITE.store((write + bytes.len()) % QUEUE_SIZE, Ordering::Release);
 }
@@ -136,6 +140,34 @@ pub fn pop_scancode() -> Option<u8> {
     let byte = queue[read];
     READ.store((read + 1) % QUEUE_SIZE, Ordering::Release);
     Some(byte)
+}
+
+/// The next byte, unless a click that came before it still has to be taken:
+/// what is typed after a click goes to the window that was clicked, however
+/// long the desktop was busy.
+pub fn pop_scancode_in_turn() -> Option<u8> {
+    let next = READ.load(Ordering::Relaxed) % QUEUE_SIZE;
+    if has_pending() && !crate::mouse::changes_taken(CLICKS_BEFORE[next].load(Ordering::Relaxed)) {
+        return None;
+    }
+    pop_scancode()
+}
+
+/// A key, a click and a key that all came while the desktop was busy.
+/// Skipped (true) when real keys are waiting or the keyboard isn't up.
+#[cfg(feature = "boot-test")]
+pub fn turns_self_test() -> bool {
+    if !READY.load(Ordering::Acquire) || has_pending() {
+        return true;
+    }
+    push_scancode(0x1e);
+    crate::mouse::inject_motion(1, 0, 0, 0);
+    crate::mouse::inject_motion(0, 0, 0, 0);
+    push_scancode(0x30);
+    let first = pop_scancode_in_turn() == Some(0x1e) && pop_scancode_in_turn().is_none();
+    let press = crate::mouse::next_state().left && pop_scancode_in_turn().is_none();
+    let release = !crate::mouse::next_state().left;
+    first && press && release && pop_scancode_in_turn() == Some(0x30) && !has_pending()
 }
 
 /// Lights the keyboard's Caps Lock, Num Lock and Scroll Lock LEDs (PS/2

@@ -1,0 +1,13 @@
+# AerOS's Linux terminal. This file is yours to change.
+[ -f /etc/bash_completion ] && . /etc/bash_completion
+PS1='\[\e[1;38;5;111m\]\w\[\e[0m\] $ '
+HISTSIZE=5000 HISTFILESIZE=5000 HISTCONTROL=ignoredups
+shopt -s histappend checkwinsize
+alias ls='ls --color=auto' ll='ls -l --color=auto' grep='grep --color=auto'
+command_not_found_handle() {
+  echo "$1: not installed. Try: apt install $1"
+  return 127
+}
+echo "Install apps with:  apt install NAME    (find one: apt search WORD)"
+echo "Paste with Ctrl+V or a right click. Copy by selecting."
+echo

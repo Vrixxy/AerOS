@@ -25,6 +25,10 @@ pub fn set_total_ram(bytes: u64) {
     TOTAL_RAM.store(bytes, Ordering::Relaxed);
 }
 
+pub fn total_ram() -> u64 {
+    TOTAL_RAM.load(Ordering::Relaxed)
+}
+
 /// Called around the desktop loop's halt: time spent there is idle time.
 pub fn add_idle(nanoseconds: u64) {
     IDLE_NS.fetch_add(nanoseconds, Ordering::Relaxed);

@@ -963,6 +963,15 @@ impl DesktopState {
     /// name or the first word of it. An app the user hid is not mentioned and
     /// not opened.
     fn aero_finds(name: &str) -> Option<Found> {
+        let name = match name {
+            "terminal" => "aeros terminal",
+            "linux terminal" | "debian terminal" => "aerdeb terminal",
+            name => name,
+        };
+        // Not in the grid, but there to be opened.
+        if name == "trash" && !launcher_hidden(LAUNCHER_TRASH) {
+            return Some(Found::App(LAUNCHER_TRASH));
+        }
         let called = |index: usize, whole: bool| {
             let title = launcher_name(index);
             let title = if whole {
@@ -1065,7 +1074,15 @@ impl DesktopState {
         let (line, typed, next) = *AT.lock();
         if self.screen == Screen::Language {
             self.screen = Screen::Desktop;
-            *AT.lock() = (0, 0, now + 5 * SECOND);
+            // As after a sign-in: Linux apps get the home folder.
+            crate::auth::open_session();
+            // With the profiler only the desktop is wanted.
+            let start = if cfg!(feature = "serial-stamps") {
+                0
+            } else {
+                now + 5 * SECOND
+            };
+            *AT.lock() = (0, 0, start);
             return;
         }
         if self.screen != Screen::Desktop || next == 0 || now < next {

@@ -26,11 +26,13 @@ static NMI_RIP: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "screen-log")]
 static NMI_FLAGS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "screen-log")]
-static NMI_STACK: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+static NMI_STACK: [AtomicU64; NMI_STACK_WORDS] = [const { AtomicU64::new(0) }; NMI_STACK_WORDS];
+#[cfg(feature = "screen-log")]
+pub const NMI_STACK_WORDS: usize = 160;
 
 /// The top of the stack the armed NMI interrupted (return addresses among it).
 #[cfg(feature = "screen-log")]
-pub fn nmi_stack(out: &mut [u64; 24]) {
+pub fn nmi_stack(out: &mut [u64]) {
     for (slot, value) in out.iter_mut().zip(&NMI_STACK) {
         *slot = value.load(Ordering::Acquire);
     }
@@ -408,6 +410,7 @@ vector_without_error!(vector_51, 51);
 vector_without_error!(vector_52, 52);
 vector_without_error!(vector_53, 53);
 vector_without_error!(vector_54, 54);
+vector_without_error!(vector_55, 55);
 vector_without_error!(vector_128, 128);
 vector_without_error!(vector_default, 255);
 
@@ -477,6 +480,7 @@ pub fn init() {
         set(entries, 52, vector_52, 0, 0);
         set(entries, 53, vector_53, 0, 0);
         set(entries, 54, vector_54, 0, 0);
+        set(entries, 55, vector_55, 0, 0);
         set(entries, 128, vector_128, 0, 3);
     }
     load();
@@ -598,6 +602,8 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
             0
         }
         48 => {
+            #[cfg(feature = "serial-stamps")]
+            crate::serial::sample(frame.rip);
             LOCAL_TIMER_TICKS.fetch_add(1, Ordering::Release);
             crate::arch::apic::end_interrupt();
             // The Linux guest's core: its tick only makes the guest exit so
@@ -652,6 +658,11 @@ fn interrupt_inner(frame: *mut InterruptFrame) -> u64 {
         }
         54 => {
             crate::acpi_events::handle_interrupt();
+            crate::arch::apic::end_interrupt();
+            0
+        }
+        // `apic::GUEST_KICK`: stopping the guest was all it was for.
+        55 => {
             crate::arch::apic::end_interrupt();
             0
         }

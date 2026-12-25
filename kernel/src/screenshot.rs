@@ -6,6 +6,7 @@
 
 use core::fmt::Write;
 
+use crate::aerui::Rect;
 use crate::framebuffer::FrameBuffer;
 use crate::image::{Image, ImageError};
 use crate::shell::Text;
@@ -19,15 +20,19 @@ pub enum ScreenshotError {
     Write,
 }
 
-/// Copies the screen into a picture.
-pub fn capture(frame: &FrameBuffer) -> Result<Image, ImageError> {
-    let (width, height) = (frame.width(), frame.height());
+/// Copies the screen, or what of `part` is on it, into a picture.
+pub fn capture(frame: &FrameBuffer, part: Option<Rect>) -> Result<Image, ImageError> {
+    let screen = Rect::new(0, 0, frame.width() as i32, frame.height() as i32);
+    let area = part
+        .and_then(|part| part.intersect(screen))
+        .unwrap_or(screen);
+    let (width, height) = (area.width as usize, area.height as usize);
     let mut image = Image::new(width, height)?;
     let pixels = image.rgba_mut();
     for y in 0..height {
         for x in 0..width {
             let color = frame
-                .color_at(x as i32, y as i32)
+                .color_at(area.x + x as i32, area.y + y as i32)
                 .unwrap_or(crate::framebuffer::Color::rgb(0, 0, 0));
             let at = (y * width + x) * 4;
             pixels[at] = color.red;
@@ -66,13 +71,13 @@ pub fn save_png(image: &Image, path: &str, alpha: bool) -> Result<(), Screenshot
     }
 }
 
-/// Captures the screen into `/home/Pictures/Screenshot <date> <time>.png`
+/// Captures the screen (or a part of it) into `/home/Pictures/Screenshot <date> <time>.png`
 /// (a counter is added if that second already has one). Returns the path.
-pub fn save(frame: &FrameBuffer) -> Result<Text<96>, ScreenshotError> {
+pub fn save(frame: &FrameBuffer, part: Option<Rect>) -> Result<Text<96>, ScreenshotError> {
     if crate::datafs::route("/home").is_none() {
         return Err(ScreenshotError::NoStorage);
     }
-    let image = capture(frame).map_err(ScreenshotError::Image)?;
+    let image = capture(frame, part).map_err(ScreenshotError::Image)?;
     let now = crate::rtc::local_date_time();
     let second = crate::rtc::local_seconds() % 60;
     for attempt in 0..100u32 {
@@ -95,12 +100,32 @@ pub fn save(frame: &FrameBuffer) -> Result<Text<96>, ScreenshotError> {
     Err(ScreenshotError::Write)
 }
 
+/// A part over the lower right corner has the same pixels as the whole there
+/// and ends at the screen's edge.
+#[cfg(feature = "boot-test")]
+fn part_matches(frame: &FrameBuffer) -> bool {
+    let (width, height) = (frame.width(), frame.height());
+    let corner = Rect::new(width as i32 - 40, height as i32 - 30, 90, 90);
+    let (Ok(whole), Ok(part)) = (capture(frame, None), capture(frame, Some(corner))) else {
+        return false;
+    };
+    (part.width, part.height) == (40, 30)
+        && part
+            .rgba()
+            .chunks_exact(40 * 4)
+            .enumerate()
+            .all(|(row, line)| {
+                let from = ((height - 30 + row) * width + width - 40) * 4;
+                whole.rgba().get(from..from + 40 * 4) == Some(line)
+            })
+}
+
 /// Screenshots the boot screen, then reads the file back through the picture
 /// decoder and compares.
 #[cfg(feature = "boot-test")]
 pub fn self_test(frame: &FrameBuffer) {
     use crate::serial;
-    let Ok(path) = save(frame) else {
+    let Ok(path) = save(frame, None) else {
         serial::line("AEROS_SCREENSHOT saved=false verified=false");
         serial::line("AEROS_SCREENSHOT_INVARIANT_FAILURE");
         crate::arch::halt_forever();
@@ -121,7 +146,7 @@ pub fn self_test(frame: &FrameBuffer) {
                 if total == size as usize
                     && let (Ok(decoded), Ok(original)) = (
                         crate::image::decode(&buffer.as_slice()[..total]),
-                        capture(frame),
+                        capture(frame, None),
                     )
                 {
                     verified = decoded.width == original.width
@@ -132,6 +157,7 @@ pub fn self_test(frame: &FrameBuffer) {
             let _ = vfs::close(descriptor);
         }
     }
+    verified &= part_matches(frame);
     serial::format(format_args!(
         "AEROS_SCREENSHOT saved=true file_bytes={} width={} height={} verified={}\n",
         size,

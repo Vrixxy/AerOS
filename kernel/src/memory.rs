@@ -14,6 +14,8 @@ const MAX_FREE_RANGES: usize = 512;
 pub enum MemoryKind {
     Usable,
     BootReclaimable,
+    /// Taken by whoever started this kernel (and by the kernel's own image).
+    Loader,
     Runtime,
     AcpiReclaimable,
     AcpiNvs,
@@ -37,7 +39,7 @@ impl MemoryRegion {
         kind: MemoryKind::Reserved,
     };
 
-    fn end(self) -> Option<u64> {
+    pub fn end(self) -> Option<u64> {
         self.pages
             .checked_mul(PAGE_SIZE)
             .and_then(|size| self.start.checked_add(size))
@@ -50,6 +52,8 @@ pub struct BootMemoryMap {
     count: usize,
     usable_pages: u64,
     reclaimable_pages: u64,
+    /// The firmware's share of `reclaimable_pages`; the rest is the loader's.
+    firmware_pages: u64,
     dropped: usize,
 }
 
@@ -60,6 +64,7 @@ impl BootMemoryMap {
             count: 0,
             usable_pages: 0,
             reclaimable_pages: 0,
+            firmware_pages: 0,
             dropped: 0,
         }
     }
@@ -70,7 +75,8 @@ impl BootMemoryMap {
             return;
         }
         let kind = match raw_kind {
-            1..=4 => MemoryKind::BootReclaimable,
+            1 | 2 => MemoryKind::Loader,
+            3 | 4 => MemoryKind::BootReclaimable,
             5 | 6 => MemoryKind::Runtime,
             7 => MemoryKind::Usable,
             8 => MemoryKind::Unusable,
@@ -83,8 +89,11 @@ impl BootMemoryMap {
         if kind == MemoryKind::Usable {
             self.usable_pages = self.usable_pages.saturating_add(pages);
         }
-        if kind == MemoryKind::BootReclaimable {
+        if matches!(kind, MemoryKind::BootReclaimable | MemoryKind::Loader) {
             self.reclaimable_pages = self.reclaimable_pages.saturating_add(pages);
+            if kind == MemoryKind::BootReclaimable {
+                self.firmware_pages = self.firmware_pages.saturating_add(pages);
+            }
         }
         if self.count > 0 {
             let previous = &mut self.regions[self.count - 1];
@@ -115,6 +124,10 @@ impl BootMemoryMap {
 
     pub fn reclaimable_pages(&self) -> u64 {
         self.reclaimable_pages
+    }
+
+    pub fn firmware_pages(&self) -> u64 {
+        self.firmware_pages
     }
 
     pub fn dropped_regions(&self) -> usize {
@@ -196,16 +209,36 @@ impl FrameAllocator {
             .map(|range| (range.start, range.end))
     }
 
+    const EMPTY: Self = Self {
+        managed: [Range::EMPTY; MAX_MEMORY_REGIONS],
+        managed_count: 0,
+        free: [Range::EMPTY; MAX_FREE_RANGES],
+        free_count: 0,
+        free_pages: 0,
+        allocated_pages: 0,
+        tracked: false,
+    };
+
+    /// Notes a new range as ours, as one with those it touches: free memory
+    /// is joined across such a border, and a block that lies on it has to be
+    /// taken back too. The caller made sure there is room.
+    fn manage(&mut self, mut range: Range) {
+        while let Some(index) = self.managed[..self.managed_count]
+            .iter()
+            .position(|known| known.end == range.start || known.start == range.end)
+        {
+            let known = self.managed[index];
+            range.start = range.start.min(known.start);
+            range.end = range.end.max(known.end);
+            self.managed_count -= 1;
+            self.managed[index] = self.managed[self.managed_count];
+        }
+        self.managed[self.managed_count] = range;
+        self.managed_count += 1;
+    }
+
     pub fn from_map(map: &BootMemoryMap) -> Self {
-        let mut allocator = Self {
-            managed: [Range::EMPTY; MAX_MEMORY_REGIONS],
-            managed_count: 0,
-            free: [Range::EMPTY; MAX_FREE_RANGES],
-            free_count: 0,
-            free_pages: 0,
-            allocated_pages: 0,
-            tracked: false,
-        };
+        let mut allocator = Self::EMPTY;
         for region in map.regions() {
             if region.kind != MemoryKind::Usable {
                 continue;
@@ -221,8 +254,7 @@ impl FrameAllocator {
                 continue;
             }
             let range = Range { start, end };
-            allocator.managed[allocator.managed_count] = range;
-            allocator.managed_count += 1;
+            allocator.manage(range);
             allocator.free[allocator.free_count] = range;
             allocator.free_count += 1;
             allocator.free_pages = allocator
@@ -234,12 +266,37 @@ impl FrameAllocator {
         allocator
     }
 
+    /// Adds memory nobody uses any more. False when it overlaps what is
+    /// managed already, or there is no room to note it.
+    pub fn adopt(&mut self, start: u64, end: u64) -> bool {
+        if start < LOW_MEMORY_LIMIT
+            || start >= end
+            || (start | end) & (PAGE_SIZE - 1) != 0
+            || self.managed_count == MAX_MEMORY_REGIONS
+            || self.free_count == MAX_FREE_RANGES
+            || self
+                .managed_ranges()
+                .any(|(from, to)| start < to && end > from)
+        {
+            return false;
+        }
+        let pages = (end - start) / PAGE_SIZE;
+        self.manage(Range { start, end });
+        self.allocated_pages = self.allocated_pages.saturating_add(pages);
+        if self.tracked {
+            TRACKED_TOTAL_PAGES.fetch_add(pages, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.give_back(start, pages, false)
+    }
+
+    #[track_caller]
     pub fn allocate(&mut self) -> Option<PhysFrame> {
         self.allocate_contiguous(1, 1)
     }
 
     /// Like `allocate_contiguous`, for memory a device will read or write: the
     /// IOMMU is told to let devices reach it.
+    #[track_caller]
     pub fn allocate_dma(&mut self, pages: u64, alignment_pages: u64) -> Option<PhysFrame> {
         let frame = self.allocate_contiguous(pages, alignment_pages)?;
         if crate::iommu::allow(frame.address(), pages) {
@@ -249,7 +306,18 @@ impl FrameAllocator {
         None
     }
 
+    #[track_caller]
     pub fn allocate_contiguous(&mut self, pages: u64, alignment_pages: u64) -> Option<PhysFrame> {
+        let frame = self.take(pages, alignment_pages)?;
+        if let Some(taker) = TAKERS.get(place_of(&TAKERS, core::panic::Location::caller())) {
+            taker
+                .pages
+                .fetch_add(pages, core::sync::atomic::Ordering::Relaxed);
+        }
+        Some(frame)
+    }
+
+    fn take(&mut self, pages: u64, alignment_pages: u64) -> Option<PhysFrame> {
         if pages == 0 || !alignment_pages.is_power_of_two() {
             return None;
         }
@@ -279,6 +347,10 @@ impl FrameAllocator {
     }
 
     pub fn release_contiguous(&mut self, start: u64, pages: u64) -> bool {
+        self.give_back(start, pages, true)
+    }
+
+    fn give_back(&mut self, start: u64, pages: u64, wipe: bool) -> bool {
         if pages == 0 || start & (PAGE_SIZE - 1) != 0 {
             return false;
         }
@@ -316,8 +388,11 @@ impl FrameAllocator {
         // paging.rs guarantees a shared frame only reaches here from its
         // last owner), so nothing can still be reading through this
         // physical address - safe to wipe it right now instead of waiting.
-        unsafe {
-            core::ptr::write_bytes(start as usize as *mut u8, 0, bytes as usize);
+        if wipe {
+            // SAFETY: managed, identity-mapped RAM that nobody has (see above).
+            unsafe {
+                core::ptr::write_bytes(start as usize as *mut u8, 0, bytes as usize);
+            }
         }
         let left = self.free[..self.free_count]
             .iter()
@@ -467,32 +542,69 @@ fn align_down(value: u64, alignment: u64) -> u64 {
 
 /// The most memory the process pool can hold: 1 GiB.
 pub const POOL_MAX_PAGES: usize = 1 << 18;
-const POOL_BLOCKS: usize = 16;
+const POOL_BLOCKS: usize = 32;
+/// What the pool takes from the main allocator when it runs low (64 MiB), and
+/// the least worth taking when that is not to be had in one piece.
+const POOL_STEP: usize = 1 << 14;
+const POOL_LEAST_STEP: usize = 1 << 10;
+/// Free pages the pool keeps at hand, and how many are too many.
+const POOL_LOW: usize = 1 << 13;
+const POOL_HIGH: usize = 1 << 14;
+
+/// A run of RAM in the pool; its pages have the bits from `first` on.
+#[derive(Clone, Copy)]
+struct Block {
+    start: u64,
+    pages: usize,
+    first: usize,
+    used: usize,
+    /// A word (of its own) to start looking for a free page from.
+    hint: usize,
+}
 
 /// The pool every process's pages come from: a few blocks of RAM and one
 /// bit per page, so a page is always given back however fragmented the pool
 /// is (a free list of ranges can run out of entries).
 struct PagePool {
-    /// (first byte, pages, first bit) of each block.
-    blocks: [(u64, usize, usize); POOL_BLOCKS],
+    blocks: [Block; POOL_BLOCKS],
     block_count: usize,
     used: [u64; POOL_MAX_PAGES / 64],
     pages: usize,
+    /// As many pages as it may grow to.
+    limit: usize,
     allocated: usize,
-    /// A word to start looking for a free page from.
-    hint: usize,
 }
 
-static POOL: TicketLock<PagePool> = TicketLock::new(PagePool {
-    blocks: [(0, 0, 0); POOL_BLOCKS],
-    block_count: 0,
-    used: [0; POOL_MAX_PAGES / 64],
-    pages: 0,
-    allocated: 0,
-    hint: 0,
-});
+static POOL: TicketLock<PagePool> = TicketLock::new(PagePool::new());
+/// Free pages in the pool, readable without its lock.
+static POOL_FREE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn with_pool<R>(body: impl FnOnce(&mut PagePool) -> R) -> R {
+    let mut pool = POOL.lock();
+    let result = body(&mut pool);
+    POOL_FREE.store(pool.free(), core::sync::atomic::Ordering::Relaxed);
+    result
+}
 
 impl PagePool {
+    const fn new() -> Self {
+        const NONE: Block = Block {
+            start: 0,
+            pages: 0,
+            first: 0,
+            used: 0,
+            hint: 0,
+        };
+        Self {
+            blocks: [NONE; POOL_BLOCKS],
+            block_count: 0,
+            used: [0; POOL_MAX_PAGES / 64],
+            pages: 0,
+            limit: 0,
+            allocated: 0,
+        }
+    }
+
     fn is_used(&self, bit: usize) -> bool {
         self.used[bit / 64] & (1 << (bit % 64)) != 0
     }
@@ -505,49 +617,74 @@ impl PagePool {
         }
     }
 
-    fn address(&self, bit: usize) -> Option<u64> {
+    /// The block with `address` in it and the page's place in that block.
+    fn find(&self, address: u64) -> Option<(usize, usize)> {
         self.blocks[..self.block_count]
             .iter()
-            .find(|(_, pages, first)| (*first..first + pages).contains(&bit))
-            .map(|(start, _, first)| start + (bit - first) as u64 * PAGE_SIZE)
+            .enumerate()
+            .find(|(_, block)| {
+                address >= block.start && address < block.start + block.pages as u64 * PAGE_SIZE
+            })
+            .map(|(index, block)| (index, ((address - block.start) / PAGE_SIZE) as usize))
     }
 
-    fn bit(&self, address: u64) -> Option<usize> {
-        self.blocks[..self.block_count]
+    /// The first bit (a multiple of 64) that `pages` bits nobody has follow.
+    fn free_bits(&self, pages: usize) -> Option<usize> {
+        let blocks = &self.blocks[..self.block_count];
+        let mut first = 0;
+        while let Some(block) = blocks
             .iter()
-            .find(|(start, pages, _)| {
-                address >= *start && address < start + *pages as u64 * PAGE_SIZE
-            })
-            .map(|(start, _, first)| first + ((address - start) / PAGE_SIZE) as usize)
+            .find(|block| first < block.first + block.pages && block.first < first + pages)
+        {
+            first = (block.first + block.pages).next_multiple_of(64);
+        }
+        (first + pages <= POOL_MAX_PAGES).then_some(first)
     }
 
     fn add(&mut self, start: u64, pages: usize) -> bool {
-        let pages = pages.min(POOL_MAX_PAGES - self.pages);
-        if pages == 0 || self.block_count == POOL_BLOCKS || start & (PAGE_SIZE - 1) != 0 {
+        if pages == 0
+            || pages > POOL_MAX_PAGES - self.pages
+            || self.block_count == POOL_BLOCKS
+            || start & (PAGE_SIZE - 1) != 0
+        {
             return false;
         }
-        self.blocks[self.block_count] = (start, pages, self.pages);
+        let Some(first) = self.free_bits(pages) else {
+            return false;
+        };
+        self.blocks[self.block_count] = Block {
+            start,
+            pages,
+            first,
+            used: 0,
+            hint: 0,
+        };
         self.block_count += 1;
         self.pages += pages;
+        self.limit = self.limit.max(self.pages);
         true
     }
 
     fn allocate_one(&mut self) -> Option<u64> {
-        let words = self.pages.div_ceil(64);
-        for step in 0..words {
-            let word = (self.hint + step) % words;
-            let free = !self.used[word];
-            if free == 0 {
+        for index in 0..self.block_count {
+            let block = self.blocks[index];
+            if block.used == block.pages {
                 continue;
             }
-            let bit = word * 64 + free.trailing_zeros() as usize;
-            if bit >= self.pages {
-                continue;
+            let words = block.pages.div_ceil(64);
+            for step in 0..words {
+                let word = (block.hint + step) % words;
+                let free = !self.used[block.first / 64 + word];
+                let page = word * 64 + free.trailing_zeros() as usize;
+                if free == 0 || page >= block.pages {
+                    continue;
+                }
+                self.set(block.first + page, true);
+                self.allocated += 1;
+                self.blocks[index].used += 1;
+                self.blocks[index].hint = word;
+                return Some(block.start + page as u64 * PAGE_SIZE);
             }
-            self.set(bit, true);
-            self.allocated += 1;
-            self.hint = word;
-            return self.address(bit);
         }
         None
     }
@@ -555,22 +692,23 @@ impl PagePool {
     /// `pages` pages in a row, inside one block, starting at a multiple of
     /// `alignment` pages (physically).
     fn allocate_run(&mut self, pages: usize, alignment: u64) -> Option<u64> {
-        for block in 0..self.block_count {
-            let (start, count, first) = self.blocks[block];
+        for index in 0..self.block_count {
+            let block = self.blocks[index];
             let mut page = 0;
-            while page + pages <= count {
-                let address = start + page as u64 * PAGE_SIZE;
+            while page + pages <= block.pages {
+                let address = block.start + page as u64 * PAGE_SIZE;
                 if !(address / PAGE_SIZE).is_multiple_of(alignment) {
                     page += 1;
                     continue;
                 }
-                match (0..pages).find(|offset| self.is_used(first + page + offset)) {
+                match (0..pages).find(|offset| self.is_used(block.first + page + offset)) {
                     Some(offset) => page += offset + 1,
                     None => {
                         for offset in 0..pages {
-                            self.set(first + page + offset, true);
+                            self.set(block.first + page + offset, true);
                         }
                         self.allocated += pages;
+                        self.blocks[index].used += pages;
                         return Some(address);
                     }
                 }
@@ -580,11 +718,13 @@ impl PagePool {
     }
 
     fn release(&mut self, address: u64, pages: usize, wipe: bool) -> bool {
-        let Some(first) = self.bit(address) else {
+        let Some((index, page)) = self.find(address) else {
             return false;
         };
+        let block = self.blocks[index];
+        let first = block.first + page;
         // The whole run must be in one block and allocated.
-        if self.bit(address + (pages as u64 - 1) * PAGE_SIZE) != Some(first + pages - 1)
+        if page.checked_add(pages).is_none_or(|end| end > block.pages)
             || (0..pages).any(|offset| !self.is_used(first + offset))
         {
             return false;
@@ -592,6 +732,7 @@ impl PagePool {
         // A dead process's pages can hold anything it had in memory (file
         // contents, input, keys): wiped now rather than when they are reused.
         if wipe {
+            // SAFETY: the pool's own identity-mapped RAM, given back by its last owner.
             unsafe {
                 core::ptr::write_bytes(address as usize as *mut u8, 0, pages * PAGE_SIZE as usize)
             };
@@ -600,21 +741,292 @@ impl PagePool {
             self.set(first + offset, false);
         }
         self.allocated -= pages;
+        self.blocks[index].used -= pages;
         true
+    }
+
+    fn free(&self) -> usize {
+        self.pages - self.allocated
+    }
+
+    /// Cuts unused pages off the end of a block, as long as `keep` free ones
+    /// are left: where they are and how many.
+    fn cut(&mut self, keep: usize) -> Option<(u64, u64)> {
+        let spare = self.free().checked_sub(keep)?;
+        for index in (0..self.block_count).rev() {
+            let block = self.blocks[index];
+            let taken = self.used[block.first / 64..(block.first + block.pages).div_ceil(64)]
+                .iter()
+                .rposition(|word| *word != 0)
+                .map_or(0, |word| (word + 1) * 64);
+            let empty = block.pages.saturating_sub(taken);
+            let pages = empty.min(spare) / POOL_LEAST_STEP * POOL_LEAST_STEP;
+            if pages == 0 {
+                continue;
+            }
+            self.pages -= pages;
+            if pages == block.pages {
+                self.block_count -= 1;
+                self.blocks[index] = self.blocks[self.block_count];
+            } else {
+                self.blocks[index].pages -= pages;
+                self.blocks[index].hint = 0;
+            }
+            return Some((
+                block.start + (block.pages - pages) as u64 * PAGE_SIZE,
+                pages as u64,
+            ));
+        }
+        None
     }
 }
 
 /// Adds a block of RAM to the process pool; false when the pool is full.
 pub fn add_global_block(start: u64, pages: u64) -> bool {
-    POOL.lock().add(start, usize::try_from(pages).unwrap_or(0))
+    with_pool(|pool| pool.add(start, usize::try_from(pages).unwrap_or(0)))
+}
+
+/// `PRIMARY_FRAMES`, unless it stays taken for 2 ms: a page fault can come
+/// while the program it interrupted holds it on the same processor.
+fn primary_soon() -> Option<crate::sync::TicketGuard<'static, Option<FrameAllocator>>> {
+    let until = crate::time::monotonic_nanoseconds().saturating_add(2_000_000);
+    loop {
+        if let Some(guard) = PRIMARY_FRAMES.try_lock() {
+            return Some(guard);
+        }
+        if crate::time::monotonic_nanoseconds() > until {
+            return None;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// A piece for the kernel heap to grow by, wiped: from the main allocator, or
+/// off the end of the pool before there is one (a piece from its middle would
+/// keep the pool from ever shrinking).
+pub fn heap_piece(pages: u64) -> Option<u64> {
+    let start = crate::acpi_events::without_interrupts(|| {
+        let mut primary = primary_soon()?;
+        match primary.as_mut() {
+            Some(frames) => Some(frames.allocate_contiguous(pages, 1)?.address()),
+            None => with_pool(|pool| {
+                let keep = pool.free().checked_sub(pages as usize)?;
+                let (start, got) = pool.cut(keep)?;
+                if got != pages {
+                    pool.add(start, got as usize);
+                    return None;
+                }
+                Some(start)
+            }),
+        }
+    })?;
+    // SAFETY: pages just allocated for the caller, identity-mapped.
+    unsafe {
+        core::ptr::write_bytes(start as usize as *mut u8, 0, (pages * PAGE_SIZE) as usize);
+    }
+    Some(start)
+}
+
+/// Bytes `heap_piece` can still find.
+pub fn heap_supply() -> usize {
+    let free = PRIMARY_FRAMES
+        .lock()
+        .as_ref()
+        .map(|frames| frames.stats().free_pages as usize);
+    free.unwrap_or_else(|| POOL_FREE.load(core::sync::atomic::Ordering::Relaxed))
+        * PAGE_SIZE as usize
+}
+
+/// Takes back a `heap_piece` the heap had no use for.
+pub fn give_heap_piece_back(address: u64, pages: u64) {
+    if !primary_release(address, pages) {
+        add_global_block(address, pages);
+    }
+}
+
+/// A piece from the main allocator and back: as many free pages as before.
+#[cfg(feature = "boot-test")]
+pub fn heap_piece_test() -> bool {
+    let free = || TRACKED_FREE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
+    let before = free();
+    let Some(piece) = heap_piece(POOL_LEAST_STEP as u64) else {
+        return false;
+    };
+    let taken = before - free() == POOL_LEAST_STEP as u64;
+    give_heap_piece_back(piece, POOL_LEAST_STEP as u64);
+    taken && free() == before
+}
+
+/// Moves memory from the main allocator to the pool, at least `least` pages
+/// in one piece. False when there is none or the pool has all it may have.
+fn grow_pool(least: usize) -> bool {
+    // A page fault on this processor would wait for these locks for ever.
+    crate::acpi_events::without_interrupts(|| grow_pool_now(least))
+}
+
+fn grow_pool_now(least: usize) -> bool {
+    let room = {
+        let pool = POOL.lock();
+        pool.limit.saturating_sub(pool.pages)
+    };
+    let mut pages = POOL_STEP.max(least).min(room);
+    let least = least.max(POOL_LEAST_STEP);
+    while pages >= least {
+        let Some(mut primary) = primary_soon() else {
+            return false;
+        };
+        let Some(frames) = primary.as_mut() else {
+            return false;
+        };
+        if let Some(block) = frames.allocate_contiguous(pages as u64, 1) {
+            let added = with_pool(|pool| pool.add(block.address(), pages));
+            if !added {
+                frames.give_back(block.address(), pages as u64, false);
+            }
+            return added;
+        }
+        pages /= 2;
+    }
+    false
+}
+
+/// Keeps some free memory in the pool, and not much more: called over and
+/// over by the desktop. At the end of start-up, `all` gives the rest back at
+/// once.
+pub fn tend_pool(all: bool) {
+    while crate::acpi_events::without_interrupts(|| give_spare_back(all)) && all {}
+    let free = POOL_FREE.load(core::sync::atomic::Ordering::Relaxed);
+    if free < POOL_LOW {
+        grow_pool(1);
+    }
+}
+
+/// Gives one piece the pool can spare back; whether there was one.
+fn give_spare_back(all: bool) -> bool {
+    // Up to a step more than it keeps is soon needed again.
+    let spare = POOL_HIGH + if all { 0 } else { POOL_STEP };
+    if POOL_FREE.load(core::sync::atomic::Ordering::Relaxed) <= spare {
+        return false;
+    }
+    // The same order as in `grow_pool`.
+    let Some(mut primary) = PRIMARY_FRAMES.try_lock() else {
+        return false;
+    };
+    let Some(frames) = primary.as_mut() else {
+        return false;
+    };
+    let Some((start, pages)) = with_pool(|pool| pool.cut(POOL_HIGH)) else {
+        return false;
+    };
+    // Pages a program had were wiped when it gave them back.
+    let given = frames.give_back(start, pages, false);
+    if !given {
+        with_pool(|pool| pool.add(start, pages as usize));
+    }
+    given
+}
+
+/// A block across the borders of ranges that came one by one is taken back
+/// whole. Only numbers: none of this memory is touched.
+#[cfg(feature = "boot-test")]
+pub fn border_test() -> bool {
+    const BASE: u64 = 0x10_0000_0000;
+    const PART: u64 = 8 * PAGE_SIZE;
+    let mut frames = alloc::boxed::Box::new(FrameAllocator::EMPTY);
+    let parts = [0, 2, 1];
+    let adopted = parts
+        .iter()
+        .all(|part| frames.adopt(BASE + part * PART, BASE + (part + 1) * PART));
+    let Some(block) = frames.allocate_contiguous(20, 1) else {
+        return false;
+    };
+    adopted
+        && frames.free_pages == 4
+        && frames.give_back(block.address(), 20, false)
+        && !frames.give_back(block.address(), 20, false)
+        && !frames.adopt(BASE + PART, BASE + 4 * PART)
+        && (frames.free_pages, frames.allocated_pages) == (24, 0)
+        && (frames.managed_count, frames.free_count) == (1, 1)
+}
+
+/// Takes more than the pool holds, so it has to grow, and gives it all back:
+/// both allocators end as they were.
+#[cfg(feature = "boot-test")]
+pub fn pool_growth_test() -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    const RUN: u64 = 1024;
+    let before = (pool_pages(), TRACKED_FREE_PAGES.load(Relaxed));
+    let mut runs = [0u64; POOL_MAX_PAGES / RUN as usize];
+    let mut taken = 0;
+    while pool_pages().0 <= before.0.0 && taken < runs.len() {
+        let Some(run) = allocate_global_contiguous(RUN, 1) else {
+            break;
+        };
+        runs[taken] = run.address();
+        taken += 1;
+    }
+    let grown = pool_pages().0 - before.0.0;
+    let took = before.1.checked_sub(TRACKED_FREE_PAGES.load(Relaxed)) == Some(grown as u64);
+    // Never touched, so there is nothing to wipe.
+    let returned = runs[..taken]
+        .iter()
+        .all(|run| release_global_contiguous_unwiped(*run, RUN));
+    tend_pool(true);
+    let after = (pool_pages(), TRACKED_FREE_PAGES.load(Relaxed));
+    let ok = grown != 0 && took && returned && before == after;
+    if !ok {
+        crate::serial::format(format_args!(
+            "AEROS_POOL_GROWTH_WHY grown={grown} took={took} returned={returned} before={before:?} after={after:?}\n"
+        ));
+    }
+    ok
+}
+
+/// The same blocks and pages through growing, cutting and filling up again
+/// (once, at start-up).
+pub fn pool_self_test() -> bool {
+    static TEST: TicketLock<PagePool> = TicketLock::new(PagePool::new());
+    const BASE: u64 = 0x10_0000_0000;
+    let mut pool = TEST.lock();
+    // Only numbers here: none of this memory is touched.
+    let mut ok = pool.add(BASE, 4096) && pool.add(BASE * 2, 2048) && !pool.add(BASE * 3 + 1, 64);
+    let first = pool.allocate_one();
+    let run = pool.allocate_run(4096 - 64, 1);
+    ok &= first == Some(BASE) && run == Some(BASE + PAGE_SIZE);
+    let above = pool.allocate_run(100, 4);
+    ok &= above == Some(BASE * 2);
+    // The second block's first pages are taken: only its end may go.
+    let cut = pool.cut(64);
+    ok &= cut == Some((BASE * 2 + 1024 * PAGE_SIZE, 1024)) && pool.pages == 4096 + 1024;
+    ok &= pool.find(BASE * 2 + 1024 * PAGE_SIZE).is_none();
+    let more = pool.free() + 1;
+    ok &= pool.cut(more).is_none();
+    ok &= pool.release(BASE * 2, 100, false) && !pool.release(BASE * 2, 1, false);
+    ok &= pool.cut(0) == Some((BASE * 2, 1024)) && pool.block_count == 1;
+    ok &= pool.cut(0).is_none();
+    // What was cut off comes back, with bits of its own, and is all usable.
+    ok &= pool.add(BASE * 4, 1000) && pool.add(BASE * 5, 1024);
+    let mut taken = 0;
+    while let Some(address) = pool.allocate_one() {
+        taken += 1;
+        ok &= pool.find(address).is_some() && address != BASE;
+    }
+    ok &= taken == 63 + 1000 + 1024 && pool.free() == 0;
+    ok &= pool.blocks[..pool.block_count]
+        .iter()
+        .all(|block| block.used == block.pages);
+    ok &= pool.release(BASE + PAGE_SIZE, 4096 - 64, false) && pool.allocated == 64 + 2024;
+    ok
 }
 
 pub fn allocate_global() -> Option<PhysFrame> {
-    POOL.lock().allocate_one().map(PhysFrame)
+    with_pool(PagePool::allocate_one)
+        .or_else(|| grow_pool(1).then(|| with_pool(PagePool::allocate_one))?)
+        .map(PhysFrame)
 }
 
 pub fn release_global_address(address: u64) -> bool {
-    POOL.lock().release(address, 1, true)
+    with_pool(|pool| pool.release(address, 1, true))
 }
 
 pub fn allocate_global_contiguous(pages: u64, alignment_pages: u64) -> Option<PhysFrame> {
@@ -625,15 +1037,15 @@ pub fn allocate_global_contiguous(pages: u64, alignment_pages: u64) -> Option<Ph
     if pages == 1 && alignment_pages == 1 {
         return allocate_global();
     }
-    POOL.lock()
-        .allocate_run(pages, alignment_pages)
-        .map(PhysFrame)
+    let run = || with_pool(|pool| pool.allocate_run(pages, alignment_pages));
+    let least = pages.checked_add(usize::try_from(alignment_pages).ok()? - 1)?;
+    run().or_else(|| grow_pool(least).then(run)?).map(PhysFrame)
 }
 
 pub fn release_global_contiguous(address: u64, pages: u64) -> bool {
     match usize::try_from(pages) {
         Ok(pages) if pages != 0 && address & (PAGE_SIZE - 1) == 0 => {
-            POOL.lock().release(address, pages, true)
+            with_pool(|pool| pool.release(address, pages, true))
         }
         _ => false,
     }
@@ -644,7 +1056,7 @@ pub fn release_global_contiguous(address: u64, pages: u64) -> bool {
 pub fn release_global_contiguous_unwiped(address: u64, pages: u64) -> bool {
     match usize::try_from(pages) {
         Ok(pages) if pages != 0 && address & (PAGE_SIZE - 1) == 0 => {
-            POOL.lock().release(address, pages, false)
+            with_pool(|pool| pool.release(address, pages, false))
         }
         _ => false,
     }
@@ -652,19 +1064,33 @@ pub fn release_global_contiguous_unwiped(address: u64, pages: u64) -> bool {
 
 pub fn global_stats() -> Option<AllocatorStats> {
     let pool = POOL.lock();
+    // What it may still grow by counts as free.
     (pool.pages != 0).then(|| AllocatorStats {
-        free_pages: (pool.pages - pool.allocated) as u64,
+        free_pages: (pool.limit - pool.allocated) as u64,
         allocated_pages: pool.allocated as u64,
         free_ranges: 0,
         managed_regions: pool.block_count,
     })
 }
 
+/// (pages in the pool, pages of them in use).
+pub fn pool_pages() -> (usize, usize) {
+    let pool = POOL.lock();
+    (pool.pages, pool.allocated)
+}
+
 /// The main allocator, installed once boot setup is done, for big buffers
 /// (image decoding, screenshots, ...).
 static PRIMARY_FRAMES: TicketLock<Option<FrameAllocator>> = TicketLock::new(None);
 
+/// Pages taken from the main allocator during start-up.
+pub static TAKEN_AT_START: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 pub fn install_primary(allocator: FrameAllocator) {
+    TAKEN_AT_START.store(
+        allocator.allocated_pages,
+        core::sync::atomic::Ordering::Relaxed,
+    );
     *PRIMARY_FRAMES.lock() = Some(allocator);
 }
 
@@ -673,6 +1099,15 @@ pub fn primary_release(address: u64, pages: u64) -> bool {
         .lock()
         .as_mut()
         .is_some_and(|frames| frames.release_contiguous(address, pages))
+}
+
+/// Memory nobody uses.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn free_bytes() -> u64 {
+    PRIMARY_FRAMES
+        .lock()
+        .as_ref()
+        .map_or(0, |frames| frames.stats().free_pages * PAGE_SIZE)
 }
 
 /// Physical pages from the main allocator (`None` before it is installed).
@@ -684,6 +1119,82 @@ pub fn primary_allocate(pages: u64, alignment_pages: u64) -> Option<u64> {
         .map(|frame| frame.address())
 }
 
+/// What the code that asked for `PageBuffer`s holds now, by the line that
+/// asked, for the memory report.
+struct Holder {
+    line: core::sync::atomic::AtomicPtr<core::panic::Location<'static>>,
+    pages: core::sync::atomic::AtomicU64,
+}
+
+type Holders = [Holder; 64];
+
+const fn no_holders() -> Holders {
+    [const {
+        Holder {
+            line: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            pages: core::sync::atomic::AtomicU64::new(0),
+        }
+    }; 64]
+}
+
+static HOLDERS: Holders = no_holders();
+/// The same for all memory ever taken from a `FrameAllocator`. What was given
+/// back since isn't taken off: that comes without saying who took it.
+static TAKERS: Holders = no_holders();
+
+/// The entry for `line`; one past the end when the table is full.
+fn place_of(table: &Holders, line: &'static core::panic::Location<'static>) -> usize {
+    use core::sync::atomic::Ordering::Relaxed;
+    let wanted = core::ptr::from_ref(line).cast_mut();
+    table
+        .iter()
+        .position(|holder| {
+            let known = holder.line.load(Relaxed);
+            known == wanted
+                || known.is_null()
+                    && holder
+                        .line
+                        .compare_exchange(known, wanted, Relaxed, Relaxed)
+                        .map_or_else(|now| now == wanted, |_| true)
+        })
+        .unwrap_or(table.len())
+}
+
+pub type Biggest = [(&'static str, u32, u64); 12];
+
+/// The biggest holders: file, line and bytes, biggest first.
+pub fn biggest_holders() -> Biggest {
+    biggest(&HOLDERS)
+}
+
+/// Who took the most since the start, given back or not.
+pub fn biggest_takers() -> Biggest {
+    biggest(&TAKERS)
+}
+
+fn biggest(table: &Holders) -> Biggest {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut most = [("", 0, 0); 12];
+    for holder in table {
+        let line = holder.line.load(Relaxed);
+        if line.is_null() {
+            continue;
+        }
+        // SAFETY: `place_of` only stores `&'static Location`s.
+        let line = unsafe { &*line };
+        let entry = (
+            line.file(),
+            line.line(),
+            holder.pages.load(Relaxed) * PAGE_SIZE,
+        );
+        if let Some(at) = most.iter().position(|known| entry.2 > known.2) {
+            most[at..].rotate_right(1);
+            most[at] = entry;
+        }
+    }
+    most
+}
+
 /// A run of physical pages (identity-mapped) freed when dropped. Comes from
 /// the primary allocator when installed, else from the global demand pool.
 pub struct PageBuffer {
@@ -691,10 +1202,13 @@ pub struct PageBuffer {
     pages: u64,
     bytes: usize,
     from_primary: bool,
+    /// Its place in `HOLDERS`.
+    holder: usize,
 }
 
 impl PageBuffer {
     /// Allocates at least `bytes` zeroed bytes.
+    #[track_caller]
     pub fn new(bytes: usize) -> Option<Self> {
         let pages = (bytes as u64).div_ceil(PAGE_SIZE).max(1);
         let primary = PRIMARY_FRAMES
@@ -710,16 +1224,31 @@ impl PageBuffer {
         unsafe {
             core::ptr::write_bytes(address as usize as *mut u8, 0, (pages * PAGE_SIZE) as usize)
         };
+        let holder = place_of(&HOLDERS, core::panic::Location::caller());
+        if let Some(entry) = HOLDERS.get(holder) {
+            entry
+                .pages
+                .fetch_add(pages, core::sync::atomic::Ordering::Relaxed);
+        }
         Some(Self {
             address,
             pages,
             bytes,
             from_primary,
+            holder,
         })
     }
 
     pub fn len(&self) -> usize {
         self.bytes
+    }
+
+    fn forget_holder(&self) {
+        if let Some(entry) = HOLDERS.get(self.holder) {
+            entry
+                .pages
+                .fetch_sub(self.pages, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     #[cfg(any(feature = "boot-test", feature = "linux-drivers"))]
@@ -743,6 +1272,7 @@ impl PageBuffer {
     /// Gives up ownership without freeing; `from_raw` takes it back.
     pub fn into_raw(self) -> (u64, u64, bool) {
         let parts = (self.address, self.pages, self.from_primary);
+        self.forget_holder();
         core::mem::forget(self);
         parts
     }
@@ -755,12 +1285,14 @@ impl PageBuffer {
             pages,
             bytes: (pages * PAGE_SIZE) as usize,
             from_primary,
+            holder: HOLDERS.len(),
         }
     }
 }
 
 impl Drop for PageBuffer {
     fn drop(&mut self) {
+        self.forget_holder();
         if self.from_primary {
             if let Some(frames) = PRIMARY_FRAMES.lock().as_mut() {
                 frames.release_contiguous(self.address, self.pages);

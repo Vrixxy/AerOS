@@ -112,12 +112,15 @@ impl Disk {
     }
 }
 
+/// The most sectors one command to a SATA or USB disk moves.
+const LONG_RUN: usize = xhci::STORAGE_BULK;
+
 /// AHCI DMA needs a 2-byte-aligned buffer; callers' buffers (stack arrays,
 /// cache slots) have no alignment guarantee, so transfers bounce through this.
 #[repr(align(4096))]
-struct Bounce([u8; 4096]);
+struct Bounce([u8; LONG_RUN * SECTOR]);
 
-static BOUNCE: TicketLock<Bounce> = TicketLock::new(Bounce([0; 4096]));
+static BOUNCE: TicketLock<Bounce> = TicketLock::new(Bounce([0; LONG_RUN * SECTOR]));
 
 fn bounce(
     disk: usize,
@@ -126,6 +129,9 @@ fn bounce(
     read: Option<&mut [u8]>,
     write: Option<&[u8]>,
 ) -> bool {
+    if count > LONG_RUN {
+        return false;
+    }
     let mut area = BOUNCE.lock();
     let address = area.0.as_mut_ptr() as u64;
     let bytes = count * SECTOR;
@@ -460,6 +466,9 @@ pub fn write(disk: Disk, lba: u64, count: usize, data: &[u8]) -> bool {
     if !request_valid(lba, count, data.len()) {
         return false;
     }
+    if count > MAX_RUN && write_bulk(disk, lba, &data[..count * SECTOR]) {
+        return true;
+    }
     let mut done = 0;
     while done < count {
         let run = (count - done).min(MAX_RUN);
@@ -473,6 +482,30 @@ pub fn write(disk: Disk, lba: u64, count: usize, data: &[u8]) -> bool {
         done += run;
     }
     true
+}
+
+/// Writes a long run with as few commands as the disk takes. When that can't
+/// be done or fails, the ordinary way in small pieces writes all of it.
+fn write_bulk(disk: Disk, lba: u64, data: &[u8]) -> bool {
+    let pieces = || {
+        data.chunks(LONG_RUN * SECTOR)
+            .zip((lba..).step_by(LONG_RUN))
+            .map(|(part, at)| (at, part.len() / SECTOR, part))
+    };
+    let written = match disk {
+        Disk::Nvme => nvme::write_bulk(lba, data),
+        Disk::Usb => pieces().all(|(at, count, part)| xhci::storage_write(at, count, part)),
+        Disk::Ahci(index) => {
+            pieces().all(|(at, count, part)| bounce(index, at, count, None, Some(part)))
+        }
+        _ => return false,
+    };
+    let count = data.len() / SECTOR;
+    cache_invalidate(disk, lba, count as u64);
+    if written {
+        account(disk, lba, count, true);
+    }
+    written
 }
 
 /// Forgets cached sectors another path wrote behind the cache's back.
@@ -786,11 +819,12 @@ fn run_merged(group: &mut [Io], members: &[u8], length: usize) {
 /// push everything else out of the (write-through) cache.
 const BULK_SECTORS: usize = 64;
 
-/// Big reads from NVMe, runs that touch joined into one. `None` when the
-/// request is not one of those.
+/// Big reads, runs that touch joined into one. `None` when the request or the
+/// disk is not one for that.
 fn read_bulk(disk: Disk, extents: &[(u64, usize)], out: &mut [u8]) -> Option<bool> {
     let total: usize = extents.iter().map(|extent| extent.1).sum();
-    if disk != Disk::Nvme || total < BULK_SECTORS || out.len() < total * SECTOR {
+    let long = matches!(disk, Disk::Nvme | Disk::Usb | Disk::Ahci(_));
+    if !long || total < BULK_SECTORS || out.len() < total * SECTOR {
         return None;
     }
     let mut rest = out;
@@ -806,8 +840,21 @@ fn read_bulk(disk: Disk, extents: &[(u64, usize)], out: &mut [u8]) -> Option<boo
         let (part, tail) = core::mem::take(&mut rest).split_at_mut_checked(count * SECTOR)?;
         rest = tail;
         account(disk, first, count, false);
+        let mut pieces = part
+            .chunks_mut(LONG_RUN * SECTOR)
+            .zip((first..).step_by(LONG_RUN));
+        let read = match disk {
+            Disk::Usb => pieces.all(|(part, at)| xhci::storage_read(at, part.len() / SECTOR, part)),
+            Disk::Ahci(index) => {
+                pieces.all(|(part, at)| bounce(index, at, part.len() / SECTOR, Some(part), None))
+            }
+            _ => {
+                drop(pieces);
+                nvme::read_bulk(first, part)
+            }
+        };
         // The ordinary way in small pieces tries again.
-        if !nvme::read_bulk(first, part) {
+        if !read {
             return None;
         }
     }

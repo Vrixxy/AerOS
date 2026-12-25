@@ -27,7 +27,7 @@ pub const MEDIA_ROOT: usize = usize::MAX;
 const HOME_LABEL: &[u8; 9] = b"AEROSHOME";
 const BLANK_MARKER: &[u8; 16] = b"AEROS-DATA-BLANK";
 const NAME_BYTES: usize = 24;
-const PATH_BYTES: usize = 128;
+use crate::vfs::PATH_BYTES;
 
 /// Set when a removable disk appeared or vanished; `poll` then rescans.
 pub static MEDIA_DIRTY: AtomicBool = AtomicBool::new(false);
@@ -474,7 +474,7 @@ fn check_home(fs: &mut fatfs::Fs) {
         found.damaged()
     ));
     if found.damaged()
-        && let Ok(after) = fs.fsck(true)
+        && let Ok(after) = fs.mend()
     {
         crate::serial::format(format_args!(
             "AEROS_HOME_FSCK repaired broken_chains={} duplicates={} size_mismatches={} cross_linked={}\n",
@@ -642,6 +642,27 @@ pub(crate) fn unmount_data() -> Result<(), VfsError> {
     Ok(())
 }
 
+/// The size of the file `name` in the root of `/storage` and the runs of
+/// sectors it lies in on the boot disk, for the Linux disk.
+pub(crate) fn data_file_runs(name: &[u8], out: &mut [(u64, u64)]) -> Result<(u64, usize), FsError> {
+    let mut state = STATE.lock();
+    let fs = state.mounts[DATA_MOUNT]
+        .fs
+        .as_mut()
+        .ok_or(FsError::NotFound)?;
+    let node = fs.resolve(name)?;
+    if node.is_directory() {
+        return Err(FsError::IsDirectory);
+    }
+    Ok((u64::from(node.size), fs.runs(&node, out)?))
+}
+
+/// Files that are part of the disk Linux runs on: no program reads or
+/// changes them.
+fn kept_for_linux(mount: usize, rest: &str) -> bool {
+    mount == DATA_MOUNT && crate::linuxspace::is_reserved(rest)
+}
+
 pub fn data_mounted() -> bool {
     STATE.lock().mounts[DATA_MOUNT].used
 }
@@ -693,9 +714,13 @@ fn allocate(
         .ok_or(VfsError::HandleLimit)?;
     let generation = state.handles[slot].generation.max(1);
     let epoch = state.mounts.get(mount).map_or(0, |mount| mount.epoch);
+    // A path cut short would name another file when it is scanned on close.
     let mut path_buffer = [0u8; PATH_BYTES];
-    let path_len = path.len().min(PATH_BYTES);
-    path_buffer[..path_len].copy_from_slice(&path.as_bytes()[..path_len]);
+    let path_len = path.len();
+    path_buffer
+        .get_mut(..path_len)
+        .ok_or(VfsError::NameTooLong)?
+        .copy_from_slice(path.as_bytes());
     state.handles[slot] = Handle {
         used: true,
         generation,
@@ -828,6 +853,9 @@ pub fn open_file(
     if mount == MEDIA_ROOT {
         return Err(VfsError::IsDirectory);
     }
+    if kept_for_linux(mount, rest) {
+        return Err(VfsError::PermissionDenied);
+    }
     let mut state = STATE.lock();
     let node = with_handle_fs(&mut state, mount, |fs| {
         let path = rest.as_bytes();
@@ -908,6 +936,8 @@ pub fn next_directory_entry(descriptor: u32) -> Result<Option<DirectoryEntry>, V
             kind: 4,
             name,
             name_len: length as u8,
+            size: 0,
+            modified: 0,
         }));
     }
     let listed = with_handle_fs(&mut state, mount, |fs| {
@@ -925,6 +955,8 @@ pub fn next_directory_entry(descriptor: u32) -> Result<Option<DirectoryEntry>, V
         kind: if entry.node.is_directory() { 4 } else { 8 },
         name,
         name_len: length as u8,
+        size: entry.node.size as u64,
+        modified: fatfs::fat_to_unix(entry.node.date, entry.node.time),
     }))
 }
 
@@ -1104,10 +1136,10 @@ pub fn descriptor_metadata(descriptor: u32) -> Result<Metadata, VfsError> {
     Ok(node_metadata(&handle.node))
 }
 
-pub fn descriptor_path(descriptor: u32) -> Option<([u8; 128], usize)> {
+pub fn descriptor_path(descriptor: u32) -> Option<([u8; PATH_BYTES], usize)> {
     let mut state = STATE.lock();
     let handle = lookup(&mut state, descriptor).ok()?;
-    let mut buffer = [0u8; 128];
+    let mut buffer = [0u8; PATH_BYTES];
     if handle.media_root {
         buffer[..6].copy_from_slice(b"/media");
         return Some((buffer, 6));
@@ -1121,6 +1153,9 @@ pub fn create_directory(mount: usize, rest: &str) -> Result<(), VfsError> {
     if mount == MEDIA_ROOT {
         return Err(VfsError::PermissionDenied);
     }
+    if kept_for_linux(mount, rest) {
+        return Err(VfsError::PermissionDenied);
+    }
     with_fs(mount, |fs| {
         let (parent, name) = fs.resolve_parent(rest.as_bytes())?;
         fs.create_dir(parent.as_dir(), name).map(|_| ())
@@ -1129,6 +1164,9 @@ pub fn create_directory(mount: usize, rest: &str) -> Result<(), VfsError> {
 
 pub fn remove(mount: usize, rest: &str, directory: bool) -> Result<(), VfsError> {
     if mount == MEDIA_ROOT {
+        return Err(VfsError::PermissionDenied);
+    }
+    if kept_for_linux(mount, rest) {
         return Err(VfsError::PermissionDenied);
     }
     let mut state = STATE.lock();
@@ -1163,6 +1201,9 @@ pub fn rename(
     if mount == MEDIA_ROOT {
         return Err(VfsError::PermissionDenied);
     }
+    if kept_for_linux(mount, source) || kept_for_linux(mount, destination) {
+        return Err(VfsError::PermissionDenied);
+    }
     let mut state = STATE.lock();
     let (node, existing) = with_handle_fs(&mut state, mount, |fs| {
         let node = fs.resolve(source.as_bytes())?;
@@ -1195,6 +1236,9 @@ pub fn rename(
 
 pub fn chmod(mount: usize, rest: &str, mode: u16) -> Result<(), VfsError> {
     if mount == MEDIA_ROOT {
+        return Err(VfsError::PermissionDenied);
+    }
+    if kept_for_linux(mount, rest) {
         return Err(VfsError::PermissionDenied);
     }
     let mut state = STATE.lock();
@@ -1540,6 +1584,71 @@ fn pattern_byte(index: usize) -> u8 {
         .wrapping_mul(40503)
         .wrapping_add(17)
         .to_le_bytes()[1]
+}
+
+/// Whether long writes and reads in `folder` move the same bytes as short
+/// ones, also in a file that lies in pieces, and take few commands.
+#[cfg(feature = "boot-test")]
+pub fn long_runs_self_test(folder: &str) -> bool {
+    use crate::vfs;
+    use alloc::vec::Vec;
+    const LONG: usize = 256 * 1024;
+    const PIECE: usize = 12_000;
+    const NAMES: [&str; 3] = ["LONG1.BIN", "LONG2.BIN", "LONG3.BIN"];
+    let bytes = |seed: u32, from: usize, length: usize| -> Vec<u8> {
+        (from..from + length)
+            .map(|index| crate::fatfs::pattern(seed, index))
+            .collect()
+    };
+    let commands = || {
+        (0..16)
+            .map(|disk| crate::block::stats(disk).writes)
+            .sum::<u64>()
+    };
+    let path = |name: &str| alloc::format!("{folder}/{name}");
+    let [Ok(pieces), Ok(between), Ok(whole)] =
+        NAMES.map(|name| vfs::open_file(&path(name), true, true, false, 0o644, true))
+    else {
+        return false;
+    };
+    let mut right = true;
+    // Two files that grow in turn lie in each other's gaps.
+    for turn in 0..6 {
+        for (file, seed) in [(pieces, 1), (between, 2)] {
+            let part = bytes(seed, turn * PIECE, PIECE);
+            right &= vfs::write_at(file, turn * PIECE, &part) == Ok(PIECE);
+        }
+    }
+    right &= vfs::write_at(pieces, 700, &bytes(3, 700, LONG)) == Ok(LONG);
+    let before = commands();
+    right &= vfs::write_at(whole, 0, &bytes(4, 0, LONG)) == Ok(LONG);
+    let used = commands() - before;
+    let holds = |file: u32, seed: u32, from: usize, length: usize| {
+        let wanted = bytes(seed, from, length);
+        let mut long = alloc::vec![0u8; length];
+        let mut short = [0u8; 1000];
+        vfs::read_at(file, from, &mut long) == Ok(length)
+            && long == wanted
+            && wanted
+                .chunks(short.len())
+                .zip((from..).step_by(short.len()))
+                .all(|(part, at)| {
+                    vfs::read_at(file, at, &mut short[..part.len()]) == Ok(part.len())
+                        && short[..part.len()] == *part
+                })
+    };
+    right &= holds(pieces, 1, 0, 700)
+        && holds(pieces, 3, 700, LONG)
+        && holds(between, 2, 0, 6 * PIECE)
+        && holds(whole, 4, 0, LONG);
+    for (file, name) in [pieces, between, whole].into_iter().zip(NAMES) {
+        right &= vfs::close(file).is_ok() && vfs::remove(&path(name), false).is_ok();
+    }
+    let verified = right && used <= 24;
+    crate::serial::format(format_args!(
+        "AEROS_LONG_RUNS folder={folder} right={right} commands={used} verified={verified}\n"
+    ));
+    verified
 }
 
 #[cfg(feature = "boot-test")]

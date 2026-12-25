@@ -330,12 +330,48 @@ pub fn stack_use() -> (usize, bool) {
     (most, most <= STACK_SIZE / 4 * 3)
 }
 
+/// What processor `logical`'s job slot says: 0 free, 1 sent, 2 finished,
+/// 3 running (or being filled).
+pub fn job_state(logical: usize) -> u32 {
+    JOBS.get(logical)
+        .map_or(0, |job| job.state.load(Ordering::Acquire))
+}
+
+/// Where processor `logical` is right now, asked with an NMI.
+#[cfg(all(feature = "linux-guest", feature = "screen-log"))]
+pub fn whereabouts(logical: usize) -> Option<(u64, u64)> {
+    let apic_id = OBSERVED_IDS.get(logical)?.load(Ordering::Acquire);
+    arch::interrupts::arm_nmi_probe();
+    if apic_id == u32::MAX || !arch::apic::send_nmi(apic_id) {
+        return None;
+    }
+    wait_for(|| arch::interrupts::nmi_probe().is_some(), 50_000_000);
+    arch::interrupts::nmi_probe()
+}
+
+/// Whether the second processor only reads the Linux guest's disk.
+static SECOND_KEPT: AtomicBool = AtomicBool::new(false);
+
+/// Keeps programs off the second processor when there are enough others: one
+/// that waited in the kernel there held every read of the guest's disk up.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn keep_second_free() {
+    let kept = free_processors() >= 3;
+    SECOND_KEPT.store(kept, Ordering::Release);
+    crate::serial::format(format_args!("AEROS_SMP_DISK_CPU kept={kept}\n"));
+}
+
+pub fn runs_programs(logical: usize) -> bool {
+    logical != 1 || !SECOND_KEPT.load(Ordering::Acquire)
+}
+
 /// Processors besides the desktop's that run no long job (the Linux guest,
 /// its disk, the watchdog) and so have time for programs.
 pub fn free_processors() -> usize {
     (1..MAX_PROCESSORS)
         .filter(|&cpu| {
             online_mask() & (1 << cpu) != 0
+                && runs_programs(cpu)
                 && !matches!(JOBS[cpu].state.load(Ordering::Acquire), 1 | 3)
         })
         .count()
@@ -347,6 +383,22 @@ pub fn wake(logical: usize) -> bool {
     };
     let apic_id = observed.load(Ordering::Acquire);
     apic_id != u32::MAX && arch::apic::send_fixed(apic_id, 51)
+}
+
+/// Which core processor `logical` belongs to: processors of one core give
+/// the same number (CPUID's topology leaf says how many APIC id bits tell
+/// them apart).
+#[cfg(feature = "linux-guest")]
+pub fn core_of(logical: usize) -> u32 {
+    let apic_id = OBSERVED_IDS
+        .get(logical)
+        .map_or(u32::MAX, |observed| observed.load(Ordering::Acquire));
+    let bits = if core::arch::x86_64::__cpuid(0).eax >= 0xb {
+        core::arch::x86_64::__cpuid_count(0xb, 0).eax & 0x1f
+    } else {
+        0
+    };
+    apic_id >> bits
 }
 
 /// The logical number of the processor this runs on.
@@ -445,8 +497,6 @@ pub fn reap_job(logical: usize) -> bool {
     {
         return false;
     }
-    job.function.store(0, Ordering::Release);
-    job.argument.store(0, Ordering::Release);
     true
 }
 
@@ -478,6 +528,54 @@ pub fn handle_work_ipi() {
         return;
     };
     run_job(logical);
+}
+
+/// Runs the job sent to this processor, if one waits. For loops that wait
+/// with interrupts off, where its IPI can't arrive: the Linux guest's disk
+/// stood still for as long as a program waited in the kernel on the
+/// processor that reads it.
+pub fn run_waiting_job(logical: usize) {
+    if logical != 0 && job_state(logical) == 1 {
+        run_job(logical);
+    }
+}
+
+/// A processor that goes round in the kernel with interrupts off, as one
+/// does for a program that waits, still runs the job it is sent.
+#[cfg(feature = "boot-test")]
+pub fn waiting_job_self_test() -> bool {
+    static ROUND: AtomicBool = AtomicBool::new(false);
+    static RAN: AtomicBool = AtomicBool::new(false);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    fn go_round(_: u64) {
+        arch::disable_interrupts();
+        crate::kernel_lock::lock();
+        ROUND.store(true, Ordering::Release);
+        while !STOP.load(Ordering::Acquire) {
+            crate::kernel_lock::relax();
+        }
+        crate::kernel_lock::unlock();
+    }
+    let Some(id) = crate::smpsched::spawn(go_round, 0, 0, 1 << 1) else {
+        return false;
+    };
+    let round = wait_for(|| ROUND.load(Ordering::Acquire), 2_000_000_000);
+    let sent = start_job(1, |_| RAN.store(true, Ordering::Release), 0);
+    let ran = wait_for(|| RAN.load(Ordering::Acquire), 1_000_000_000);
+    STOP.store(true, Ordering::Release);
+    let ended = crate::smpsched::wait(id, 2_000_000_000).is_some();
+    wait_for(|| reap_job(1), 1_000_000_000);
+    round && sent && ran && ended
+}
+
+/// Takes back a job processor `logical` hasn't started; false if it has.
+#[cfg_attr(not(feature = "linux-guest"), allow(dead_code))]
+pub fn cancel_job(logical: usize) -> bool {
+    JOBS.get(logical).is_some_and(|job| {
+        job.state
+            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    })
 }
 
 fn run_job(logical: usize) {

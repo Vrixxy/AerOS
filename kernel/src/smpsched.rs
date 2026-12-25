@@ -5,7 +5,7 @@
 //! completion with interrupts enabled; the user-task scheduler stays on the
 //! bootstrap processor, which owns all per-process Linux state.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::acpi::MAX_PROCESSORS;
 use crate::sync::TicketLock;
@@ -54,6 +54,10 @@ struct Table {
     executed: [u64; MAX_PROCESSORS],
     steals: u64,
 }
+
+/// Jobs in `TABLE` that wait for a processor. Idle processors look here many
+/// times a second, and only take the table's lock when there is one.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
 
 static TABLE: TicketLock<Table> = TicketLock::new(Table {
     jobs: [Job::EMPTY; MAX_JOBS],
@@ -132,6 +136,7 @@ pub fn spawn(function: fn(u64), argument: u64, nice: i8, affinity: u64) -> Optio
             waited: 0,
             ran_on: 0,
         };
+        QUEUED.fetch_add(1, Ordering::AcqRel);
         table.next_id = table.next_id.wrapping_add(1).max(1);
         (id, cpu)
     };
@@ -169,6 +174,11 @@ pub fn wait(id: u32, timeout_ns: u64) -> Option<usize> {
 /// for `cpu`, taking one from a busier CPU's queue when its own is empty.
 /// Returns whether a job ran.
 pub fn run_next(cpu: usize) -> bool {
+    // A job queued right after this look still sends its wake-up, which a
+    // processor about to sleep takes at once.
+    if QUEUED.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let picked = {
         let mut table = TABLE.lock();
         if cpu >= MAX_PROCESSORS || table.paused & (1 << cpu) != 0 {
@@ -178,6 +188,7 @@ pub fn run_next(cpu: usize) -> bool {
         index.map(|index| {
             let job = &mut table.jobs[index];
             job.state = State::Running;
+            QUEUED.fetch_sub(1, Ordering::AcqRel);
             job.cpu = cpu as u8;
             (index, job.function, job.argument)
         })

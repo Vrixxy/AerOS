@@ -206,6 +206,9 @@ pub fn release_address() -> *mut u32 {
 pub fn relax() {
     RELAXES.fetch_add(1, Ordering::Relaxed);
     unlock();
+    // Here and not while waiting in line below, where everybody behind this
+    // processor would wait for the job as well.
+    crate::smp::run_waiting_job(this_cpu());
     for _ in 0..64 {
         core::hint::spin_loop();
     }

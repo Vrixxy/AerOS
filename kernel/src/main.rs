@@ -1,7 +1,8 @@
 #![no_std]
 #![no_main]
 #![deny(unsafe_op_in_unsafe_fn)]
-#![allow(clippy::chunks_exact_to_as_chunks)]
+// Newer clippy versions know the second one.
+#![allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 
 mod ac97;
 mod acp_mic;
@@ -24,6 +25,7 @@ mod aslr;
 mod audio;
 mod audit;
 mod auth;
+mod bands;
 mod battery;
 mod bench;
 mod block;
@@ -44,6 +46,7 @@ mod datafs;
 mod datapart;
 mod deflate;
 mod desktop;
+mod driver_lock;
 mod e1000;
 mod ec;
 mod ed25519;
@@ -59,6 +62,7 @@ mod font;
 mod framebuffer;
 #[cfg(feature = "boot-test")]
 mod fuzz;
+mod guest_dmi;
 mod hda;
 mod heal;
 mod heap;
@@ -88,6 +92,7 @@ mod kmod_pci;
 mod lesc;
 #[cfg(feature = "linux-drivers")]
 mod linux;
+mod linuxspace;
 mod loading;
 mod logo;
 mod measure;
@@ -125,6 +130,7 @@ mod rtl8168;
 mod scheduler;
 mod screenshot;
 mod sdhci;
+mod search_host;
 mod seccomp;
 mod serial;
 mod services;
@@ -178,6 +184,7 @@ mod web;
 mod wifi_known;
 mod wpa;
 mod xhci;
+mod zip;
 
 use core::panic::PanicInfo;
 
@@ -254,10 +261,21 @@ pub static DESKTOP_HEARTBEAT: core::sync::atomic::AtomicU64 = core::sync::atomic
 #[cfg(feature = "screen-log")]
 fn boot_watchdog(bsp_apic_id: u64) {
     use core::sync::atomic::Ordering;
+    // Asleep between looks: a processor that spins for good takes battery,
+    // and speed from the one it shares a core with.
+    let ticking = smp::current_logical().is_some_and(|cpu| {
+        arch::interrupts::TICK_ONLY_CPUS.fetch_or(1 << cpu, Ordering::AcqRel);
+        arch::apic::start_timer(20)
+    });
     let wait = |nanoseconds: u64| {
         let start = time::monotonic_nanoseconds();
         while time::monotonic_nanoseconds().wrapping_sub(start) < nanoseconds {
-            core::hint::spin_loop();
+            if ticking {
+                // SAFETY: waits for this processor's next interrupt; its timer runs.
+                unsafe { core::arch::asm!("sti; hlt", options(nomem, nostack)) };
+            } else {
+                core::hint::spin_loop();
+            }
         }
     };
     let base = uefi::image_base(efi_main as *const () as usize).unwrap_or(0);
@@ -284,7 +302,8 @@ fn boot_watchdog(bsp_apic_id: u64) {
             if desktop_seconds == 60 {
                 save_log(b"DESKTOP LOG");
             }
-            if matches!(desktop_seconds, 20 | 60 | 120 | 240 | 480 | 900) {
+            if matches!(desktop_seconds, 20 | 60 | 120 | 240 | 480 | 900) || svm::linux_app_ended()
+            {
                 svm::linux_save_console();
             }
         }
@@ -599,7 +618,6 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         }
     }
     stackguard::randomize();
-    unsafe { uefi::release_origin(table) };
     *BOOT_PHASE.lock() = 1;
     serial::init();
     serial::format(format_args!("AEROS_BOOT version={VERSION}\n"));
@@ -795,6 +813,14 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     };
     scheduler::set_default_cr3(paging.root_physical);
     arch::paging::set_boot_state(&paging);
+    let (loader_given, loader_kept) =
+        arch::paging::take_loader_memory(&paging, &mut frames, &boot.memory);
+    serial::format(format_args!(
+        "AEROS_LOADER_MEMORY given_mib={} kept_mib={} verified={}\n",
+        loader_given >> 8,
+        loader_kept >> 8,
+        loader_given > 0
+    ));
     arch::paging::enable_write_combining();
     let framebuffer_write_combined = arch::paging::write_combine_framebuffer(
         boot.framebuffer.address as u64,
@@ -937,7 +963,9 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     let heap_pages = (boot.memory.usable_pages() / 8)
         .min(frames.stats().free_pages / 2)
         .clamp(4096, 65536) as usize;
-    let heap_mapping = match arch::paging::map_heap(&paging, &mut frames, heap_pages) {
+    // It starts with a quarter of that and grows when it is full.
+    let first_pages = (heap_pages / 4).max(4096);
+    let heap_mapping = match arch::paging::map_heap(&paging, &mut frames, first_pages, heap_pages) {
         Some(mapping) => mapping,
         None => {
             serial::format(format_args!(
@@ -958,6 +986,14 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             serial::line("AEROS_SLAB_INVARIANT_FAILURE");
             arch::halt_forever();
         }
+    }
+    #[cfg(feature = "boot-test")]
+    {
+        let (kept, freed, counted) = heap::HEAP.growth_test();
+        serial::format(format_args!(
+            "AEROS_HEAP_GROWTH kept={kept} freed={freed} counted={counted} verified={}\n",
+            kept && freed && counted
+        ));
     }
     let heap_stats = heap::HEAP.stats();
     let pci = pci::PciInventory::scan();
@@ -1012,6 +1048,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     let rtl8139_nic = rtl8139::initialize(&pci, &mut frames);
     let rtl8168_nic = rtl8168::initialize(&pci, &mut frames);
     let _ = mt7921::initialize(&pci, &mut frames);
+    // Goes on beside the drivers below, until `btusb::finish`.
     let _ = btusb::initialize(&mut frames);
     stage("bluetooth");
     #[cfg(all(feature = "linux-drivers", feature = "screen-log"))]
@@ -1030,6 +1067,8 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     #[cfg(not(feature = "boot-test"))]
     kmod_files::boot(&mut frames);
     stage("drivers");
+    btusb::finish(&mut frames);
+    stage("bluetooth-done");
     nic::select_primary(network.verified, &rtl8139_nic, &rtl8168_nic);
     stage("iommu-start");
     let iommu_active = enable_iommu();
@@ -1079,6 +1118,24 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         } else if rtl8168_nic.verified && rtl8168_nic.gateway == [10, 0, 2, 2] {
             network = e1000::NetworkReport::from_nic(&rtl8168_nic, "rtl8168");
         }
+    }
+    // Early, so `tools/test.ps1` isn't needed to see them fail.
+    #[cfg(feature = "boot-test")]
+    {
+        let (pixels, shapes, damage, shared) = (
+            arch::pixels::self_test(),
+            aerui::drawing_self_test(),
+            framebuffer::damage::self_test(),
+            bands::self_test(),
+        );
+        serial::format(format_args!(
+            "AEROS_FAST_DRAWING pixels={pixels} shapes={shapes} damage={damage} bands={shared} verified={}\n",
+            pixels && shapes && damage && shared
+        ));
+        serial::format(format_args!(
+            "AEROS_SECRET_CARD verified={}\n",
+            desktop::secret_self_test()
+        ));
     }
     let internet = net::self_test(&network);
     stage("network");
@@ -1148,10 +1205,11 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         tcpnet::reset();
         let tls_kat = tls::selftest::run();
         serial::format(format_args!(
-            "AEROS_TLS_KAT hashes={} key_schedule={} x25519={} aead={} signatures={} rejects_bad={} verified={}\n",
+            "AEROS_TLS_KAT hashes={} key_schedule={} x25519={} mlkem={} aead={} signatures={} rejects_bad={} verified={}\n",
             tls_kat.hashes,
             tls_kat.key_schedule,
             tls_kat.x25519,
+            tls_kat.mlkem,
             tls_kat.aead,
             tls_kat.signatures,
             tls_kat.rejects_bad_signatures,
@@ -1260,6 +1318,10 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             ));
             if !home.verified || !result.verified {
                 serial::line("AEROS_HOME_INVARIANT_FAILURE");
+                arch::halt_forever();
+            }
+            if !datafs::long_runs_self_test("/home") {
+                serial::line("AEROS_LONG_RUNS_INVARIANT_FAILURE");
                 arch::halt_forever();
             }
             let (shared, detached, renamed, consistent) = datafs::open_files_self_test();
@@ -1527,6 +1589,18 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
                 count += 1;
             }
         }
+        // Two processors of one core share its speed: those on a core of
+        // their own first, so the guest gets whole ones while it can.
+        let mut cores = [smp::core_of(0); 16];
+        let mut whole = 0;
+        for index in 0..count {
+            let core = smp::core_of(free[index]);
+            if !cores[..=whole].contains(&core) && whole + 1 < cores.len() {
+                whole += 1;
+                cores[whole] = core;
+                free[whole - 1..=index].rotate_right(1);
+            }
+        }
         // Half of the free cores for Linux, the rest for AerOS's own programs
         // (Aero's engine uses as many as it gets), at least the two the guest
         // has always had.
@@ -1534,7 +1608,10 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         // Two starts in a row where Linux never came up drop it to two
         // vCPUs for a few boots, so a fault there can't keep Linux out.
         svm::linux_set_vcpu_count(svm::linux_start_vcpus(wanted.max(2)));
-        svm::boot_linux(&mut frames);
+        svm::boot_linux(
+            &mut frames,
+            (boot.framebuffer.width, boot.framebuffer.height),
+        );
         let vcpus = svm::linux_vcpu_count();
         if count >= vcpus {
             for (vcpu, cpu) in free[..vcpus].iter().enumerate() {
@@ -1550,6 +1627,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
                 "AEROS_VM_CORE cpu={core} submitted={submitted}\n"
             ));
         }
+        smp::keep_second_free();
     }
     stage("linux-vm");
     process::initialize();
@@ -1964,6 +2042,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
                 region.kind,
                 memory::MemoryKind::Usable
                     | memory::MemoryKind::BootReclaimable
+                    | memory::MemoryKind::Loader
                     | memory::MemoryKind::AcpiNvs
                     | memory::MemoryKind::Reserved
                     | memory::MemoryKind::Unusable
@@ -1983,6 +2062,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
                     region.kind,
                     memory::MemoryKind::Usable
                         | memory::MemoryKind::BootReclaimable
+                        | memory::MemoryKind::Loader
                         | memory::MemoryKind::AcpiNvs
                         | memory::MemoryKind::Reserved
                         | memory::MemoryKind::Unusable
@@ -2554,7 +2634,7 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             "AEROS_MEDIA_VFS mounted={} listed={} data={} write={} verified={}\n",
             media.mounted, media.listed, media.data, media.write, media.verified
         ));
-        if !media.verified {
+        if !media.verified || !datafs::long_runs_self_test("/media/aerostest") {
             serial::line("AEROS_MEDIA_INVARIANT_FAILURE");
             arch::halt_forever();
         }
@@ -3004,6 +3084,18 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             serial::line("AEROS_SMP_SCHED_INVARIANT_FAILURE");
             arch::halt_forever();
         }
+        serial::format(format_args!(
+            "AEROS_JOB_WHILE_WAITING verified={}\n",
+            smp::waiting_job_self_test()
+        ));
+        serial::format(format_args!(
+            "AEROS_SEAM_POINTER verified={}\n",
+            desktop::seam_pointer_self_test()
+        ));
+        serial::format(format_args!(
+            "AEROS_GUEST_INPUT verified={}\n",
+            desktop::guestinput::self_test()
+        ));
     }
     let procfs_verified = procfs::self_test();
     serial::format(format_args!("AEROS_PROCFS verified={}\n", procfs_verified));
@@ -3111,6 +3203,15 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         ));
         if !home_crash.verified {
             serial::line("AEROS_FATFS_CRASH_INVARIANT_FAILURE");
+            arch::halt_forever();
+        }
+        let (deep, lost_kept, freed, parents) = fatfs_crash::mend();
+        let verified = deep && lost_kept && freed && parents;
+        serial::format(format_args!(
+            "AEROS_FATFS_MEND deep={deep} lost_kept={lost_kept} freed={freed} parents={parents} verified={verified}\n"
+        ));
+        if !verified {
+            serial::line("AEROS_FATFS_MEND_INVARIANT_FAILURE");
             arch::halt_forever();
         }
         let aerfs_crash = aerfs_test::crash();
@@ -4400,6 +4501,12 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
         "AEROS_KEY_QUEUE verified={}\n",
         keyboard::queue_self_test()
     ));
+    #[cfg(feature = "boot-test")]
+    serial::format(format_args!(
+        "AEROS_QUICK_CLICKS keys_in_turn={} verified={}\n",
+        keyboard::turns_self_test(),
+        mouse::quick_clicks_self_test()
+    ));
     serial::format(format_args!(
         "AEROS_MOUSE present={} routed={} vector=53 reporting={} absolute={} verified={}\n",
         mouse.present, mouse.routed, mouse.reporting, mouse.absolute, mouse.verified
@@ -4708,6 +4815,11 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             true
         };
         let av_passed = antivirus::passed_self_test();
+        let wallpaper_kept = desktop::wallpaper_self_test();
+        let volume_passed = audio::volume_self_test();
+        let delete_passed = store::delete_self_test();
+        let gpu_guest_passed = svm::gpu_space::self_test();
+        let gpu_stuck_passed = driver_lock::stuck_self_test();
         // `av delete` is supposed to make a quarantined file's bytes actually
         // gone, not just unlink the directory entry while the content sits
         // recoverable in its old disk sectors - checks that directly by
@@ -4779,6 +4891,11 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
             && av_realtime
             && av_home_realtime
             && av_passed
+            && wallpaper_kept
+            && volume_passed
+            && delete_passed
+            && gpu_guest_passed
+            && gpu_stuck_passed
             && av_shred)
         {
             serial::line("AEROS_AV_FAILURE");
@@ -4905,7 +5022,34 @@ extern "efiapi" fn kernel_entry(image: Handle, table: *mut SystemTable) -> Statu
     desktop::install_hardware_cursor(&mut frames);
 
     memory::install_primary(frames);
+    memory::tend_pool(true);
     svm::linux_release_early();
+    let (pool, in_use) = memory::pool_pages();
+    serial::format(format_args!(
+        "AEROS_POOL_AFTER_START pages={pool} in_use={in_use} firmware_left={} verified={}\n",
+        boot.memory.firmware_pages(),
+        memory::pool_self_test()
+    ));
+    #[cfg(feature = "boot-test")]
+    serial::format(format_args!(
+        "AEROS_POOL_GROWTH verified={}\n",
+        memory::pool_growth_test()
+    ));
+    #[cfg(feature = "boot-test")]
+    serial::format(format_args!(
+        "AEROS_HEAP_PIECE verified={}\n",
+        memory::heap_piece_test()
+    ));
+    #[cfg(feature = "boot-test")]
+    serial::format(format_args!(
+        "AEROS_GUEST_DMI verified={}\n",
+        guest_dmi::self_test()
+    ));
+    #[cfg(feature = "boot-test")]
+    serial::format(format_args!(
+        "AEROS_MEMORY_BORDER verified={}\n",
+        memory::border_test()
+    ));
     #[cfg(feature = "boot-test")]
     image::self_test();
     #[cfg(feature = "boot-test")]

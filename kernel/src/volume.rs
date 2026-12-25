@@ -304,6 +304,14 @@ impl Volume {
         }
     }
 
+    /// `Fs::runs`, on FAT volumes only.
+    pub fn runs(&mut self, node: &Node, out: &mut [(u64, u64)]) -> Result<usize, FsError> {
+        match self {
+            Volume::Fat(fs) => fs.runs(node, out),
+            Volume::Aer(_) => Err(FsError::Unsupported),
+        }
+    }
+
     pub fn is_fat(&self) -> bool {
         matches!(self, Volume::Fat(_))
     }
@@ -371,6 +379,7 @@ impl Volume {
                     size_mismatches: found.map_mismatches,
                     orphan_clusters: 0,
                     chains_cut: 0,
+                    wrong_parents: 0,
                 })
             }
         }

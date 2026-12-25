@@ -312,6 +312,10 @@ const MAP_FIXED_NOREPLACE: u64 = 0x100000;
 const MAX_PATH: usize = 256;
 mod aio;
 mod drm;
+#[cfg(all(feature = "linux-drivers", feature = "linux-guest"))]
+pub use drm::{
+    close as guest_drm_close, guest_open as guest_drm_open, guest_owns as guest_drm_owns,
+};
 mod extra;
 mod fdpass;
 mod fifo;
@@ -9472,7 +9476,7 @@ fn memfd_self_test() -> bool {
     };
     let path_of = |handle: u32| {
         vfs::descriptor_path(handle).map(|(buffer, length)| {
-            let mut copy = [0u8; 128];
+            let mut copy = [0u8; vfs::PATH_BYTES];
             copy[..length].copy_from_slice(&buffer[..length]);
             (copy, length)
         })
@@ -10632,7 +10636,7 @@ fn resolve_user_path(
     }
     let relative = !path.starts_with('/');
     // A path relative to a directory descriptor starts at that directory.
-    let mut base = [0u8; 128];
+    let mut base = [0u8; vfs::PATH_BYTES];
     let mut base_length = None;
     if relative && directory as i32 as i64 != AT_FDCWD {
         let process_fd = lookup_file_fd(directory).ok_or_else(|| error(9))?;

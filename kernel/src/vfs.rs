@@ -11,6 +11,8 @@ pub(crate) const HANDLE_RESERVE: usize = 8;
 /// Most open files one unelevated program may hold in each table.
 pub(crate) const HANDLES_PER_PROGRAM: usize = 24;
 pub const MAX_NAME: usize = 255;
+/// The longest path an open file remembers.
+pub const PATH_BYTES: usize = 255;
 const MAX_DEPTH: usize = 16;
 const ROOT_NODE: u16 = 0;
 const READ_BITS: u16 = 0o444;
@@ -825,6 +827,9 @@ pub struct DirectoryEntry {
     pub kind: u8,
     pub name: [u8; MAX_NAME],
     pub name_len: u8,
+    pub size: u64,
+    /// Last modification, Unix seconds (0 when it isn't recorded).
+    pub modified: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -1816,7 +1821,7 @@ impl Vfs {
             };
             let target = core::str::from_utf8(&target_buf[..target_len])
                 .map_err(|_| VfsError::InvalidPath)?;
-            let mut joined = [0u8; 128];
+            let mut joined = [0u8; PATH_BYTES];
             let resolved = if target.starts_with('/') {
                 target
             } else {
@@ -1913,6 +1918,7 @@ impl Vfs {
         };
         self.handle_mut(descriptor)?.cursor = index + 1;
         let node = self.nodes[index];
+        let metadata = self.node_metadata(index as u16);
         Ok(Some(DirectoryEntry {
             inode: self.content(index as u16) as u64 + 1,
             kind: match node.kind {
@@ -1923,6 +1929,8 @@ impl Vfs {
             },
             name: node.name,
             name_len: node.name_len,
+            size: metadata.size,
+            modified: metadata.modified,
         }))
     }
 
@@ -2138,7 +2146,7 @@ impl Vfs {
 
     /// The absolute path of a node, written into `out`; returns its length
     /// (0 when it does not fit).
-    fn node_path(&self, node: u16, out: &mut [u8; 128]) -> usize {
+    fn node_path(&self, node: u16, out: &mut [u8; PATH_BYTES]) -> usize {
         let mut position = out.len();
         let mut current = node;
         while current != ROOT_NODE {
@@ -2161,9 +2169,9 @@ impl Vfs {
         length
     }
 
-    fn handle_path(&mut self, descriptor: u32) -> Option<([u8; 128], usize)> {
+    fn handle_path(&mut self, descriptor: u32) -> Option<([u8; PATH_BYTES], usize)> {
         let node = self.handle_mut(descriptor).ok()?.node;
-        let mut buffer = [0u8; 128];
+        let mut buffer = [0u8; PATH_BYTES];
         let length = self.node_path(node, &mut buffer);
         Some(if node == ROOT_NODE {
             buffer[0] = b'/';
@@ -2174,14 +2182,14 @@ impl Vfs {
     }
 
     /// If the handle was written to, clears that and returns the file's path.
-    fn take_dirty_path(&mut self, descriptor: u32) -> Option<([u8; 128], usize)> {
+    fn take_dirty_path(&mut self, descriptor: u32) -> Option<([u8; PATH_BYTES], usize)> {
         let handle = self.handle_mut(descriptor).ok()?;
         if !handle.dirty {
             return None;
         }
         handle.dirty = false;
         let node = handle.node;
-        let mut buffer = [0u8; 128];
+        let mut buffer = [0u8; PATH_BYTES];
         let length = self.node_path(node, &mut buffer);
         (length > 0).then_some((buffer, length))
     }
@@ -2418,7 +2426,7 @@ pub fn descriptor_metadata(descriptor: u32) -> Result<Metadata, VfsError> {
 }
 
 /// The path an open descriptor was opened with, for `fstatfs`.
-pub fn descriptor_path(descriptor: u32) -> Option<([u8; 128], usize)> {
+pub fn descriptor_path(descriptor: u32) -> Option<([u8; PATH_BYTES], usize)> {
     if crate::overlay::owns(descriptor) {
         return crate::overlay::descriptor_path(descriptor);
     }
@@ -2808,6 +2816,16 @@ pub fn remove(path: &str, directory: bool) -> Result<(), VfsError> {
     FILESYSTEM.lock().remove(path, directory)
 }
 
+/// Whether both paths lie on the same drive, so moving between them is only
+/// a new name.
+pub fn same_volume(first: &str, second: &str) -> bool {
+    let volume = |path: &str| match crate::mounts::resolve(path) {
+        Some(mapped) => home(mapped.as_str()).map(|(mount, _)| mount),
+        None => home(path).map(|(mount, _)| mount),
+    };
+    volume(first) == volume(second)
+}
+
 /// Copies a file between the in-memory tree and a mount, then deletes the
 /// source (a rename that crosses mounts).
 pub(crate) fn move_across(source: &str, destination: &str, replace: bool) -> Result<(), VfsError> {
@@ -3126,16 +3144,10 @@ pub struct HardeningTest {
 /// File contents may not take the kernel heap below a quarter of its size
 /// (at least 4 MiB): a program filling `/tmp` would otherwise leave the
 /// kernel's own allocations failing, which stops the system.
-fn heap_floor() -> usize {
-    (crate::heap::HEAP.stats().total_bytes / 4).max(4 << 20)
-}
-
 fn heap_room_for(size: usize) -> bool {
-    crate::heap::HEAP
-        .stats()
-        .free_bytes
-        .checked_sub(size)
-        .is_some_and(|left| left >= heap_floor())
+    let (most, free) = crate::heap::HEAP.reach();
+    free.checked_sub(size)
+        .is_some_and(|left| left >= (most / 4).max(4 << 20))
 }
 
 /// A `/tmp` file grown until refused leaves the heap floor free, and the
@@ -3159,7 +3171,7 @@ pub fn heap_floor_self_test() -> (usize, bool) {
             break false;
         }
     };
-    let kept = crate::heap::HEAP.stats().free_bytes >= heap_floor();
+    let kept = heap_room_for(0);
     let mut probe = alloc::vec::Vec::<u8>::new();
     let kernel_ok = probe.try_reserve(1 << 20).is_ok();
     drop(probe);
@@ -3374,7 +3386,7 @@ pub fn log_mutable_files() {
     let filesystem = FILESYSTEM.lock();
     for (index, node) in filesystem.nodes[..filesystem.node_count].iter().enumerate() {
         if node.kind == NodeKind::File && node.storage != STATIC_STORAGE {
-            let mut path = [0u8; 128];
+            let mut path = [0u8; PATH_BYTES];
             let length = filesystem.node_path(index as u16, &mut path);
             crate::serial::format(format_args!(
                 "AEROS_TMPFS_FILE {} bytes={}\n",

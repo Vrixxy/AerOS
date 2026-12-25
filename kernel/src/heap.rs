@@ -3,6 +3,10 @@ use core::ptr::NonNull;
 
 use crate::sync::TicketLock;
 
+const PAGE: usize = 4096;
+/// The heap grows by at least this much, in pieces of `GROW_PIECE` pages.
+const GROW_STEP: usize = 16 << 20;
+const GROW_PIECE: u64 = 1024;
 const HEADER_CHECK: usize = 0xa3e0_7c51_96d2_4bf8;
 
 #[repr(C)]
@@ -71,6 +75,20 @@ impl HeapState {
             self.insert_region(start, end - start);
         }
         true
+    }
+
+    /// Adds `size` bytes right after the end of the heap.
+    ///
+    /// # Safety
+    /// They are mapped, writable, wiped and used by nothing else, and the
+    /// caller holds the heap lock.
+    unsafe fn extend(&mut self, size: usize) {
+        let start = self.end;
+        self.end += size;
+        self.total += size;
+        self.free += size;
+        // SAFETY: the new end of the heap, free by the caller's promise.
+        unsafe { self.insert_region(start, size) };
     }
 
     /// # Safety
@@ -316,8 +334,93 @@ impl KernelHeap {
     }
 
     pub fn allocate(&self, layout: Layout) -> Option<NonNull<u8>> {
-        // SAFETY: under the lock, with the invariant on `HeapState`.
-        unsafe { self.state.lock().allocate(layout) }
+        // Another processor can take what one round added.
+        for _ in 0..3 {
+            // SAFETY: under the lock, with the invariant on `HeapState`.
+            let found = unsafe { self.state.lock().allocate(layout) };
+            if found.is_some() || !self.grow(layout) {
+                return found;
+            }
+        }
+        None
+    }
+
+    /// Adds memory for at least `layout` at the end of the heap; false when
+    /// there is none or the heap has all it may have.
+    fn grow(&self, layout: Layout) -> bool {
+        let wanted = layout
+            .size()
+            .saturating_add(layout.align())
+            .saturating_add(GROW_PIECE as usize * PAGE)
+            .max(GROW_STEP);
+        let mut gained = 0usize;
+        while gained < wanted {
+            let mut pages = GROW_PIECE;
+            let piece = loop {
+                match crate::memory::heap_piece(pages) {
+                    Some(address) => break address,
+                    None if pages > 16 => pages /= 4,
+                    None => return gained > 0,
+                }
+            };
+            let bytes = pages as usize * PAGE;
+            let added = crate::acpi_events::without_interrupts(|| {
+                let mut state = self.state.lock();
+                let mapped = crate::arch::paging::extend_heap(state.end, piece, pages);
+                if mapped {
+                    // SAFETY: mapped just now, wiped by `heap_piece`, ours alone.
+                    unsafe { state.extend(bytes) };
+                }
+                mapped
+            });
+            if !added {
+                crate::memory::give_heap_piece_back(piece, pages);
+                return gained > 0;
+            }
+            gained += bytes;
+        }
+        true
+    }
+
+    /// What the heap may have at most, and what of it is free or can still be
+    /// had by growing.
+    pub fn reach(&self) -> (usize, usize) {
+        let now = self.stats();
+        let most = crate::arch::paging::heap_limit().max(now.total_bytes);
+        let more = (most - now.total_bytes).min(crate::memory::heap_supply());
+        (most, now.free_bytes + more)
+    }
+
+    /// Asks for more than the whole heap holds, so it has to grow, and checks
+    /// that every page of it is its own: what was kept, freed and counted.
+    #[cfg(feature = "boot-test")]
+    pub fn growth_test(&self) -> (bool, bool, bool) {
+        const NONE: (bool, bool, bool) = (false, false, false);
+        let before = self.stats();
+        let Ok(layout) = Layout::from_size_align(before.total_bytes + PAGE, PAGE) else {
+            return NONE;
+        };
+        let Some(block) = self.allocate(layout) else {
+            return NONE;
+        };
+        let pages = layout.size() / PAGE;
+        let words = PAGE / 8;
+        // SAFETY: the block just allocated, `pages` whole pages, page-aligned.
+        let all =
+            unsafe { core::slice::from_raw_parts_mut(block.as_ptr().cast::<u64>(), pages * words) };
+        for (index, word) in all.iter_mut().enumerate() {
+            *word = index as u64 ^ 0x5a5a_0000_0000_a5a5;
+        }
+        let kept = all
+            .iter()
+            .enumerate()
+            .all(|(index, word)| *word == index as u64 ^ 0x5a5a_0000_0000_a5a5);
+        let freed = self.deallocate(block);
+        let after = self.stats();
+        let counted = after.total_bytes > before.total_bytes
+            && after.active_allocations == before.active_allocations
+            && after.total_bytes - after.free_bytes == before.total_bytes - before.free_bytes;
+        (kept, freed, counted)
     }
 
     pub fn deallocate(&self, pointer: NonNull<u8>) -> bool {

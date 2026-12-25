@@ -38,11 +38,32 @@ pub fn root_file_extent(name: &[u8; 11]) -> Option<(u64, u64)> {
     }
     let cluster_bytes = volume.sectors_per_cluster as u64 * SECTOR_BYTES;
     let clusters = (entry.bytes as u64).div_ceil(cluster_bytes);
-    let mut cluster = entry.cluster;
-    for _ in 1..clusters {
-        match next_cluster(&volume, cluster)? {
-            Some(next) if next == cluster + 1 => cluster = next,
-            _ => return None,
+    // A file of gigabytes has a million links: whole FAT sectors at a time.
+    let width = match volume.fat_bits {
+        16 => 2,
+        32 => 4,
+        _ => return None,
+    };
+    let mut sector = [0u8; 512];
+    let mut held = u64::MAX;
+    for step in 1..clusters {
+        let link = u64::from(entry.cluster).checked_add(step)?;
+        let offset = (link - 1) * width;
+        let lba = volume.first_fat + offset / SECTOR_BYTES;
+        if lba != held {
+            if !crate::blockdev::read_sector(lba, &mut sector) {
+                return None;
+            }
+            held = lba;
+        }
+        let at = (offset % SECTOR_BYTES) as usize;
+        let next = if width == 2 {
+            u64::from(read_u16(&sector, at))
+        } else {
+            u64::from(read_u32(&sector, at) & 0x0fff_ffff)
+        };
+        if next != link || link >= volume.clusters + 2 {
+            return None;
         }
     }
     Some((cluster_lba(&volume, entry.cluster), entry.bytes as u64))
@@ -779,7 +800,8 @@ pub fn create_root_directory(name: &[u8; 11]) -> bool {
     };
     match volume.fat_bits {
         32 if volume.root_cluster >= 2 => {
-            create_directory_in(&volume, volume.root_cluster, name, volume.root_cluster)
+            // 0 stands for the root, whatever its cluster.
+            create_directory_in(&volume, volume.root_cluster, name, 0)
         }
         16 => create_directory_in_fixed_root(&volume, name),
         _ => false,
@@ -1300,7 +1322,32 @@ fn allocate_cluster(volume: &Volume) -> Option<u32> {
     None
 }
 
+/// Before the first change: FAT32's note of its free space becomes "unknown",
+/// so other systems count instead of trusting an old number.
+fn forget_free_space(volume: &Volume) {
+    static DONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if volume.fat_bits != 32 || DONE.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let mut sector = [0u8; 512];
+    if !crate::blockdev::read_sector(volume.start, &mut sector) {
+        return;
+    }
+    let lba = volume.start + u64::from(read_u16(&sector, 48));
+    if lba > volume.start
+        && lba < volume.first_fat
+        && crate::blockdev::read_sector(lba, &mut sector)
+        && read_u32(&sector, 0) == 0x4161_5252
+        && read_u32(&sector, 484) == 0x6141_7272
+        && read_u32(&sector, 488) != u32::MAX
+    {
+        sector[488..492].fill(0xff);
+        let _ = crate::blockdev::write_boot_sector(lba, &sector);
+    }
+}
+
 fn write_fat_entry(volume: &Volume, cluster: u32, value: u32) -> bool {
+    forget_free_space(volume);
     let entry_bytes: u64 = match volume.fat_bits {
         16 => 2,
         32 => 4,

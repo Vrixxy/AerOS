@@ -693,11 +693,6 @@ pub fn resume() -> bool {
     ok
 }
 
-/// GPU glass timing since the last call (see `virgl::take_stats`).
-pub fn frost_stats() -> [u64; 7] {
-    virgl::take_stats()
-}
-
 /// True once the GPU can blur and grade a rectangle (`frost_pass`).
 pub fn frost_available() -> bool {
     GPU.lock().as_ref().is_some_and(|gpu| gpu.virgl.is_some())

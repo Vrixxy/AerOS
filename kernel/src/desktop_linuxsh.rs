@@ -314,4 +314,29 @@ pub(crate) fn quoting_self_test() -> bool {
     check("/home/user", "'/home/user'")
         && check("/tmp/a'b", r"'/tmp/a'\''b'")
         && check("x';reboot;'", r"'x'\'';reboot;'\'''")
+        && terminal_running("apt install x';reboot").is_some_and(|line| {
+            line.as_str() == "aeros-terminal -ic 'apt install x'\\'';reboot\nexec bash -i'"
+        })
+        && terminal_running(&"a".repeat(100)).is_none()
+}
+
+/// What the Linux agent is sent to open the terminal running `command`
+/// (typed in the store's package-manager box), leaving a shell open after
+/// it. The command is one quoted word for `sh -c`; None if it wouldn't fit
+/// the agent's 128-byte message.
+pub(super) fn terminal_running(command: &str) -> Option<shell::Text<128>> {
+    const PREFIX: &str = "aeros-terminal -ic ";
+    const AFTER: &str = "\nexec bash -i";
+    let quotes = command.bytes().filter(|&byte| byte == b'\'').count();
+    if PREFIX.len() + 2 + command.len() + AFTER.len() + 3 * quotes > 126 {
+        return None;
+    }
+    let mut script: shell::Text<128> = shell::Text::new();
+    if !(script.push_str_checked(command) && script.push_str_checked(AFTER)) {
+        return None;
+    }
+    let mut line: shell::Text<128> = shell::Text::new();
+    line.push_str_checked(PREFIX);
+    single_quoted(script.as_str(), &mut line);
+    Some(line)
 }

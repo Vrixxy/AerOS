@@ -1,3 +1,4 @@
+use crate::aerui::{Point, Rect};
 use crate::framebuffer::{Color, FrameBuffer};
 use crate::sync::TicketLock;
 use crate::truetype::{GlyphBitmap, MAX_EDGE, TrueType};
@@ -6,6 +7,8 @@ const HEADER_SIZE: usize = 32;
 const MAGIC: &[u8; 8] = b"AERFNT01";
 const UI_TTF: &[u8] = include_bytes!("../../assets/fonts/CHDomRound-Regular.ttf");
 const ROBOTO_MONO_TTF: &[u8] = include_bytes!("../../assets/fonts/RobotoMono-Variable.ttf");
+/// Has the letters the UI font lacks (Latin Extended).
+const SPARE_TTF: &[u8] = include_bytes!("../../assets/fonts/PlusJakartaSans-Regular.ttf");
 const UI_ATLAS: &[u8] = include_bytes!("../../assets/fonts/CHDomRound-Regular.aerfont");
 const ROBOTO_MONO_ATLAS: &[u8] = include_bytes!("../../assets/fonts/RobotoMono-Regular.aerfont");
 const CLOCK_ATLAS: &[u8] = include_bytes!("../../assets/fonts/CHDomRound-Medium-Clock.aerfont");
@@ -114,9 +117,14 @@ impl RasterFont {
         self
     }
 
-    /// Looks a non-atlas glyph up (rendering it if needed): bitmap, offsets and advance.
+    /// Looks a non-atlas glyph up (rendering it if needed): bitmap, offsets and
+    /// advance. A letter the font lacks comes from another one; one that none
+    /// has is a box, so that no part of a text goes missing unseen.
     fn truetype_glyph(&self, character: char, height: i32) -> Option<CachedGlyph> {
-        let ttf = self.ttf.as_ref()?;
+        let own = self.ttf?;
+        if character.is_whitespace() || is_invisible(character) {
+            return None;
+        }
         let pixels_per_em = (height * 4 + 2) / 5;
         let font = self.data.as_ptr() as usize;
         let code_point = character as u32;
@@ -128,11 +136,18 @@ impl RasterFont {
         }) {
             return Some(*hit);
         }
-        let glyph = ttf.glyph_index(code_point)?;
         let mut bitmap = GlyphBitmap::empty();
-        if !ttf.rasterize(glyph, pixels_per_em, &mut bitmap) {
-            return None;
-        }
+        let rendered = [None, Some(SPARE_TTF), Some(ROBOTO_MONO_TTF)]
+            .into_iter()
+            .filter_map(|spare| spare.map_or(Some(own), TrueType::parse))
+            .find_map(|ttf| {
+                let glyph = ttf.glyph_index(code_point)?;
+                let advance =
+                    ttf.advance(glyph) as i32 * pixels_per_em / (ttf.units_per_em as i32).max(1);
+                ttf.rasterize(glyph, pixels_per_em, &mut bitmap)
+                    .then_some(advance.max(1))
+            });
+        let advance = rendered.unwrap_or_else(|| draw_missing(&mut bitmap, pixels_per_em));
         let mut entry = CachedGlyph {
             font,
             code_point,
@@ -141,7 +156,7 @@ impl RasterFont {
             height: bitmap.height,
             left: bitmap.left,
             top: bitmap.top,
-            advance: (ttf.advance(glyph) as i32 * pixels_per_em / ttf.units_per_em as i32).max(1),
+            advance,
             coverage: [0; MAX_EDGE * MAX_EDGE],
         };
         if bitmap.width <= MAX_EDGE && bitmap.height <= MAX_EDGE {
@@ -168,8 +183,8 @@ impl RasterFont {
     fn draw_truetype(
         &self,
         frame: &mut FrameBuffer,
-        x: i32,
-        y: i32,
+        clip: Rect,
+        origin: Point,
         character: char,
         height: i32,
         color: Color,
@@ -177,18 +192,17 @@ impl RasterFont {
         let Some(glyph) = self.truetype_glyph(character, height) else {
             return height / 2;
         };
-        let pen_x = x + 2 * height / self.source_height as i32;
-        let baseline = y + self.baseline_row * height / self.source_height as i32;
+        let pen_x = origin.x + 2 * height / self.source_height as i32;
+        let baseline = origin.y + self.baseline_row * height / self.source_height as i32;
         for row in 0..glyph.height {
             for column in 0..glyph.width {
                 let alpha = glyph.coverage[row * MAX_EDGE + column];
-                if alpha != 0 {
-                    frame.blend(
-                        pen_x + glyph.left + column as i32,
-                        baseline - glyph.top + row as i32,
-                        color,
-                        alpha,
-                    );
+                let at = Point::new(
+                    pen_x + glyph.left + column as i32,
+                    baseline - glyph.top + row as i32,
+                );
+                if alpha != 0 && clip.contains(at) {
+                    frame.blend(at.x, at.y, color, alpha);
                 }
             }
         }
@@ -204,9 +218,24 @@ impl RasterFont {
         height: i32,
         color: Color,
     ) {
+        let all = Rect::new(0, 0, frame.width() as i32, frame.height() as i32);
+        self.draw_inside(frame, all, Point::new(x, y), text, height, color);
+    }
+
+    /// `draw`, leaving everything outside `clip` as it is.
+    pub fn draw_inside(
+        &self,
+        frame: &mut FrameBuffer,
+        clip: Rect,
+        origin: Point,
+        text: &str,
+        height: i32,
+        color: Color,
+    ) {
         if height <= 0 {
             return;
         }
+        let Point { x, y } = origin;
         let mut cursor_x = x;
         let mut cursor_y = y;
         let drawn_width = scaled(self.source_width, height, self.source_height).max(1);
@@ -224,7 +253,14 @@ impl RasterFont {
             };
             let Some(index) = index else {
                 cursor_x += if self.ttf.is_some() && (character as u32) > 32 {
-                    self.draw_truetype(frame, cursor_x, cursor_y, character, height, color)
+                    self.draw_truetype(
+                        frame,
+                        clip,
+                        Point::new(cursor_x, cursor_y),
+                        character,
+                        height,
+                        color,
+                    )
                 } else {
                     drawn_width / 2
                 };
@@ -232,13 +268,24 @@ impl RasterFont {
             };
             let glyph_pixels = self.source_width * self.source_height;
             let glyph_start = self.bitmap_offset + index * glyph_pixels;
-            for destination_y in 0..height {
+            let across = (clip.x - cursor_x).max(0)..(clip.right() - cursor_x).min(drawn_width);
+            let down = (clip.y - cursor_y).max(0)..(clip.bottom() - cursor_y).min(height);
+            if across.is_empty() {
+                cursor_x += self.advance(index, height);
+                continue;
+            }
+            for destination_y in down {
                 let source_y =
                     sample_position(destination_y as usize, height as usize, self.source_height);
                 let y0 = source_y >> 16;
                 let y1 = (y0 + 1).min(self.source_height - 1);
                 let fy = (source_y & 0xffff) as u32;
-                for destination_x in 0..drawn_width {
+                // The row's coverage first, then all of it at once.
+                let mut row = [0u32; 256];
+                let ink = u32::from(color.red) << 16
+                    | u32::from(color.green) << 8
+                    | u32::from(color.blue);
+                for destination_x in across.clone() {
                     let source_x = sample_position(
                         destination_x as usize,
                         drawn_width as usize,
@@ -258,7 +305,9 @@ impl RasterFont {
                         fx,
                     );
                     let alpha = interpolate_alpha(top, bottom, fy);
-                    if alpha != 0 {
+                    if let Some(slot) = row.get_mut(destination_x as usize) {
+                        *slot = u32::from(alpha) << 24 | ink;
+                    } else if alpha != 0 {
                         frame.blend(
                             cursor_x + destination_x,
                             cursor_y + destination_y,
@@ -266,6 +315,10 @@ impl RasterFont {
                             alpha,
                         );
                     }
+                }
+                let end = row.len().min(across.end as usize);
+                if let Some(ink) = row.get(across.start as usize..end) {
+                    frame.put_coverage_row(cursor_x + across.start, cursor_y + destination_y, ink);
                 }
             }
             cursor_x += self.advance(index, height);
@@ -321,6 +374,63 @@ impl RasterFont {
         let raw = u16::from_le_bytes([self.data[offset], self.data[offset + 1]]) as usize;
         scaled(raw.max(1), height, self.source_height).max(1)
     }
+}
+
+/// Characters without a shape: joiners, soft hyphens and marks that turn the
+/// text around.
+pub fn is_invisible(character: char) -> bool {
+    matches!(character,
+        '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{fff0}'..='\u{fffb}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// The box for a character no font has; returns its advance.
+fn draw_missing(bitmap: &mut GlyphBitmap, pixels_per_em: i32) -> i32 {
+    let height = (pixels_per_em * 7 / 10).clamp(3, MAX_EDGE as i32) as usize;
+    let width = (height * 2 / 3).max(3);
+    let line = (height / 12).max(1);
+    *bitmap = GlyphBitmap::empty();
+    (bitmap.width, bitmap.height) = (width, height);
+    (bitmap.left, bitmap.top) = (line as i32, height as i32);
+    for (at, pixel) in bitmap.coverage.iter_mut().take(width * height).enumerate() {
+        let (x, y) = (at % width, at / width);
+        let edge = x.min(width - 1 - x).min(y).min(height - 1 - y);
+        *pixel = if edge < line { 200 } else { 0 };
+    }
+    (width + 2 * line) as i32
+}
+
+/// Letters the UI font lacks come from the others, whole and in several sizes,
+/// and what none has shows as a box.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+pub fn missing_letters_self_test() -> bool {
+    let fonts = FontCatalog::load();
+    let Some(ui) = fonts.ui() else {
+        return false;
+    };
+    let ink = |character: char, height: i32| {
+        ui.truetype_glyph(character, height).map_or(0, |glyph| {
+            let inked = glyph.coverage.iter().filter(|value| **value > 60).count();
+            if glyph.advance > 1 { inked } else { 0 }
+        })
+    };
+    let letters = "éŽůňřęłőğşŒ€Ωя"
+        .chars()
+        .all(|letter| [12, 27, 42].iter().all(|height| ink(letter, *height) > 8));
+    let unknown = ['\u{1f600}', '\u{e000}']
+        .iter()
+        .all(|mark| ink(*mark, 27) > 8)
+        && ['\u{a0}', '\u{202e}'].iter().all(|gap| ink(*gap, 27) == 0);
+    let odd = [1, 2, 3, 5, 200].iter().all(|height| {
+        let _ = ink('\u{e000}', *height);
+        ui.text_width("Žlu\u{e000}", *height) > 0
+    });
+    crate::serial::format(format_args!(
+        "AEROS_FONT_LETTERS letters={letters} unknown={unknown} verified={}\n",
+        letters && unknown && odd
+    ));
+    letters && unknown && odd
 }
 
 pub struct FontCatalog {

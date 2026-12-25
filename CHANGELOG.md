@@ -4,6 +4,200 @@ All notable changes to AerOS. Versions are not tagged yet; everything below is u
 
 ## Unreleased
 
+### Browser (December 2026)
+
+- **The browser is a real AerOS window now.** Tabs, the address field, menus, find, history, bookmarks, downloads and settings are drawn by AerOS itself (`search-ui`); WebKit in Linux only supplies the page inside it. Ctrl+T, L, W, F, R, D, H, B and J, copy and paste in the fields, a new tab with the address picked so that typing replaces it, and downloads that open in Files. What the engine in Linux reports is checked like network data (`AEROS_WEB_PAGES`), and menus and settings only show what works.
+- **Browser settings that work and are kept** (`/data/WEBLOOK.DAT`): where the tabs are, cards or edge to edge, the toolbar, tab sizes, eight search engines, autoplay, the zoom every page starts with, where a new tab goes, going back to the tab before when one is closed, last time's tabs at the start, blocking ads, keeping sites from following you, taking click trackers (`gclid`, `fbclid` and the like) out of links, and clearing history, cookies or the cache. Ctrl+, opens them.
+- A film in full screen has the whole screen; leaving it brings the window back as it was.
+- **Right click works on web pages.** GTK took AerOS's pointer for a touchscreen, which has no right button, because of its name in Linux; it is called "AerOS Pointer" now. Other GTK programs treated the mouse as a finger too.
+- Videos in the browser no longer bring out the music island (each YouTube Short counted as a new song); music programs still do.
+- A picture of your own can be the background again. Its copy went to a place that holds 4 KB per file, so every real photo was refused; it is kept on the data drive now, and the old one is only replaced once the new copy has been read back.
+- An app install that was cut off (by turning the laptop off, say) no longer blocks every install after it: the Store finishes or clears the rest by itself, at the next start of Linux or the next install.
+- Trial: Linux programs can use the laptop's graphics chip. Type gpu-test in the AerDeb Terminal: a cube drawn by the chip turns in a window. Apps don't use it by themselves yet.
+- A graphics request of a Linux program that never ends no longer freezes the whole screen: after four seconds AerOS goes on without the chip and notes where it was stuck. Requests also arrive whole now (their first byte was wiped on the way).
+- The graphics driver no longer stands still for ever when one of its clean-up jobs waits for work the chip has not been given yet: jobs of other queues go on meanwhile.
+- Linux apps draw with the graphics chip once `gpu-test` has passed: OpenGL apps, Chrome and apps built on it, and Firefox, which goes back to drawing without it by itself if it ever crashes. `gpu-test off` ends it.
+- Linux programs can pass pictures on the chip to each other without copying them, and videos in Chrome and Firefox are decoded by the chip when `gpu-test` finds that it works.
+- Fixed: the first picture a Linux program passed on was refused, which kept videos off the chip.
+- Linux programs get up to about 4 GB of graphics memory on a 16 GB laptop (it was 2 GB): a quarter of the real memory, so AerOS always keeps room.
+- Pictures reach Linux's screen server faster: the connection holds a whole picture now. `gpu-test` also notes where the time of very large windows goes.
+- AerOS gives about 900 MB back after starting up: programs get memory when they need it instead of 1 GB being set aside, and closing them gives it back. The log says what memory is used for (`AEROS_MEMORY_USE`).
+- AerOS now also uses the memory its boot loader leaves behind (several hundred MB on the laptop), after checking that nothing there is still in use.
+- AerOS's own set-aside memory starts at 64 MB instead of 256 MB and grows only when it is needed; the spare memory kept for programs is 64 MB instead of 128 MB.
+- The memory report in the log names the biggest users, and a refused graphics buffer logs what the program holds.
+- Linux programs can hand on the chip's "drawing is finished" signals, which the test cube needs.
+- Driver timers and queued work can no longer get lost, or go round for ever, when one of them cancels or restarts another.
+- LibreOffice (and other apps that keep something in /var/spool, /var/www, /var/games or /srv) can be installed: those folders were read-only.
+- **Fixed:** a block of memory that lay across the border between AerOS's own memory and what it took over from its loader was never given back, so the memory stayed lost until a restart (`AEROS_MEMORY_BORDER`).
+- **Fixed:** apps that ask Linux for the computer's maker and model (Sober: "Incompatible Kernel Configuration") didn't start. AerOS's Linux now says what it runs on: an AerOS virtual machine, without anything about the real computer (`AEROS_GUEST_DMI`).
+- **Apps from Flathub.** `flatpak install NAME` in the AerDeb Terminal gets the real Flatpak the first time and installs the app; a `.flatpakref` file downloaded in a browser is offered for install like a `.deb`. The apps are in the app grid, open as the user with the graphics chip and sound (from the terminal too), and Delete removes them with the big shared parts nothing needs any more. Only Flathub's own address and key are used, whatever a downloaded file says.
+- Linux apps can be deleted from the app grid again (right-click, Delete): the entry had gone missing for all of them. An install that fails takes everything back out, so no button is left that opens nothing, and its reason is in the log of the next start too.
+- The two terminals have names of their own: AerOS Terminal for AerOS's commands, AerDeb Terminal for Linux.
+- The app grid shows only apps: tools for the terminal (Vim, Htop) are left out, and the Trash is in the dock only (it comes back to the grid when you take it off the dock).
+- Full volume is really full now. The sound chip has a level of its own, and AerOS always left it at the same low step, about 30 dB under full on this laptop's kind of chip; now the chip is asked for its full level. The slider follows the ear, so low volumes stay quiet, and mute silences system sounds too.
+- Spotify's app: the sound server it needs was installed but never started, because Debian forbids apps to start it and nothing else in AerOS did ("Spotify can't play this right now"). Apps may start it now, and if getting it fails, the reason is in the log.
+- **A new browser.** It is built on WebKit, the engine of Safari, kept up to date by Debian, and opens in about half a second. Tabs, private tabs, history, bookmarks, search on the page, downloads into Downloads, page zoom, reading files from Files. The Browser tile, Spotlight's web search and web page files open it; the old built-in one stays for when Linux isn't running.
+- **Ads and trackers are blocked** from the start (EasyList and EasyPrivacy, 111,000 rules); the shield beside the address turns that off for a site.
+- Each page runs shut in on its own, without access to files or to other pages.
+- Films stream the way large film sites send them (H.264, VP9, with Opus or AAC sound), 720p without dropped pictures and without a graphics chip.
+- Sites change pages at once instead of with an animation (View Transitions): the engine ended the page when a site used one.
+- The Linux part gets Debian's security updates: its packages are up to date, Firefox 140 became 153, and `apt upgrade` works for them from now on. Apps that were installed stay when the Linux part itself is replaced (`AEROS_LINUX_PACKAGES`).
+
+### System (December 2026)
+
+- **Clicks and keys reach the Linux app you are using.** Linux could keep Alt, Ctrl or Super held down after a shortcut of AerOS (Alt+Tab, Alt+F4, Super+Space), and then no app took clicks or letters; and with two Linux windows, a click on the one behind and what was typed after it went to the other.
+- **More room for Linux apps.** Files named `LINUX01.IMG`, `LINUX02.IMG`, ... on the data drive are joined to the end of the disk Linux sees, and Linux grows its app area over them at the next start; no app is moved. A file only counts when it was made for this app area and is the next in turn, no program in AerOS can open, change or delete the files, and a missing one is reported and leaves everything as it was (`AEROS_LINUX_SPACE`, `AEROS_LINUX_SPACE_TEST`).
+- **Fixed:** the Linux app area was never checked after a hard power-off, because the tool for it was missing from the Linux part and its error was hidden. It is checked and mended at every start now (`AEROS_LINUX_DATA_CHECK`).
+- **Fixed:** the step that brings Linux's package list and accounts up to date after AerOS's Linux image changed never ran. Accounts the image needs are added now (the message bus could not start without its own), and the package list is only renewed when apt finds nothing missing in it.
+- **Fixed:** looking up a name that only has an IPv6 address asked once and gave up after half a second, so one lost answer was enough for "not found". It asks up to three times now.
+- Capturing a part of the screen: a drag that begins in the same frame as the shortcut counts too.
+- Apps kept in the dock float up under the pointer, react to a click and show their name, as the built-in icons do. Resting on the Store no longer counts as the Trash, and the Trash opens from its own icon.
+- Screenshots of a part of the screen: Super+Shift+S (or "Capture a part of the screen" in Spotlight), then drag over it. Enter takes the whole screen, Esc nothing. A picture that could not be saved now says so (`AEROS_SCREEN_PART`).
+- Enter in Files (or any window) with nothing chosen no longer opens the app launcher: it only opens something in the dock when that is marked (part of the desktop input self-test).
+- Outlines with square corners had no top and bottom line; they have all four now (checked pixel by pixel at every start, corners from square to round).
+- Spotlight converts a measure without being told into what: "5 km" shows miles, "20 c" shows Fahrenheit.
+- Trash: deleting one item forever asks first, as "Empty all" does (one slip beside "Restore" was enough before); typing goes to the item with that name, Home and End to the first and last (`AEROS_TRASH`). Its messages at the bottom are readable now (they were dark on dark).
+- Tools: making Firefox's prepared profile waits until Firefox is done and has quit, instead of a fixed time.
+- AerOS's own encrypted connections (today the `https` command in the Terminal; the Store and the browsers connect through Linux) use a post-quantum key exchange, X25519 together with ML-KEM-768, with every server that knows it: what somebody records today can't be read later with a quantum computer. With other servers it is X25519 as before (`AEROS_TLS_KAT mlkem=true`, checked against OpenSSL).
+- Tools: the PC test of the TLS code (`tools/tls-host`) builds again and tests both key exchanges against a real OpenSSL server.
+- Super+E opened Files without a folder ("This folder is empty") when it was the first thing opened; it shows the home folder now. Super+B opens the new browser like the dock, not the old text one.
+- Timers and alarms in Spotlight: "timer 10", "5 min", "timer 4 min tea", "alarm 7:30". They ring until something is touched, also with "do not disturb", wake a dark screen and are kept over a restart. "timer" lists the running ones, Enter stops one (`AEROS_TIMERS`).
+- Spotlight converts measures: "5 km in miles", "72 f to c", "2.5 kg in lb" (`AEROS_UNITS`).
+- Super+D hides every window, also those of Linux apps, and brings them all back when pressed again. It used to hide only the one in front.
+- **Fixed: after Esc or minimizing, no window had the keyboard.** The next one below gets it now.
+- Terminal: Ctrl+A and Ctrl+E go to the ends of the line, Ctrl+U and Ctrl+K clear up to them, Ctrl+W takes the last word and Ctrl+L clears the screen.
+- Copy, cut and paste on the desktop: in its menus, and with Ctrl+C, Ctrl+X and Ctrl+V. The empty desktop's menu also offers Paste and Undo when there is something to paste or take back (`AEROS_DESKTOP_ICONS pasted`).
+- Fixed: after sleep the clock went back to the computer's own clock, which on a laptop shared with Windows is an hour or more off, until a time server was asked again. The correction is kept now (`AEROS_CLOCK_SLEEP`).
+- Fixed: a "k" typed in Spotlight or on the empty desktop while a Linux app ran made all Linux windows vanish.
+- Naming a new folder: what is typed takes the place of "New folder" now, as with files. The item stays selected after naming it, and it keeps its place on the desktop when it is renamed in Files or a rename is undone.
+- Fixed: the mouse and the keyboard stood still while a Linux app was opening (or anything else on the desktop kept moving), and keys pressed in that time could get lost. Asking the scheduler something left interrupts switched off until the desktop next had nothing to do (`AEROS_INTERRUPTS_KEPT`).
+- **Fixed: Linux windows always stayed behind AerOS windows.** With Files and Chrome open, a click on Chrome gave it neither the front nor the keyboard. All windows are now in one stack: the one that is clicked, opened or chosen comes to the front, and when it closes the next one below gets the keyboard (`AEROS_WINDOWS_MULTI with_linux`).
+- Starting a Linux app leaves the open AerOS window where it is, and minimized Linux windows stay minimized.
+- **Fixed: a letter typed with no window in front opened things by itself.** "P" opened the power menu with Shutdown chosen, so a word and Enter could switch the computer off. Letters no longer do anything alone; the same things are on the Super key (A quick settings, N notifications, T terminal, I settings, B browser) and in the menus.
+- Typing a name in Files or on the desktop goes to the file it begins with; the same letter again goes to the next one (`AEROS_TYPE_TO_FIND`).
+- **Fixed: Ctrl and a letter typed the letter.** An editor in the Terminal now gets the real Ctrl key.
+- **Fixed: the first letters typed after a click could go to the window that was in front before**, when AerOS was busy for a moment. Keys and clicks are now taken in the order they were made (`AEROS_QUICK_CLICKS keys_in_turn`).
+- **Fixed: clicks and taps could get lost.** With a Linux app open, a tap that was shorter than one picture on the screen did nothing, and right clicks could get lost anywhere. Every press is now taken in its turn, however busy the computer is (`AEROS_QUICK_CLICKS`).
+- Copying large files is faster: disks and USB sticks get 64 KB or more in one go instead of 4 KB at a time (`AEROS_LONG_RUNS`).
+- The dock sits lower, near the bottom edge, and windows, menus and desktop items use the room above it.
+- The live wallpaper rests while the laptop runs on battery, and a full battery on mains says "Full".
+- When the part that switches between programs finds something broken, AerOS shows the "ran into a problem" screen with the reason; it used to stop without a word.
+
+### Files (December 2026)
+
+- **Spotlight finds files in every folder.** It only looked at the top of Home, Documents and Downloads. Whole names come first, then names that start with what was typed, and each result says which folder it is in. What a locked folder holds stays out (`AEROS_FILE_SEARCH`).
+- Stopping a copy says "Stopping" while the half-made copy is taken away, and the message afterwards names the work that was stopped.
+- What is just being copied, moved or packed can't be deleted, renamed or moved meanwhile; Files says so instead of breaking the work off halfway.
+- **Undo for files**: Ctrl+Z, or "Undo" in the menu of the empty space, takes back the last move, copy, rename, deletion, new folder or ZIP work, up to 30 steps; Ctrl+Shift+Z or Ctrl+Y does it again. What was made goes to the Trash, so undoing never deletes anything (`AEROS_UNDO`).
+- Notifications break their text at the card's edge and show letters like ž and ü; long ones ran over the edge or were cut.
+- **ZIP files open by themselves**: a double click unpacks one next to it, on any drive and without Linux, and "Compress" in the menu packs the picked items into one. Every file is checked against its checksum, names that lead outside the folder are refused, and nothing is left behind if it fails or is stopped. One with a password opens in the archive app (`AEROS_ZIP`).
+- **When a name is taken, Files asks**: keep both, replace (the old one goes to the Trash once the new one is whole), or skip. It used to number the copy without a word (`AEROS_FILE_NAMES_TAKEN`).
+- **Fixed: repairing a disk could lose files.** Everything more than 8 folders deep counted as unused and was given free. The check now follows folders of any depth, and at the start only damage is repaired, nothing is freed (`AEROS_FATFS_MEND`).
+- Fixed: other systems found a wrong amount of free space on a disk AerOS had written to, and odd '..' entries in folders that were moved to the top.
+- Fixed: writing on a PDF page with a trim box (common in files made for printing) moved and cut the page's content when it was saved. Writing is now added as an ink note on top, and the page itself stays exactly as it was.
+- **Files can be dragged**: onto a folder, a place in the sidebar, the back button (the folder above), the desktop or the Trash. A box pulled over empty space picks everything it touches. Within a drive items move, to another drive they are copied (with Ctrl always); a label beside the pointer says which.
+- File icons show their kind: a coloured tag with PDF, DOCX, MP4 ...
+- File names, new notes and Spotlight take any letter the keyboard types (ž, ü, ñ, €), and searches find big and small letters alike in every language.
+- Letters AerOS's own font lacks (Czech, Polish, Turkish, Greek, Cyrillic ...) come from another font; they used to be left out of names without a trace.
+- **A PDF viewer**: thumbnails beside the page, smooth scrolling and zooming, search, copying text, links, signing by hand. Drag thumbnails to change the order of the pages, or drag chosen pages out to make them their own PDF.
+- **Files open in the right app.** Opening a PDF, document, spreadsheet, film, song, archive or web page from Files, the desktop or Spotlight starts the Linux app for it, and says which app from the App Store opens it if there is none.
+- **Files shows whole folders.** It used to stop at 12 items (Trash at 6, Notes at 7); now lists scroll smoothly with the wheel, Page Up and Page Down, up to 4,000 items. Folders come first and names are in the order people expect ("page 2" before "page 10"); right-click the empty space to sort by newest, largest or kind.
+- Several items can be picked in Files: Ctrl+click adds one, Shift+click picks everything up to it, Ctrl+A picks all. They can be copied, moved, scanned, deleted or put in a new folder together.
+- **Copying, moving to another drive and deleting folders run in the background** with a pill that shows how far they are; a click on it stops them. A move is read back and compared before the original goes, and if anything fails or is stopped, the original stays whole. A name that is taken gets a number instead of an error.
+- Fixed: text ignored the edge of the list it was in, so names that were scrolled half out of view were drawn over the buttons and below the window.
+- USB drives have their own Trash, so deleting from a stick is instant and restoring works.
+- Fixed: a folder with something in it could not be deleted from the Trash, and "Empty all" removed only the first 6 items. It now asks once more before emptying.
+- Fixed: moving a folder to a USB drive was refused, and copying a folder with more than 128 items was too.
+- Fixed: names longer than 48 letters were cut short in Files, so those items could not be opened, renamed or deleted; a long name with an accent in the wrong place could stop AerOS while the Trash was open.
+- Fixed: the virus scan of a saved file was skipped when its path was longer than 128 letters.
+
+### Linux apps (December 2026)
+
+- New Linux windows stay on the screen: one that opens small and then grows (the PDF viewer, many big apps) is put in the middle again instead of hanging off the edge.
+- When a Linux app ends with an error before its window came, AerOS says so instead of showing "Opening ..." for a minute.
+- Linux apps have the right text size and font (Inter, 150% on sharp screens) and follow the dark theme; many used to show small text in a fallback font.
+- **The music island shows what Linux music apps play** (Spotify, Rhythmbox, Audacious ...): title, artist, cover and its colour, and its buttons and the media keys control the app. Browsers and films stay out of it. It moves aside for a maximized window (touch the top edge to see it, and it looks out when the song changes) and for full-screen apps, and while a song plays only its bars are redrawn, not the screen.
+- Linux windows glide: they grow into place when they open, shrink into their dock icon when minimized and come back out of it, and move to and from maximized and full screen instead of jumping.
+- A click on a running Linux app in the dock, the launcher or Spotlight brings its windows to the front instead of starting it again ("Open this app again" in its menu still does).
+- The app switcher shows live pictures of the windows, Linux ones included, instead of an icon on a grey card.
+- Several selected desktop items work as a group: drag them together (also onto a folder or the Trash), Ctrl+click adds one, Ctrl+A selects all, Delete, Enter and F2 work, and right-click offers "New folder with items" and "Delete all".
+- **Linux windows snap.** Drag one to the left or right edge for half the screen, to the top for all of it; Super+Left, Right, Up and Down do the same from the keyboard. Pulling it away gives it its old size back, and the corner buttons step aside for a window that covers them.
+- New Linux windows open in the middle above the dock, one step further down for each, and keep their round corners while you type in them.
+- Fixed: Firefox could stay at "Opening Firefox..." when it was clicked before Linux had finished preparing it; both were writing its profile at the same time.
+- Terminal apps such as htop and vim open in the dark Linux Terminal, with colours that can be read.
+- **The screen dims and goes off when nobody is there** (black, which switches an OLED screen's pixels off): after 10 minutes, 5 on battery, 2 on the sign-in screen, or what you choose in Settings > Power; closing the lid switches it off as well. Films and calls keep it on. The key or click that wakes it does nothing else, and the volume keys work without waking it.
+- The quick settings open and move more smoothly: their icons are no longer worked out from scratch for every picture. The speaker shows all three of its waves.
+- Glass too wide for the processor's strips now goes to the graphics chip instead of the slow way, and LINUX.LOG names any glass the processor had to draw.
+- Linux has a system message bus, which apps built on Chrome looked for every ten seconds.
+- **A Linux terminal for installing things by command**, "Linux Terminal" in Apps. Paste with Ctrl+V or a right click, also what was copied in Firefox; selecting copies. `apt install` and `sudo` work at once: the list of apps is fetched when it is missing or old. `curl`, `wget`, `nano` and `unzip` are there. Commands for other kinds of Linux (`snap`, `pacman`, `dnf`, `flatpak`, `brew` ...) are turned into the same app from Debian or its maker (`tools/aeros-other-manager.py`).
+- **Linux apps draw up to twenty times as many pictures.** Linux treats a screen's memory as a device's and wrote each small piece of a picture to it by itself. Firefox scrolled with 4 to 5 pictures a second in a large window; now it is close to 90. That memory is ordinary RAM shared with AerOS, so AerOS's virtual machine lets the processor cache it (`GUEST_PAT`).
+- Linux no longer paints everything a second time onto a screen nobody sees. It does so only while the whole Linux desktop is open.
+- **The quick way to show a Linux window also works when it reaches the dock.** Every picture used to draw the whole desktop again then. The dock's glass follows once the window rests.
+- Firefox draws as many pictures a second as the screen shows (90 instead of 60 on a 90 Hz screen), which looks even, and its window ends above the dock.
+- **Menus of Linux apps show.** Right-click menus, drop-downs and tooltips were open in Linux but never reached AerOS's screen. A click next to the app closes them.
+- Firefox no longer opens a page called "%u", and two Linux windows side by side aren't stretched past the bottom of the screen.
+- WIFI.LOG says at which try connections were answered and why received packets were dropped.
+- **Apps in the dock.** Right-click an app in the launcher or the dock for its menu (the dark glass of the Files menu): Close App (or Open), Pin to Dock / Unpin from Dock, Open this app again, and in the launcher Hide app. Pinned apps sit before the Trash; up to 12 fit, and all icons shrink to make room, sliding to their new places over a quarter second at the screen's frame rate. The list is kept in /data/DOCK.DAT. Which Linux windows belong to which app comes from AerOS's Linux helper: it remembers the session each app it starts runs in and tags each window with a fingerprint of that app's start command (titles are not used). Linux says so, so it is only a label: it decides the open dot and which Linux windows Close App closes, nothing outside Linux.
+- Linux has pip and pipx (Python apps and tools): "pip install NAME" works as copied from the web (Debian normally refuses it), and commands pipx installs are found. npm did not fit in the built-in part of Linux; "apt install npm" adds it to the app space. Real pacman (Arch packages break Debian) and real snap (needs systemd) are not possible; their stand-ins install the same apps from Debian. Real Flatpak would need more app space than the 2.4 GB there is.
+- New App Store design (from the Figma): a dark window with a sidebar (Trending, Popular, New, Updated, Installed apps) and app cards with a verified mark and a Get / Open / Update button. "Install via Packet Manager" opens a box where an install command (apt, pip, flatpak...) is typed or pasted; Enter runs it in the Linux terminal, which stays open for its questions and output. Updated lists the store apps you have; Update gets their newest version.
+- New boot, restart and shutdown screens (from the Figma): the new feather on black with no tile behind it, a white bar filling in grey while AerOS starts, and "Restarting..." / "Shutting down..." under the feather. The boot screen runs at full brightness and goes back to your brightness when it ends. Pressing M while AerOS starts mutes the start-up sound.
+- Respring in the quick-settings power menu (Shutdown, Restart, Respring, Sleep): AerOS's interface starts afresh in about a second (its apps close, everything is drawn again) without restarting the computer; Linux apps keep running.
+- Spotify (and other apps whose package keeps its app entry in its own folder) now shows in the app grid and can be pinned and opened, also when installed with apt in the terminal. Typed in the Linux terminal, apps built on Chrome (Spotify, Chrome, VS Code...) now open in a window instead of quitting, because they refuse to run as the terminal's root user. Delete in the app grid works for them too.
+- Fixed: with a Linux app focused, Spotlight, menus, the launcher and AerOS windows did not get the keyboard or mouse: keys (Esc too) and clicks went to the Linux app behind them, so a panel could not be closed and looked like a ghost.
+- Linux apps are dark, like AerOS: GTK and libadwaita apps, Qt apps, Chrome-based apps (Spotify, Chrome, VS Code) and Firefox.
+- The dock is slimmer: 46 units tall instead of 58, with smaller icons and clock.
+- Drag on the empty desktop to select several items with a box (Figma: #009DFF at 10% inside, solid edge). Selected items get a blue outline and a blue name.
+- New app switcher design (Figma): a dark glass panel (black 52%, the design's glass), each app's name centred above a large rounded preview; the chosen one has a white ring.
+- **New app icons** in the Liquid Glass style: each app is a full squircle in one flat colour (violet Apps, graphite Terminal, steel Settings, blue Files, teal Browser, yellow Notes, pink Store, orange Linux) with its symbol built in layers: dark glass at the back, solid white in the middle, a sheet of frosted glass in front that blurs and bends what is behind it. They are drawn at 160 pixels (`tools/make-app-icons.py`), so they stay sharp on large screens. Trash keeps its own art.
+- Spotify plays: its player only works through a PulseAudio sound server, which Linux here did not have ("Spotify can't play this right now"). AerOS now notices an app like that and installs PulseAudio once, into the app space, set up for AerOS's sound card. The App Store's Delete for apps such as Spotify (entry kept in their own folder) now really reaches Linux too.
+- The dock's own icons can be unpinned too (right-click > Unpin from Dock, and Pin to Dock from the launcher brings them back); Apps always stays and the dock keeps at least 3 icons. With fewer than nine icons the dock gets narrower by one icon per icon, centred, the clock moving with its right end, and it slides to the new width. Taken-off icons are kept in /data/DOCKOFF.DAT.
+- The launcher's app menu has Delete for apps you installed (asks once more: "Delete it for good" / "Keep it"). Linux's installer deletes the app's package (or an AppImage's folder) and refuses anything that came with AerOS's Linux, which it checks on the read-only root without the install layers.
+- Big Linux apps (a main window that opens at 45% of the screen or more, like GIMP or Firefox) open at 80% of the free space; dialogs keep their own size.
+- Linux windows resize from their whole right and bottom edges (and the corner), not only a small corner grip.
+- Linux apps open at the size their makers chose, scaled for the screen (1.5x on screens 2400 pixels wide or more, at most 85% of the free space). They used to be shrunk, down to 40%, to avoid covering other windows; now they open over them, near the middle. Long app names in the launcher are shortened with "..." instead of running over the names next to them.
+- **Fixed: "command not found" for everyday commands.** The dock's Linux button opened an old, bare terminal; it now opens Linux Terminal. Commands people copy from the web are installed (ping, dig, traceroute, ip, git, htop, vi, zip, file), and any shell now says how to get a missing one ("not installed. Try: apt install NAME").
+- Wi-Fi now accepts the router's offer to send data in bundles (block ack / A-MPDU) and registers each agreement with the Wi-Fi chip the way the Linux driver does; until now AerOS declined it. The measurements below showed downloads arriving with gaps (up to 4 in 10 packets) while single pings came back fine, which points at bundled sending. WIFI.LOG notes each agreement ("block ack tid= window= accepted=").
+- Slow downloads in Linux apps (about 100 KB/s) are being measured. A VM test showed that AerOS hands a received packet to Linux within microseconds, so the time is lost on the Wi-Fi path or inside Linux. WIFI.LOG now also reports how often AerOS checks for Linux's packets and how long Linux waits for the "packet arrived" signal (`guest rx`), the network and in-AerOS time of Linux's pings (`guest ping`), and gaps in the data Linux downloads (`guest tcp down`: a gap is data that never reached the Wi-Fi card).
+- **Fixed: no app could be installed from the Store.** It used Flatpaks, and those bring so much of their own that not even the Calculator fitted in the space Linux has (2.4 GB). Apps now come as Debian packages, which share their parts: the Calculator is a 10 MB download. Chrome, Discord, Spotify, VS Code, Obsidian and Telegram come from their makers' sites. The Store shows how far an install is, and a notification says when an app is ready or why it isn't.
+- **Apps can be installed from a browser.** When a Linux browser has downloaded an app (`.deb` or `.AppImage`), AerOS asks whether to install it; it then shows up in Apps like any other. Opening such a file in Files does the same. Downloads for Windows, Mac or other systems get a message that says what to look for instead. Linux can only suggest: what it says about a file is cut to plain text (`AEROS_LINUX_OFFER_FUZZ`), nothing is installed without a click, and after five refusals in a row it isn't listened to until the next start.
+- The Store has twelve new apps (Chrome, Chromium, VS Code, Geany, Rhythmbox, qBittorrent and six games). Six that only exist as Flatpaks are gone.
+- Installed apps run as an ordinary user instead of as Linux's administrator, and keep their settings across restarts. Chrome and apps built on it refuse to start otherwise. The shared home folder belongs to that user.
+- **Linux apps look modern**: the Inter font instead of DejaVu, the rounded Orchis theme and Papirus icons, also for Qt apps such as VLC (`tools/guest-looks.sh`).
+- Linux can't lose its network address at the start any more. AerOS gave it in several commands, which overtook each other on a slow computer (`tools/aeros-net.sh`).
+
+### Speed (December 2026)
+
+- **Linux has precise timers.** AerOS's virtual machine only gave it a timer that Linux checks at its start, and that check could fail. Every short wait in every Linux app then took at least 4 ms. It now gets the kind that needs no check. If Linux ever fails to come up, the next start uses the old one.
+- **Firefox opens faster and no longer freezes** about 20 seconds after it opened. It got an empty profile at every start and spent a quarter of a minute filling it; now a prepared one is there (`tools/make-firefox-profile.sh`). It also draws 60 frames a second instead of 30, with smooth scrolling.
+- **The loading screen stays until everything is loaded**: Linux, the files of its apps and Aero. After 30 seconds it goes away in any case (`AEROS_LOADED`).
+- The pointer no longer lags in the app launcher. Every step of a growing icon copied the whole screen, or with a window open drew all of it again; now only the icon's own place is redrawn.
+- No program runs on the processor that reads Linux's disk any more, when there are enough others. Reads waited up to a millisecond for it.
+- **Linux's disk could stop answering for good.** One processor reads it, and a program (such as Aero) that waited inside AerOS on that same processor kept it from ever getting the request. Linux then hung without a word, while it started or when an app opened. A waiting processor now does that work, and if it isn't done within a millisecond Linux's own processor does it (`AEROS_JOB_WHILE_WAITING`, `AEROS_VM_BLK rescues`).
+- Linux keeps its cached addresses when it goes back to work after a stop. They could be thrown away at every stop.
+- **Linux apps no longer wait for a timer.** When a file was read, a network packet came in or one Linux processor needed another, Linux only noticed at its next tick, up to a millisecond later. AerOS now signals it at once (`AEROS_VM_PROFILE`).
+- Linux gets processor cores of its own. On processors with two threads per core it had been given two cores for its four processors.
+- Linux starts much faster: its own start no longer prints hundreds of lines through a pretend serial port, and its start image is 2 MB instead of 36 MB (`tools/build-guest-initrd.sh`).
+- **A frame only redraws what changed.** AerOS remembers which parts of the screen were drawn on, puts the wallpaper back only there and sends only those parts to the screen. It used to copy all of it twice, even for a small animation.
+- Filling, blending and copying pixels uses the processor's vector instructions, scaled icons are kept ready, and round corners and soft shadows are worked out in runs. The pictures are the same to the last bit (`AEROS_FAST_DRAWING`).
+- Glass that the graphics chip can't draw is shared between idle processors, about four times as fast (`AEROS_FAST_DRAWING bands`). On computers without a supported Radeon that is all of it.
+- The computer starts faster: Bluetooth loads its software next to the graphics driver instead of before it, the start screen doesn't wait for Linux, checks of big files read the disk in one go, and self-tests of the graphics code run in the test only.
+- The processor that watches for hangs sleeps between its looks. It used to run at full speed all the time.
+- Parts of an app no longer stay on screen around the window that opens after it.
+
+### Dialogs (December 2026)
+
+- The name above a dock icon only shows after the pointer has rested on the icon for a second and a half. It followed the keyboard's highlight, which stayed on after an app was opened from the launcher, so the name sat on top of everything.
+- **Linux has a screen as large as AerOS's.** It always had 2048x1152, and a full-screen or maximized app was stretched, which blurred and distorted its text. Now every pixel is shown as it is. Firefox shows everything half again as large on screens with many small pixels.
+- The pointer is where it looks in full-screen and maximized Linux apps. Linux got its place without the stretching, so it was further right and down there (`AEROS_SEAM_POINTER`).
+- Firefox opens in a window. It remembered being maximized and went full screen by itself; apps that maximize themselves keep their size now, as AerOS has its own button for that.
+- **"Opening Firefox..."** shows while a Linux app is on its way, and says so if it didn't open. Pressing the icon again meanwhile no longer opens another window.
+- A Linux app that takes longer than 20 seconds to open gets the keyboard too.
+- How each Linux app ended is written to GUEST.LOG, so a crash leaves a trace.
+- **Changing the password and setting a duress PIN happen on a card in Settings** instead of in the Terminal (`AEROS_SECRET_CARD`).
+- **A task manager** shows what is open and closes it: Ctrl+Shift+Esc, or "task manager" in the search.
+- The Store's text is light on dark glass and dark on light glass. It was always dark, and hardly readable on a dark wallpaper. Descriptions that are too long end in dots.
+- Settings: long values shrink or end in dots instead of running out of their box, About fits its window, and the daily limit no longer covers the box below it. In Files, a line no longer runs through "This PC".
+
 ### Installer (December 2026)
 
 - **AerOS Setup is a small program that downloads the newest AerOS.** It was one 497 MB file that went out of date with every change. Now it is 0.1 MB, asks GitHub for the newest release, and only uses files on a list signed with AerOS's key (`installer/Release.cs`). It downloads and checks everything before it touches the disk, goes on where a dropped connection stopped, and refuses changed files and versions older than it allows. `tools/build-release.ps1` makes and signs the files of a release.
@@ -22,6 +216,7 @@ All notable changes to AerOS. Versions are not tagged yet; everything below is u
 
 ### Start menu (December 2026)
 
+- Choosing Windows with Enter starts Windows. The menu closed while Enter was still held down, the firmware took the key for its own and opened the menu again; it now waits two seconds first.
 - A start menu for choosing Windows or AerOS when the computer starts (GRUB with an AerOS skin: `assets/bootmenu`, drawn by `tools/make-boot-menu.py`). Keyboard only: the arrow keys choose (`tools/patch-grub-arrows.py` makes Left and Right work too) and Enter starts; Windows starts by itself after 5 seconds.
 - The start menu shows the Silk wallpaper picked in AerOS. AerOS writes its name to `BOOTMENU.CFG` on its partition (`AEROS_START_MENU`); the valley and your own pictures show the black one.
 

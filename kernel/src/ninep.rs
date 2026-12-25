@@ -22,6 +22,7 @@ use crate::sync::TicketLock;
 use crate::vfs::{self, VfsError};
 
 const HOME: &str = "/home";
+const APP_USER: u32 = 1000;
 pub const MAX_MSIZE: u32 = 128 * 1024 + 4096;
 const MAX_FIDS: usize = 4096;
 const MAX_ENTRIES: usize = 16384;
@@ -419,8 +420,9 @@ impl Server {
                 out.u64(0x7ff);
                 out.bytes(&qid);
                 out.u32(mode);
-                out.u32(0);
-                out.u32(0);
+                // The ordinary user Linux apps run as (tools/aeros-run.py).
+                out.u32(APP_USER);
+                out.u32(APP_USER);
                 out.u64(if dir { 2 } else { 1 });
                 out.u64(0);
                 out.u64(metadata.size);

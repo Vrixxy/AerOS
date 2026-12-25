@@ -4,7 +4,7 @@
 //! boot partition; a `BTOFF.TXT` there turns Bluetooth off.
 
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::memory::FrameAllocator;
 use crate::sync::TicketLock;
@@ -462,7 +462,7 @@ fn wmt(op: u8, flag: u8, data: &[u8]) -> Option<[u8; 64]> {
         if now_ms() > end {
             return None;
         }
-        pause_us(500);
+        pause_us(50);
     }
 }
 
@@ -589,7 +589,14 @@ fn upload_firmware(firmware: &[u8]) -> bool {
     true
 }
 
-/// Finds the Bluetooth controller, loads its firmware and starts a scan.
+/// The firmware in memory while `bring_up` sends it: address and size.
+static FIRMWARE_AT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// The processor `bring_up` runs on; 0 is the bootstrap processor, done.
+static WORKER: AtomicU64 = AtomicU64::new(0);
+
+/// Finds the Bluetooth controller and reads its firmware; `bring_up` does the
+/// slow rest on a processor that has nothing to do yet, or here without one.
+/// `finish` waits for it.
 pub fn initialize(frames: &mut FrameAllocator) -> bool {
     if crate::fat::root_file_size(b"BTOFF   TXT").is_some() {
         note!("skipped: BTOFF.TXT is on the boot partition");
@@ -637,14 +644,66 @@ pub fn initialize(frames: &mut FrameAllocator) -> bool {
     let address = memory.address();
     let loaded = crate::fat::load_root_file(FIRMWARE, 0, address, FIRMWARE_PAGES * 4096)
         == Some(size as u64);
-    // SAFETY: the DMA block just allocated, `size` bytes of it filled.
-    let firmware = unsafe { core::slice::from_raw_parts(address as usize as *const u8, size) };
-    let uploaded = loaded && upload_firmware(firmware);
-    frames.release_contiguous(address, FIRMWARE_PAGES);
-    if !uploaded {
-        note!("firmware not loaded (read={})", loaded);
+    if !loaded {
+        frames.release_contiguous(address, FIRMWARE_PAGES);
+        note!("firmware not loaded (read=false)");
         save_log();
         return false;
+    }
+    FIRMWARE_AT[0].store(address, Ordering::Release);
+    FIRMWARE_AT[1].store(size as u64, Ordering::Release);
+    // The last processor is the screen log's watchdog, the second one reads
+    // the Linux guest's disk.
+    let online = crate::smp::online_mask();
+    let last = 63 - u64::from(online.leading_zeros().min(63));
+    let spare = (2..last).rev().find(|cpu| online & (1 << cpu) != 0);
+    if let Some(cpu) = spare {
+        WORKER.store(cpu, Ordering::Release);
+        if crate::smp::start_job(cpu as usize, bring_up, 0) {
+            return true;
+        }
+        WORKER.store(0, Ordering::Release);
+    }
+    bring_up(0);
+    finish(frames);
+    present()
+}
+
+/// Waits for `bring_up` and gives its memory back.
+pub fn finish(frames: &mut FrameAllocator) {
+    const LIMIT_MS: u64 = 20_000;
+    let cpu = WORKER.swap(0, Ordering::AcqRel) as usize;
+    if cpu != 0 {
+        let end = now_ms() + LIMIT_MS;
+        while !crate::smp::reap_job(cpu) {
+            if now_ms() > end {
+                // It still reads the memory, so that stays its own.
+                note!("bring-up did not finish");
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    }
+    let address = FIRMWARE_AT[0].swap(0, Ordering::AcqRel);
+    if address != 0 {
+        frames.release_contiguous(address, FIRMWARE_PAGES);
+        save_log();
+    }
+}
+
+/// Sends the firmware, then sets the controller up and starts a scan.
+fn bring_up(_argument: u64) {
+    let (address, size) = (
+        FIRMWARE_AT[0].load(Ordering::Acquire),
+        FIRMWARE_AT[1].load(Ordering::Acquire),
+    );
+    // SAFETY: the DMA block `initialize` filled with `size` bytes; `finish`
+    // frees it only after this has returned.
+    let firmware =
+        unsafe { core::slice::from_raw_parts(address as usize as *const u8, size as usize) };
+    if !upload_firmware(firmware) {
+        note!("firmware not loaded");
+        return;
     }
     let reset_option = register_write(EP_RESET_OPTION, 0x0001_0001);
     let enabled = wmt(WMT_FUNC_CTRL, 0, &[1]);
@@ -659,8 +718,7 @@ pub fn initialize(frames: &mut FrameAllocator) -> bool {
     let reset = hci(0x0c03, &[], &mut out);
     note!("reset status {:?}", reset);
     if reset != Some(0) {
-        save_log();
-        return false;
+        return;
     }
     if hci(0x1009, &[], &mut out) == Some(0) {
         let mut address = [0u8; 6];
@@ -685,13 +743,11 @@ pub fn initialize(frames: &mut FrameAllocator) -> bool {
             le16(&out, 6)
         );
     }
-    PRESENT.store(true, Ordering::Release);
     load_bonds();
     // Includes extended inquiry results (bit 54) and LE meta events (bit 61).
     let _ = hci(0x0c01, &0x3dbf_f807_ffff_ffffu64.to_le_bytes(), &mut out);
+    PRESENT.store(true, Ordering::Release);
     scan();
-    save_log();
-    true
 }
 
 /// Starts a scan for nearby devices (LE advertising and classic inquiry).

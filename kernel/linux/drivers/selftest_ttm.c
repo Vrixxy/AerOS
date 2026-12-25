@@ -13,6 +13,7 @@
 #include <drm/ttm/ttm_range_manager.h>
 #include <drm/ttm/ttm_tt.h>
 #include <drm/drm_vma_manager.h>
+#include <aeros/ops.h>
 
 #define VRAM_ORDER 10
 #define VRAM_PAGES (1ul << VRAM_ORDER)
@@ -184,4 +185,4 @@ static int __init ttm_selftest(void)
 	return 0;
 }
 
-module_init(ttm_selftest);
+selftest_init(ttm_selftest);

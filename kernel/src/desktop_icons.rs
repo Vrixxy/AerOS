@@ -3,6 +3,8 @@
 //! fine) and remembered in `/data/DESKPOS.DAT`. Double-click opens, the
 //! right-click menu opens, renames or deletes, and a new folder or file
 //! appears where the desktop was right-clicked with its name being edited.
+//! Several items picked with a box, Ctrl-click or Ctrl+A move, go into a
+//! folder and are deleted together.
 
 use super::*;
 use alloc::vec::Vec;
@@ -18,7 +20,7 @@ const FIRST: Point = Point::new(37, 58);
 const STEP_X: i32 = 80;
 const STEP_Y: i32 = 70;
 /// Where an item may sit: below the corner buttons, above the dock.
-const AREA: Rect = Rect::new(0, 30, DESIGN_WIDTH, 312);
+const AREA: Rect = Rect::new(0, 30, DESIGN_WIDTH, DOCK_TOP - 64);
 const POSITIONS_PATH: &str = "/data/DESKPOS.DAT";
 const POSITIONS_MAGIC: &[u8; 3] = b"DP1";
 pub(super) const MAX_POSITIONS: usize = 64;
@@ -42,7 +44,7 @@ pub(super) enum Kind {
 
 #[derive(Clone, Copy)]
 pub(super) struct Item {
-    pub name: shell::Text<64>,
+    pub name: FileName,
     pub kind: Kind,
     /// The top-left of the item's cell, in design units.
     pub at: Point,
@@ -60,18 +62,28 @@ impl Item {
     fn cell(&self) -> Rect {
         Rect::new(self.at.x, self.at.y, CELL_W, CELL_H)
     }
+
+    fn icon(&self) -> Rect {
+        Rect::new(self.at.x + 20, self.at.y, 40, 40)
+    }
 }
 
 #[derive(Clone, Copy)]
 struct Drag {
     index: usize,
-    grab: Point,
     start: Point,
     moved: bool,
 }
 
+/// What the pointer is over while items are dragged.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Folder(usize),
+    Trash,
+}
+
 struct Thumb {
-    name: shell::Text<64>,
+    name: FileName,
     size: u64,
     /// Empty when the picture could not be read; a plain tile is shown.
     rgba: Vec<u8>,
@@ -83,10 +95,21 @@ pub(super) struct Icons {
     pub selected: Option<usize>,
     pub renaming: Option<usize>,
     drag: Option<Drag>,
+    /// Where each item was when the drag began.
+    origins: [Point; MAX_ITEMS],
+    target: Option<Target>,
+    /// The selection box being dragged out on the empty desktop: where it
+    /// started and where the pointer is (design units).
+    marquee: Option<(Point, Point)>,
+    /// Items picked together: in the selection box, or one by one with Ctrl
+    /// (bit per item).
+    marked: u64,
+    /// What was picked before the selection box was started with Ctrl.
+    marked_before: u64,
     last_click: (usize, u64),
     refreshed_ns: u64,
     signature: u64,
-    positions: Vec<(shell::Text<64>, Point)>,
+    positions: Vec<(FileName, Point)>,
     positions_read: bool,
     thumbs: Vec<Thumb>,
 }
@@ -102,6 +125,11 @@ static ICONS: Global = Global(core::cell::UnsafeCell::new(Icons {
     selected: None,
     renaming: None,
     drag: None,
+    origins: [Point::new(0, 0); MAX_ITEMS],
+    target: None,
+    marquee: None,
+    marked: 0,
+    marked_before: 0,
     last_click: (usize::MAX, 0),
     refreshed_ns: 0,
     signature: 0,
@@ -144,9 +172,34 @@ fn clamp_cell(at: Point) -> Point {
     )
 }
 
+/// An item of the desktop got another name, here or in Files: it keeps its
+/// place.
+pub(super) fn renamed(from: &str, to: &str) {
+    fn name(path: &str) -> Option<&str> {
+        let name = path.strip_prefix(folder())?.strip_prefix('/')?;
+        (!name.contains('/')).then_some(name)
+    }
+    let (Some(old), Some(new)) = (name(from), name(to)) else {
+        return;
+    };
+    let icons = get();
+    if !icons.positions_read {
+        icons.read_positions();
+    }
+    let place = icons
+        .positions
+        .iter()
+        .find(|(known, _)| known.as_str() == old);
+    if let Some(at) = place.map(|(_, at)| *at) {
+        icons.place(new, at);
+        icons.refresh();
+        icons.save_positions();
+    }
+}
+
 /// The positions file: magic, a count, then per item its cell's x and y
 /// (little-endian i16) and its name (a length byte and the bytes).
-pub(super) fn encode_positions(entries: &[(shell::Text<64>, Point)], out: &mut Vec<u8>) {
+pub(super) fn encode_positions(entries: &[(FileName, Point)], out: &mut Vec<u8>) {
     out.clear();
     out.extend_from_slice(POSITIONS_MAGIC);
     let count = entries.len().min(MAX_POSITIONS);
@@ -155,15 +208,15 @@ pub(super) fn encode_positions(entries: &[(shell::Text<64>, Point)], out: &mut V
         out.extend_from_slice(&(at.x.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes());
         out.extend_from_slice(&(at.y.clamp(i16::MIN as i32, i16::MAX as i32) as i16).to_le_bytes());
         let bytes = name.as_str().as_bytes();
-        out.push(bytes.len().min(63) as u8);
-        out.extend_from_slice(bytes.get(..63).unwrap_or(bytes));
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(bytes);
     }
 }
 
 /// Reads a positions file (it came from disk): entries with a valid name,
 /// at most `MAX_POSITIONS`, cells inside the desktop; `None` if it is not
 /// one.
-pub(super) fn decode_positions(bytes: &[u8]) -> Option<Vec<(shell::Text<64>, Point)>> {
+pub(super) fn decode_positions(bytes: &[u8]) -> Option<Vec<(FileName, Point)>> {
     if bytes.get(..3)? != POSITIONS_MAGIC {
         return None;
     }
@@ -182,7 +235,7 @@ pub(super) fn decode_positions(bytes: &[u8]) -> Option<Vec<(shell::Text<64>, Poi
         if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
             continue;
         }
-        let mut text: shell::Text<64> = shell::Text::new();
+        let mut text = FileName::new();
         if text.push_str_checked(name) {
             entries.push((text, clamp_cell(Point::new(x as i32, y as i32))));
         }
@@ -197,7 +250,7 @@ impl Icons {
 
     fn read_positions(&mut self) {
         self.positions_read = true;
-        let mut buffer = [0u8; 4 + MAX_POSITIONS * 68];
+        let mut buffer = alloc::vec![0u8; 4 + MAX_POSITIONS * (5 + vfs::MAX_NAME)];
         if let Ok(length) = shell::read_file(POSITIONS_PATH, &mut buffer)
             && let Some(entries) = buffer.get(..length).and_then(decode_positions)
         {
@@ -220,7 +273,7 @@ impl Icons {
     /// Remembers where `name` goes (a new item, or one renamed).
     fn place(&mut self, name: &str, at: Point) {
         self.positions.retain(|(known, _)| known.as_str() != name);
-        let mut text: shell::Text<64> = shell::Text::new();
+        let mut text = FileName::new();
         if text.push_str_checked(name) {
             self.positions.push((text, clamp_cell(at)));
         }
@@ -232,17 +285,16 @@ impl Icons {
         if !self.positions_read {
             self.read_positions();
         }
-        let mut rows = [DirEntryRow::EMPTY; MAX_ITEMS];
-        let (count, _) = list_directory(folder(), &mut rows);
+        let (rows, _) = list_directory(folder(), MAX_ITEMS);
         let mut signature = 0xcbf2_9ce4_8422_2325u64;
         let mut items = [Item::EMPTY; MAX_ITEMS];
         let mut used = 0;
-        for row in rows.iter().take(count) {
+        for row in &rows {
             let name = row.name_str();
             if name.starts_with('.') && !SHOW_HIDDEN.load(Ordering::Relaxed) {
                 continue;
             }
-            let mut text: shell::Text<64> = shell::Text::new();
+            let mut text = FileName::new();
             if !text.push_str_checked(name) || used >= MAX_ITEMS {
                 continue;
             }
@@ -302,6 +354,20 @@ impl Icons {
             };
             let old = self.items;
             self.selected = keep(self.selected, &old[..self.count]);
+            self.marked = (0..self.count)
+                .filter(|&index| self.marked & (1 << index) != 0)
+                .filter_map(|index| keep(Some(index), &old[..self.count]))
+                .fold(0, |bits, index| bits | 1 << index);
+            let same = used == self.count
+                && old[..used]
+                    .iter()
+                    .zip(&items[..used])
+                    .all(|(old, new)| old.name.as_str() == new.name.as_str());
+            if !same {
+                // The numbers a drag holds are the old list's.
+                self.drag = None;
+                self.target = None;
+            }
             self.renaming = keep(self.renaming, &old[..self.count]);
             self.items = items;
             self.count = used;
@@ -324,22 +390,121 @@ impl Icons {
         self.refresh()
     }
 
+    /// Reads the folder again at the next tick.
+    pub(super) fn look_again(&mut self) {
+        self.refreshed_ns = 0;
+    }
+
+    /// The folder something let go at `point` goes into: the one there, or
+    /// the desktop's own.
+    pub(super) fn place_at(&self, point: Point) -> shell::Text<256> {
+        self.hit(point)
+            .and_then(|index| self.items.get(index))
+            .filter(|item| item.kind == Kind::Folder)
+            .map_or_else(
+                || {
+                    let mut desktop = shell::Text::new();
+                    let _ = desktop.push_str_checked(folder());
+                    desktop
+                },
+                |item| path_of(item.name.as_str()),
+            )
+    }
+
     /// The topmost item whose cell holds `point`.
     pub(super) fn hit(&self, point: Point) -> Option<usize> {
         (0..self.count).rev().find(|&index| {
             let item = &self.items[index];
-            let icon = Rect::new(item.at.x + 20, item.at.y, 40, 40);
-            let label = Rect::new(item.at.x, item.at.y + 41, CELL_W, 16);
-            icon.contains(point) || label.contains(point)
+            let label = Rect::new(item.at.x, item.at.y + 40, CELL_W, 17);
+            item.icon().contains(point) || label.contains(point)
         })
     }
 
     pub(super) fn dragging(&self) -> bool {
-        self.drag.is_some()
+        self.drag.is_some() || self.marquee.is_some()
     }
 
-    /// Follows the pointer while an item is held; true when it moved.
+    /// Item `index` is selected, alone or with others.
+    fn is_selected(&self, index: usize) -> bool {
+        self.selected == Some(index) || (index < MAX_ITEMS && self.marked & (1 << index) != 0)
+    }
+
+    /// How many items are selected.
+    pub(super) fn selected_count(&self) -> usize {
+        (0..self.count)
+            .filter(|&index| self.is_selected(index))
+            .count()
+    }
+
+    fn selected_names(&self) -> Vec<FileName> {
+        (0..self.count)
+            .filter(|&index| self.is_selected(index))
+            .map(|index| self.items[index].name)
+            .collect()
+    }
+
+    pub(super) fn select_none(&mut self) {
+        self.selected = None;
+        self.marked = 0;
+    }
+
+    /// Makes item `index` the selection, unless it is part of one already.
+    pub(super) fn select_for_menu(&mut self, index: usize) {
+        if !self.is_selected(index) {
+            self.marked = 0;
+        }
+        self.selected = Some(index);
+    }
+
+    /// Whether dragged items would go in the Trash if let go now.
+    pub(super) fn over_trash(&self) -> bool {
+        self.target == Some(Target::Trash)
+    }
+
+    fn target_at(&self, point: Point) -> Option<Target> {
+        if dock_trash_at(point) {
+            return Some(Target::Trash);
+        }
+        (0..self.count)
+            .rev()
+            .filter(|&index| self.items[index].kind == Kind::Folder && !self.is_selected(index))
+            .find(|&index| self.items[index].icon().contains(point))
+            .map(Target::Folder)
+    }
+
+    /// The selection box, if one is being dragged out.
+    fn marquee_rect(&self) -> Option<Rect> {
+        let (start, end) = self.marquee?;
+        let (left, top) = (start.x.min(end.x), start.y.min(end.y));
+        Some(Rect::new(
+            left,
+            top,
+            (start.x - end.x).abs(),
+            (start.y - end.y).abs(),
+        ))
+    }
+
+    /// Follows the pointer while an item is held or a selection box is
+    /// dragged out; true when something moved.
     pub(super) fn drag_to(&mut self, point: Point) -> bool {
+        if let Some((start, end)) = self.marquee {
+            if end == point {
+                return false;
+            }
+            self.marquee = Some((start, point));
+            let Some(area) = self.marquee_rect() else {
+                return false;
+            };
+            self.marked = (0..self.count)
+                .filter(|&index| {
+                    let item = &self.items[index];
+                    Rect::new(item.at.x + 20, item.at.y, 40, 57)
+                        .intersect(area)
+                        .is_some()
+                })
+                .fold(self.marked_before, |bits, index| bits | 1 << index);
+            return true;
+        }
         let Some(mut drag) = self.drag else {
             return false;
         };
@@ -353,24 +518,121 @@ impl Icons {
         }
         drag.moved = true;
         self.drag = Some(drag);
-        let Some(item) = self.items.get_mut(drag.index) else {
-            return false;
+        let target = self.target_at(point);
+        let mut changed = target != self.target;
+        self.target = target;
+        // The whole group stops at the desktop's edges, keeping its shape.
+        let edges = (0..self.count)
+            .filter(|&index| self.is_selected(index))
+            .map(|index| self.origins[index])
+            .map(|at| Rect::new(at.x, at.y, CELL_W, CELL_H))
+            .reduce(|all, cell| {
+                let (x, y) = (all.x.min(cell.x), all.y.min(cell.y));
+                Rect::new(
+                    x,
+                    y,
+                    all.right().max(cell.right()) - x,
+                    all.bottom().max(cell.bottom()) - y,
+                )
+            });
+        let Some(edges) = edges else {
+            return changed;
         };
-        let at = clamp_cell(Point::new(point.x - drag.grab.x, point.y - drag.grab.y));
-        if at == item.at {
-            return false;
+        let by = Point::new(
+            (point.x - drag.start.x)
+                .min(AREA.right() - edges.right())
+                .max(AREA.x - edges.x),
+            (point.y - drag.start.y)
+                .min(AREA.bottom() - edges.bottom())
+                .max(AREA.y - edges.y),
+        );
+        for index in 0..self.count {
+            let from = self.origins[index];
+            let at = clamp_cell(Point::new(from.x + by.x, from.y + by.y));
+            if self.is_selected(index) && self.items[index].at != at {
+                self.items[index].at = at;
+                changed = true;
+            }
         }
-        item.at = at;
-        true
+        changed
     }
 
-    /// The item was let go: a move is remembered.
-    pub(super) fn drop_drag(&mut self) {
-        if let Some(drag) = self.drag.take()
-            && drag.moved
-        {
-            self.save_positions();
+    /// What was held is let go: a move is remembered, a drop on the Trash
+    /// moves the items there. Returns what was dropped on a folder, and it.
+    pub(super) fn drop_drag(&mut self) -> Option<(Arc<Vec<String>>, shell::Text<256>)> {
+        if self.marquee.take().is_some() && self.marked.count_ones() == 1 {
+            // One item boxed: it is the selection, as if clicked.
+            self.selected = Some(self.marked.trailing_zeros() as usize);
+            self.marked = 0;
         }
+        let target = self.target.take();
+        let drag = self.drag.take()?;
+        if !drag.moved {
+            // A plain click on one of several leaves only that one.
+            self.marked = 0;
+            self.selected = Some(drag.index);
+            return None;
+        }
+        if target.is_some() {
+            for index in 0..self.count {
+                if self.is_selected(index) {
+                    self.items[index].at = self.origins[index];
+                }
+            }
+        }
+        match target {
+            Some(Target::Folder(index)) => {
+                let into = path_of(self.item(index)?.name.as_str());
+                let items = self.selected_names();
+                let items = items
+                    .iter()
+                    .map(|name| String::from(path_of(name.as_str()).as_str()));
+                let items = Arc::new(items.collect());
+                self.select_none();
+                return Some((items, into));
+            }
+            Some(Target::Trash) => self.delete_selected(),
+            None => self.save_positions(),
+        }
+        None
+    }
+
+    /// Moves the selected items into `directory` (a free name is made for
+    /// one that is taken there).
+    fn move_selected(&mut self, directory: &str) {
+        for name in self.selected_names() {
+            let from = path_of(name.as_str());
+            if jobs::uses(from.as_str()) {
+                tell_about(name.as_str(), jobs::IN_USE);
+            } else if let Err(failure) = move_unique(from.as_str(), directory, name.as_str()) {
+                tell_about(name.as_str(), shell::vfs_error(failure));
+            }
+        }
+        self.moved_away();
+    }
+
+    /// Moves the selected items to the Trash.
+    pub(super) fn delete_selected(&mut self) {
+        let _recording = undo::record(undo::Act::Delete);
+        for name in self.selected_names() {
+            let path = path_of(name.as_str());
+            if jobs::uses(path.as_str()) {
+                tell_about(name.as_str(), jobs::IN_USE);
+            } else if let Err(failure) = move_to_trash(path.as_str(), name.as_str()) {
+                tell_about(name.as_str(), shell::vfs_error(failure));
+            }
+        }
+        self.moved_away();
+    }
+
+    fn index_of(&self, name: &str) -> Option<usize> {
+        (0..self.count).find(|&index| self.items[index].name.as_str() == name)
+    }
+
+    fn moved_away(&mut self) {
+        self.select_none();
+        self.refresh();
+        self.save_positions();
     }
 
     fn thumbnail(&mut self, index: usize) -> Option<&[u8]> {
@@ -398,6 +660,13 @@ impl Icons {
 /// Says what went wrong with a desktop item, as a notification.
 fn tell(message: &str) {
     crate::notify::push(0, "Desktop", message);
+}
+
+/// Says what went wrong with the item called `name`.
+fn tell_about(name: &str, message: &str) {
+    let mut text: shell::Text<160> = shell::Text::new();
+    let _ = write!(text, "{name}: {message}");
+    tell(text.as_str());
 }
 
 /// A picture file's thumbnail: `THUMB_W` x `THUMB_H` RGBA, the middle of
@@ -519,36 +788,23 @@ pub(super) fn draw(
     layout: Layout,
     font: RasterFont,
     state: &DesktopState,
-    clip: Option<Rect>,
 ) {
     let icons = get();
-    if icons.count == 0 {
-        return;
-    }
-    let previous = painter.clip();
-    if let Some(region) = clip
-        && !painter.set_clip(region)
-    {
-        return;
-    }
-    for index in 0..icons.count {
+    let carried = icons.drag.is_some_and(|drag| drag.moved);
+    // What is carried passes over everything else.
+    let count = icons.count;
+    let order = [false, true]
+        .into_iter()
+        .flat_map(|on_top| (0..count).map(move |index| (on_top, index)));
+    for (on_top, index) in order {
         let item = icons.items[index];
         let cell = layout.rect(item.cell());
-        if painter.clip().intersect(cell.expand(4)).is_none() {
+        if (carried && icons.is_selected(index)) != on_top
+            || painter.clip().intersect(cell.expand(4)).is_none()
+        {
             continue;
         }
-        if icons.selected == Some(index) {
-            painter.fill_rounded_rect(
-                layout.rect(Rect::new(
-                    item.at.x + 2,
-                    item.at.y - 3,
-                    CELL_W - 4,
-                    CELL_H + 1,
-                )),
-                layout.radii(CornerRadii::all(8)),
-                Rgba::new(255, 255, 255, 46),
-            );
-        }
+        let chosen = icons.is_selected(index) || icons.target == Some(Target::Folder(index));
         let wide = layout.rect(Rect::new(item.at.x + 20, item.at.y + 5, 40, 30));
         let round = |width: i32| CornerRadii::all((width * ROUND_PER_130 / 130).max(1));
         match item.kind {
@@ -587,6 +843,23 @@ pub(super) fn draw(
                     Rgba::opaque(217, 217, 217),
                 );
             }
+        }
+        if chosen {
+            // Selected (Figma): a blue outline round the icon, a blue name.
+            let (shape, radius) = match item.kind {
+                Kind::File => {
+                    let tall = layout.rect(Rect::new(item.at.x + 25, item.at.y, 30, 40));
+                    (tall, (tall.width * ROUND_PER_130 / 97).max(1))
+                }
+                _ => (wide, (wide.width * ROUND_PER_130 / 130).max(1)),
+            };
+            let line = layout.scale.logical(1).max(1);
+            painter.stroke_rounded_rect(
+                shape.expand(line),
+                CornerRadii::all(radius + line),
+                line as u8,
+                SELECT_BLUE,
+            );
         }
         let label_box = Rect::new(item.at.x, item.at.y + 43, CELL_W, 14);
         if icons.renaming == Some(index) {
@@ -635,11 +908,27 @@ pub(super) fn draw(
             label_box,
             label.as_str(),
             10,
-            Color::rgb(255, 255, 255),
+            if chosen {
+                Color::rgb(0x00, 0x9d, 0xff)
+            } else {
+                Color::rgb(255, 255, 255)
+            },
         );
     }
-    painter.set_clip(previous);
+    // The selection box (Figma): #009DFF at 10% inside, a solid edge.
+    if let Some(area) = icons.marquee_rect() {
+        let area = layout.rect(area);
+        painter.fill_rounded_rect(area, CornerRadii::all(0), Rgba::new(0x00, 0x9d, 0xff, 26));
+        painter.stroke_rounded_rect(
+            area,
+            CornerRadii::all(0),
+            layout.scale.logical(1).max(1) as u8,
+            SELECT_BLUE,
+        );
+    }
 }
+
+const SELECT_BLUE: Rgba = Rgba::opaque(0x00, 0x9d, 0xff);
 
 impl DesktopState {
     /// A press on the desktop's own surface: selects, starts a drag, or
@@ -655,10 +944,30 @@ impl DesktopState {
             }
         }
         let icons = get();
+        let adding = CTRL_HELD.load(Ordering::Relaxed);
+        if adding {
+            // The one selected so far joins the ones picked with Ctrl.
+            if let Some(index) = icons.selected.take() {
+                icons.marked |= 1 << index;
+            }
+        }
         let Some(index) = icons.hit(point) else {
-            let had = icons.selected.take().is_some();
-            return had.then_some(DesktopAction::Redraw);
+            // Empty desktop: a selection box starts here.
+            if !adding {
+                icons.select_none();
+            }
+            icons.marked_before = icons.marked;
+            icons.marquee = Some((point, point));
+            return Some(DesktopAction::Redraw);
         };
+        if adding {
+            icons.marked ^= 1 << index;
+            icons.last_click = (usize::MAX, 0);
+            return Some(DesktopAction::Redraw);
+        }
+        if !icons.is_selected(index) {
+            icons.marked = 0;
+        }
         let now = crate::time::monotonic_nanoseconds();
         let again = icons.last_click.0 == index
             && now.saturating_sub(icons.last_click.1) < files_ui::DOUBLE_CLICK_NS;
@@ -666,13 +975,13 @@ impl DesktopState {
         icons.selected = Some(index);
         if again {
             icons.drag = None;
+            icons.marked = 0;
             self.desk_open(index);
             return Some(DesktopAction::Redraw);
         }
-        let at = icons.items[index].at;
+        icons.origins = core::array::from_fn(|index| icons.items[index].at);
         icons.drag = Some(Drag {
             index,
-            grab: Point::new(point.x - at.x, point.y - at.y),
             start: point,
             moved: false,
         });
@@ -690,16 +999,19 @@ impl DesktopState {
             }
             return;
         }
+        if item.kind != Kind::Folder
+            && let Some(said) = self.open_by_kind(path_of(item.name.as_str()).as_str())
+        {
+            tell(said.as_str());
+            return;
+        }
         self.open_files();
         if item.kind == Kind::Folder {
             self.files_open_path(path_of(item.name.as_str()).as_str());
             return;
         }
         self.files_open_path(folder());
-        if let Some(row) = (0..self.files_entry_count)
-            .find(|&i| self.files_entries[i].name_str() == item.name.as_str())
-        {
-            self.files_selected = row;
+        if self.files_select(item.name.as_str()) {
             let _ = self.files_open_selected();
         }
     }
@@ -714,8 +1026,7 @@ impl DesktopState {
         if !self.name_input.push_str_checked(item.name.as_str()) {
             return;
         }
-        self.name_select =
-            item.kind != Kind::Folder || !name_extension(item.name.as_str()).is_empty();
+        self.name_select = true;
         self.name_tail = 0;
         icons.selected = Some(index);
         icons.renaming = Some(index);
@@ -748,10 +1059,14 @@ impl DesktopState {
         }
         let from = path_of(item.name.as_str());
         let to = path_of(new_name);
-        if vfs::rename_noreplace(from.as_str(), to.as_str()).is_ok() {
-            icons.place(new_name, item.at);
-            icons.refresh();
-            icons.save_positions();
+        if jobs::uses(from.as_str()) {
+            tell_about(item.name.as_str(), jobs::IN_USE);
+        } else if vfs::rename_noreplace(from.as_str(), to.as_str()).is_ok() {
+            let _recording = undo::record(undo::Act::Rename);
+            undo::moved(from.as_str(), to.as_str());
+            renamed(from.as_str(), to.as_str());
+            let icons = get();
+            icons.selected = icons.index_of(new_name);
         } else {
             tell("That name is taken or not allowed here.");
         }
@@ -785,7 +1100,7 @@ impl DesktopState {
                 DesktopAction::Redraw
             }
             DesktopKey::Character(ch) => {
-                if ch.is_ascii() && self.type_name_byte(ch as u8, short_names_only(folder())) {
+                if self.type_name_char(ch, short_names_only(folder())) {
                     DesktopAction::Redraw
                 } else {
                     DesktopAction::Idle
@@ -818,6 +1133,8 @@ impl DesktopState {
             };
             match made {
                 Ok(()) => {
+                    let _recording = undo::record(undo::Act::Create);
+                    undo::made(target.as_str());
                     let icons = get();
                     icons.place(name.as_str(), Point::new(at.x - CELL_W / 2, at.y - 20));
                     icons.refresh();
@@ -838,19 +1155,98 @@ impl DesktopState {
         }
     }
 
-    /// Moves an item to the Trash.
-    pub(super) fn desk_delete(&mut self, index: usize) {
+    /// Puts the selected items in a new folder, where the first of them was,
+    /// and starts naming it.
+    pub(super) fn desk_gather(&mut self) {
         let icons = get();
-        let Some(item) = icons.item(index).copied() else {
+        let _recording = undo::record(undo::Act::Create);
+        let names = icons.selected_names();
+        let Some(at) = (0..icons.count)
+            .find(|&index| icons.is_selected(index))
+            .map(|index| icons.items[index].at)
+        else {
             return;
         };
-        let path = path_of(item.name.as_str());
-        if let Err(failure) = move_to_trash(path.as_str(), item.name.as_str()) {
-            tell(shell::vfs_error(failure));
-        }
+        self.desk_create(true, Point::new(at.x + CELL_W / 2, at.y + 20));
+        let icons = get();
+        let Some(folder) = icons.renaming.and_then(|index| icons.item(index)).copied() else {
+            return;
+        };
+        icons.marked = (0..icons.count)
+            .filter(|&index| {
+                let name = icons.items[index].name;
+                names.iter().any(|other| other.as_str() == name.as_str())
+            })
+            .fold(0, |bits, index| bits | 1 << index);
         icons.selected = None;
-        icons.refresh();
-        icons.save_positions();
+        icons.move_selected(path_of(folder.name.as_str()).as_str());
+        if let Some(index) =
+            (0..icons.count).find(|&i| icons.items[i].name.as_str() == folder.name.as_str())
+        {
+            self.desk_begin_rename(index);
+        }
+    }
+
+    /// Remembers the selected items for a paste, here or in Files.
+    pub(super) fn desk_copy(&mut self, cut: bool) {
+        let names = get().selected_names();
+        if names.is_empty() {
+            return;
+        }
+        let paths = names.iter().map(|name| path_of(name.as_str()));
+        self.files_clip = Arc::new(paths.map(|path| String::from(path.as_str())).collect());
+        self.files_clip_cut = cut;
+    }
+
+    /// Puts the remembered items on the desktop.
+    pub(super) fn desk_paste(&mut self) {
+        let sources = self.files_clip.clone();
+        if !sources.is_empty() {
+            self.files_put(&sources, folder(), self.files_clip_cut);
+            get().look_again();
+        }
+    }
+
+    /// Keys for selected desktop items: Enter opens, Delete deletes, F2
+    /// renames, Escape lets go of them.
+    pub(super) fn desk_key(&mut self, key: DesktopKey) -> Option<DesktopAction> {
+        if self.screen != Screen::Desktop
+            || self.app != DesktopApp::None
+            || self.overlay != Overlay::None
+            || self.focus_visible
+        {
+            return None;
+        }
+        let icons = get();
+        if let DesktopKey::Character(ch) = key {
+            let found = self.type_ahead.take(
+                ch,
+                icons.items[..icons.count]
+                    .iter()
+                    .map(|item| item.name.as_str()),
+                icons.selected,
+                crate::time::monotonic_nanoseconds(),
+            )?;
+            icons.select_none();
+            icons.selected = Some(found);
+            return Some(DesktopAction::Redraw);
+        }
+        match (key, icons.selected_count(), icons.selected) {
+            (_, 0, _) => return None,
+            (DesktopKey::Delete, ..) => icons.delete_selected(),
+            (DesktopKey::Escape, ..) => icons.select_none(),
+            (DesktopKey::Activate, 1, Some(index)) => self.desk_open(index),
+            (DesktopKey::Rename, 1, Some(index)) => self.desk_begin_rename(index),
+            _ => return None,
+        }
+        Some(DesktopAction::Redraw)
+    }
+
+    /// Ctrl+A on the desktop.
+    pub(super) fn desk_select_all(&mut self) {
+        let icons = get();
+        icons.selected = None;
+        icons.marked = (0..icons.count).fold(0, |bits, index| bits | 1 << index);
     }
 }
 
@@ -866,7 +1262,7 @@ pub(super) fn self_test(rng: &mut dyn FnMut() -> u64) -> (bool, bool) {
         ("photo.jpg", 400, 200),
         ("notes.txt", -50, 900),
     ] {
-        let mut text: shell::Text<64> = shell::Text::new();
+        let mut text = FileName::new();
         let _ = text.push_str_checked(name);
         entries.push((text, Point::new(x, y)));
     }
@@ -910,8 +1306,7 @@ pub(super) fn self_test(rng: &mut dyn FnMut() -> u64) -> (bool, bool) {
     for _ in 0.."New folder".len() {
         state.desk_rename_key(DesktopKey::Backspace);
     }
-    // Typed as scancodes through the desktop's decoder: s, t and f are app
-    // shortcuts unless renaming switches it to text.
+    // Typed as scancodes through the desktop's decoder.
     let mut decoder = super::KeyDecoder::new();
     for code in [0x1fu8, 0x14, 0x16, 0x21, 0x21, 0x1c] {
         decoder.set_text_mode(state.text_input_active());
@@ -923,7 +1318,8 @@ pub(super) fn self_test(rng: &mut dyn FnMut() -> u64) -> (bool, bool) {
     let renamed = vfs::metadata(path_of("stuff").as_str()).is_ok()
         && vfs::metadata(path_of("New folder").as_str()).is_err();
     let icons = get();
-    let index = (0..icons.count).find(|&i| icons.items[i].name.as_str() == "stuff");
+    let index = icons.index_of("stuff");
+    let renamed = renamed && index.is_some() && icons.selected == index;
     let mut dragged = false;
     if let Some(index) = index {
         let at = icons.items[index].at;
@@ -931,7 +1327,7 @@ pub(super) fn self_test(rng: &mut dyn FnMut() -> u64) -> (bool, bool) {
         state.desk_click(grab);
         let icons = get();
         icons.drag_to(Point::new(grab.x + 100, grab.y + 40));
-        icons.drop_drag();
+        let _ = icons.drop_drag();
         icons.positions.clear();
         icons.read_positions();
         icons.signature = 0;
@@ -941,12 +1337,95 @@ pub(super) fn self_test(rng: &mut dyn FnMut() -> u64) -> (bool, bool) {
                 && icons.items[i].at == clamp_cell(Point::new(at.x + 100, at.y + 40))
         });
     }
-    let _ = vfs::remove(path_of("stuff").as_str(), true);
+    // Under another name and back it stays where it is.
+    let place = |name: &str| get().index_of(name).map(|index| get().items[index].at);
+    let was = place("stuff");
+    if vfs::rename_noreplace(path_of("stuff").as_str(), path_of("other").as_str()).is_ok() {
+        self::renamed(path_of("stuff").as_str(), path_of("other").as_str());
+        dragged &= was.is_some() && place("other") == was;
+        let _ = vfs::rename_noreplace(path_of("other").as_str(), path_of("stuff").as_str());
+        self::renamed(path_of("other").as_str(), path_of("stuff").as_str());
+        dragged &= place("stuff") == was;
+    }
+    let icons = get();
+    icons.select_none();
+    icons.selected = icons.index_of("stuff");
+    state.desk_copy(false);
+    state.desk_paste();
+    let pasted = jobs::play(true)
+        && ["stuff", "stuff (2)"]
+            .iter()
+            .all(|name| vfs::metadata(path_of(name).as_str()).is_ok());
+    for name in ["stuff", "stuff (2)"] {
+        let _ = vfs::remove(path_of(name).as_str(), true);
+    }
+    let (moved, dropped) = group_self_test(&mut state);
     get().refresh();
     get().save_positions();
+    let group = moved && dropped;
     crate::serial::format(format_args!(
-        "AEROS_DESKTOP_ICONS positions_file={file} placed_at_click={placed} renamed={renamed} drag_kept={dragged} verified={}\n",
-        file && placed && renamed && dragged
+        "AEROS_DESKTOP_ICONS positions_file={file} placed_at_click={placed} renamed={renamed} drag_kept={dragged} pasted={pasted} group_moved={moved} group_dropped={dropped} verified={}\n",
+        file && placed && renamed && dragged && pasted && group
     ));
-    (file, placed && renamed && dragged)
+    (file, placed && renamed && dragged && pasted && group)
+}
+
+/// Two items picked with Ctrl keep their distance while dragged, then go
+/// into the folder they are dropped on together: `(moved, dropped)`.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+fn group_self_test(state: &mut DesktopState) -> (bool, bool) {
+    let names = ["pick-a", "pick-b", "pick-in"];
+    let places = [
+        Point::new(100, 100),
+        Point::new(200, 100),
+        Point::new(300, 200),
+    ];
+    let icons = get();
+    for (name, at) in names.into_iter().zip(places) {
+        let _ = vfs::create_directory(path_of(name).as_str(), 0o755);
+        icons.place(name, at);
+    }
+    icons.refresh();
+    let at = |name: &str| {
+        let icons = get();
+        (0..icons.count)
+            .find(|&index| icons.items[index].name.as_str() == name)
+            .map(|index| icons.items[index].at)
+    };
+    let middle = |cell: Point| Point::new(cell.x + CELL_W / 2, cell.y + 20);
+    CTRL_HELD.store(true, Ordering::Relaxed);
+    state.desk_click(middle(places[0]));
+    state.desk_click(middle(places[1]));
+    CTRL_HELD.store(false, Ordering::Relaxed);
+    let picked = get().selected_count() == 2;
+    state.desk_click(middle(places[0]));
+    let start = middle(places[0]);
+    get().drag_to(Point::new(start.x + 50, start.y + 30));
+    let _ = get().drop_drag();
+    let moved = picked
+        && at(names[0]) == Some(Point::new(150, 130))
+        && at(names[1]) == Some(Point::new(250, 130))
+        && at(names[2]) == Some(places[2]);
+    get().last_click = (usize::MAX, 0);
+    state.desk_click(middle(Point::new(150, 130)));
+    get().drag_to(middle(places[2]));
+    let dropped = get().drop_drag();
+    if let Some((items, into)) = dropped {
+        state.files_put(&items, into.as_str(), true);
+    }
+    let inside = |name: &str| {
+        let mut path: shell::Text<256> = shell::Text::new();
+        let _ = shell::normalize_path(path_of(names[2]).as_str(), name, &mut path);
+        path
+    };
+    let dropped = names[..2].iter().all(|name| {
+        vfs::metadata(inside(name).as_str()).is_ok()
+            && vfs::metadata(path_of(name).as_str()).is_err()
+    });
+    for name in &names[..2] {
+        let _ = vfs::remove(inside(name).as_str(), true);
+        let _ = vfs::remove(path_of(name).as_str(), true);
+    }
+    let _ = vfs::remove(path_of(names[2]).as_str(), true);
+    (moved, dropped)
 }

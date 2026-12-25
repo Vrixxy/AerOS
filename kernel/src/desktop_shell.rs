@@ -12,7 +12,12 @@ pub(super) enum PowerAction {
     Restart,
     Shutdown,
     Sleep,
+    /// Restarts only the interface: apps close, the screen is drawn afresh.
+    Respring,
 }
+
+/// How long the respring screen shows.
+const RESPRING_NS: u64 = 1_300_000_000;
 
 pub(super) fn pill_rect(index: usize) -> Rect {
     Rect::new(210, 60 + index as i32 * 116, 331, 86)
@@ -90,11 +95,7 @@ impl DesktopState {
             }
             1 => {
                 self.close_power_menu();
-                self.set_app(DesktopApp::Terminal);
-                let command = b"ps";
-                self.terminal_input = [0; TERMINAL_INPUT_MAX];
-                self.terminal_input[..command.len()].copy_from_slice(command);
-                self.terminal_input_len = command.len();
+                self.open_tasks(now);
             }
             2 => {
                 self.close_power_menu();
@@ -218,6 +219,9 @@ impl DesktopState {
             PowerAction::Restart | PowerAction::Shutdown
                 if now >= self.power_action_at_ns + POWER_ACTION_NS =>
             {
+                Some(self.power_action)
+            }
+            PowerAction::Respring if now >= self.power_action_at_ns + RESPRING_NS => {
                 Some(self.power_action)
             }
             _ => None,
@@ -520,6 +524,16 @@ pub(super) fn draw_power_action(
             elapsed / 1_000_000,
             None,
             "Shutting down...",
+            alpha,
+        ),
+        PowerAction::Respring => flow::draw_boot_screen(
+            painter,
+            layout,
+            font,
+            screen,
+            elapsed / 1_000_000,
+            None,
+            "Respringing...",
             alpha,
         ),
         PowerAction::None => {}

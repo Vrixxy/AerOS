@@ -1422,6 +1422,10 @@ impl<'a> Shell<'a> {
             return Control::None;
         }
         self.executed_commands = self.executed_commands.saturating_add(1);
+        #[cfg(feature = "boot-test")]
+        if SELF_TESTING.load(core::sync::atomic::Ordering::Relaxed) {
+            crate::serial::format(format_args!("AEROS_SHELL_STEP {line}\n"));
+        }
         self.remember(line);
         if let Some((stages, count)) = split_pipeline(line) {
             return self.execute_pipeline(&stages[..count], output);
@@ -1790,7 +1794,7 @@ impl<'a> Shell<'a> {
                     }
                     let _ = write!(message, "{}", arguments.get(index).unwrap_or(""));
                 }
-                crate::notify::push(0, "Terminal", message.as_str());
+                crate::notify::push(0, "AerOS Terminal", message.as_str());
             }
             Handler::Pwd => {
                 let _ = writeln!(output, "{}", self.cwd.as_str());
@@ -4402,7 +4406,7 @@ impl Shell<'_> {
             Ok(report) => {
                 let _ = writeln!(
                     output,
-                    "files={} directories={} broken_chains={} cross_linked={} size_mismatches={} orphan_clusters={} duplicates={}{}",
+                    "files={} directories={} broken_chains={} cross_linked={} size_mismatches={} orphan_clusters={} duplicates={} wrong_parents={}{}",
                     report.files,
                     report.directories,
                     report.broken_chains,
@@ -4410,6 +4414,7 @@ impl Shell<'_> {
                     report.size_mismatches,
                     report.orphan_clusters,
                     report.duplicates,
+                    report.wrong_parents,
                     if repair { " (repaired)" } else { "" }
                 );
                 if report.damaged() && !repair {
@@ -5983,7 +5988,7 @@ pub(crate) fn normalize_path(
             count = count.saturating_sub(1);
             continue;
         }
-        if component.len() > 48 || count == components.len() {
+        if component.len() > vfs::MAX_NAME || count == components.len() {
             return Err("path component limit exceeded");
         }
         components[count] = component;
@@ -6289,6 +6294,18 @@ pub(crate) fn vfs_error(failure: vfs::VfsError) -> &'static str {
 
 #[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
 pub fn self_test(info: SystemInfo<'_>) -> ShellReport {
+    let testing = |on| SELF_TESTING.store(on, core::sync::atomic::Ordering::Relaxed);
+    testing(true);
+    let report = run_self_test(info);
+    testing(false);
+    report
+}
+
+/// The self-test names each command it runs, so that a boot which stands
+/// still shows where.
+static SELF_TESTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn run_self_test(info: SystemInfo<'_>) -> ShellReport {
     let unique = COMMANDS.iter().enumerate().all(|(left, command)| {
         !command.name.is_empty()
             && command.usage.starts_with(command.name)

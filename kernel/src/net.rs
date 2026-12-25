@@ -232,7 +232,12 @@ pub fn self_test(link: &NetworkReport) -> InternetReport {
             }
         }
     }
-    let dns = dns_test();
+    // Without a lease no answer can come, and waiting for it holds the start.
+    let dns = if lease.verified {
+        dns_test()
+    } else {
+        DnsReport::default()
+    };
     InternetReport {
         ipv4_tx,
         ipv4_rx,
@@ -958,6 +963,7 @@ pub fn parse_udp(packet: &[u8]) -> Option<ParsedUdp> {
     })
 }
 
+#[derive(Default)]
 struct DnsReport {
     udp_tx: bool,
     udp_rx: bool,
@@ -1089,8 +1095,13 @@ fn dns_identity() -> (u16, u16) {
 }
 
 /// The first AAAA record for `name`, asked of the DHCP-supplied DNS server
-/// over IPv4.
+/// over IPv4. Asked again when no answer comes: a datagram may get lost.
 pub fn resolve6(name: &str) -> Option<crate::ip::Address> {
+    (0..3).find_map(|_| ask6(name))?
+}
+
+/// One question for `resolve6`. `Some(None)`: the server knows no address.
+fn ask6(name: &str) -> Option<Option<crate::ip::Address>> {
     let config = *CONFIG.lock();
     if !config.ready {
         return None;
@@ -1120,7 +1131,7 @@ pub fn resolve6(name: &str) -> Option<crate::ip::Address> {
         28,
         &mut found,
     );
-    (ok && answers != 0 && found != [0; 16]).then_some(found)
+    ok.then(|| (answers != 0 && found != [0; 16]).then_some(found))
 }
 
 pub fn resolve(name: &str) -> DnsLookup {

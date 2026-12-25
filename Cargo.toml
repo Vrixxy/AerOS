@@ -1,6 +1,6 @@
 [workspace]
 members = ["kernel", "avatar"]
-exclude = ["userspace/init", "userspace/std-smoke", "userspace/fork-probe", "userspace/threads", "userspace/ptrace", "userspace/swap", "userspace/bench", "userspace/parallel", "userspace/sysx", "userspace/apps", "userspace/aero-brain", "tools/aml-host", "compat/agent"]
+exclude = ["userspace/init", "userspace/std-smoke", "userspace/fork-probe", "userspace/threads", "userspace/ptrace", "userspace/swap", "userspace/bench", "userspace/parallel", "userspace/sysx", "userspace/apps", "userspace/aero-brain", "tools/aml-host", "compat/agent", "search-ui"]
 resolver = "3"
 
 [profile.dev]
@@ -14,3 +14,11 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 overflow-checks = true
+
+# Test machines only (tools and VMs): builds in a minute or two, runs slower.
+[profile.quick]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 64
+incremental = true

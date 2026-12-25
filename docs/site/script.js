@@ -1,181 +1,152 @@
-document.documentElement.classList.add("js");
-
-const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-const fine = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
-const BOOT_DELAY = reduce || document.documentElement.classList.contains("no-boot") ? 0 : 1700;
+const root = document.documentElement;
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const fine = matchMedia("(hover: hover) and (pointer: fine)").matches;
 const $ = (q, el = document) => el.querySelector(q);
 const $$ = (q, el = document) => [...el.querySelectorAll(q)];
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const mix = (a, b, t) => a + (b - a) * t;
+/* Progress of `p` between a and b, eased at both ends */
+const part = (p, a, b) => { const t = clamp((p - a) / (b - a)); return .5 - Math.cos(t * Math.PI) / 2; };
+if (reduce) root.classList.add("still");
 
-/* Nav, menu, scroll progress */
-const nav = $(".nav");
-const menu = $(".menu");
-const bar = $(".progress");
-const rail = $(".steps-rail span");
-const steps = $$(".step");
+/* Header and menu */
+const nav = $(".nav"), menu = $(".menu");
+const setMenu = (open) => { nav.classList.toggle("open", open); menu.setAttribute("aria-expanded", String(open)); };
+menu.addEventListener("click", () => setMenu(!nav.classList.contains("open")));
+$$(".nav-links a").forEach((a) => a.addEventListener("click", () => setMenu(false)));
+addEventListener("keydown", (e) => { if (e.key === "Escape") setMenu(false); });
 
-function onScroll() {
-  const y = window.scrollY;
-  nav.classList.toggle("scrolled", y > 8);
-  const max = document.documentElement.scrollHeight - innerHeight;
-  bar.style.transform = `scaleX(${max > 0 ? y / max : 0})`;
+/* Statement: one span per word, lit as it scrolls past */
+const statement = $(".statement-text");
+statement.innerHTML = statement.textContent.split(/\s+/).map((w) => `<span class="sw">${w}</span>`).join(" ");
+const words = $$(".sw", statement);
 
-  if (rail) {
-    const box = rail.parentElement.getBoundingClientRect();
-    const t = Math.min(1, Math.max(0, (innerHeight * 0.75 - box.top) / (innerHeight * 0.6)));
-    rail.style.transform = `scaleX(${t})`;
-    steps.forEach((step, i) => step.classList.toggle("lit", t >= i / steps.length + 0.02 || t === 1));
-  }
-}
-window.addEventListener("scroll", onScroll, { passive: true });
-window.addEventListener("resize", onScroll);
-onScroll();
+/* Scroll scenes */
+const intro = $(".intro"), part2 = $(".say"), slide = $(".slide");
+const canvas = $(".field"), laptop = $(".laptop"), hole = $(".screen-hole"), rings = $(".laptop .rings");
+const introHead = $(".intro-head"), notes = $$(".notes li"), introEnd = $(".intro-end"), percent = $(".percent"), loadword = $(".loadword"), scrollHint = $(".intro .br");
+const sayA = $(".say-a"), sayB = $(".say-b"), tile = $(".say-tile"), tileLeaf = $(".say-tile .leaf"), tileImg = $(".say-tile img"), sayCopy = $(".say-copy");
+const track = $(".track"), sheetNow = $(".sheet-now"), rulerMark = $(".ruler span"), sheets = $$(".sheet");
+const rail = $(".steps-rail span"), steps = $$(".step"), finalBox = $(".final");
+const scene = { time: 0, wipe: 0, ring: .46, fill: 0, shown: 1, open: 0, x: 0, y: 0, width: 0, turn: 0, tiltX: 0, tiltY: 0 };
+const aim = { x: 0, y: 0 }, lean = { x: 0, y: 0 };
+let field = null;
+try { field = window.leafField(canvas); } catch (e) {}
+if (!field) root.classList.add("flat");
+else field.load.then((ok) => { if (!ok) { field = null; root.classList.add("flat"); } else wake(); });
 
-menu.addEventListener("click", () => {
-  const open = nav.classList.toggle("open");
-  menu.setAttribute("aria-expanded", String(open));
-});
-$$(".nav-links a").forEach((a) =>
-  a.addEventListener("click", () => {
-    nav.classList.remove("open");
-    menu.setAttribute("aria-expanded", "false");
-  })
-);
-
-/* Headline: words rise in one after another */
-const title = $(".display");
-if (title && !reduce) {
-  const walk = (node) => {
-    [...node.childNodes].forEach((child) => {
-      if (child.nodeType === 3) {
-        const frag = document.createDocumentFragment();
-        child.textContent.split(/(\s+)/).forEach((part) => {
-          if (!part) return;
-          if (/^\s+$/.test(part)) return frag.append(part);
-          const w = document.createElement("span");
-          w.className = "w";
-          const inner = document.createElement("span");
-          inner.textContent = part;
-          w.append(inner);
-          frag.append(w);
-        });
-        child.replaceWith(frag);
-      }
-    });
-  };
-  walk(title);
-  $$(".w > span", title).forEach((s, i) => (s.style.transitionDelay = `${120 + i * 90}ms`));
-  title.classList.remove("reveal");
-  setTimeout(() => requestAnimationFrame(() => title.classList.add("split-in")), BOOT_DELAY + 30);
+/* The wheel sets a goal and the page glides there, so its steps are never seen. A touchpad already sends fine steps and gets a shorter glide. */
+let goal = null, lead = 0, at = 0, glide = 95, last = 0, step = 16, moving = false;
+const stopGlide = () => (goal = null);
+if (!reduce) addEventListener("wheel", (e) => {
+  if (e.ctrlKey || e.defaultPrevented || !e.cancelable || Math.abs(e.deltaX) > Math.abs(e.deltaY) || nav.classList.contains("open")) return;
+  e.preventDefault();
+  const by = e.deltaY * [1, 34, innerHeight][e.deltaMode];
+  if (goal === null) goal = lead = at = scrollY;
+  glide = Math.abs(by) < 50 ? 35 : 95;
+  goal = clamp(goal + by, 0, root.scrollHeight - innerHeight); wake();
+}, { passive: false });
+["pointerdown", "keydown", "touchstart", "resize"].forEach((n) => addEventListener(n, stopGlide, { passive: true }));
+const follow = (from, to, ms) => from + (to - from) * (1 - Math.exp(-step / ms));
+function glideOn() {
+  if (goal === null) return;
+  if (Math.abs(scrollY - at) > 3) return stopGlide();
+  /* Following twice gives the glide a soft start as well as a soft stop */
+  lead = follow(lead, goal, glide); at = follow(at, lead, glide);
+  if (Math.abs(goal - at) < .3) { scrollTo({ top: goal, behavior: "instant" }); return stopGlide(); }
+  scrollTo({ top: at, behavior: "instant" }); moving = true;
 }
 
-/* The hero laptop rises in on load, the rest as it scrolls into view */
-setTimeout(() => $(".hero-shot").classList.add("in"), reduce ? 0 : BOOT_DELAY + 650);
-
-/* Reveal on scroll */
-const reveals = $$(".reveal");
-if ("IntersectionObserver" in window && !reduce) {
-  const io = new IntersectionObserver(
-    (entries) =>
-      entries.forEach((e) => {
-        if (!e.isIntersecting) return;
-        const sibs = [...e.target.parentElement.children].filter((el) => el.classList.contains("reveal"));
-        e.target.style.transitionDelay = `${Math.min(sibs.indexOf(e.target), 5) * 70}ms`;
-        e.target.classList.add("in");
-        io.unobserve(e.target);
-      }),
-    { threshold: 0.12, rootMargin: "0px 0px -40px 0px" }
-  );
-  reveals.forEach((el) => io.observe(el));
-} else {
-  reveals.forEach((el) => el.classList.add("in"));
+/* A scene trails the scroll slightly, which also softens keys, touch and the scroll bar */
+const trail = new Map();
+function eased(el) {
+  const to = clamp(progress(el)), was = trail.get(el);
+  let p = was === undefined ? to : follow(was, to, 70);
+  if (Math.abs(to - p) < .00004) p = to; else moving = true;
+  trail.set(el, p);
+  return p;
 }
 
-/* Hero: screen tabs that cycle on their own */
-const tabs = $$(".tab");
-const shots = $$(".shot");
-const tabBar = $(".tabs");
-const CYCLE = 5000;
-let current = 0;
-let timer = null;
-tabBar.style.setProperty("--cycle", `${CYCLE}ms`);
+/* How far a pinned section has been scrolled, 0 to 1; beyond that range it is off screen */
+const progress = (el) => { const r = el.getBoundingClientRect(); return -r.top / Math.max(1, r.height - innerHeight); };
+const visible = (el) => { const r = el.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; };
 
-function show(i, user) {
-  current = (i + shots.length) % shots.length;
-  shots.forEach((s, n) => s.classList.toggle("is-active", n === current));
-  tabs.forEach((t, n) => {
-    const on = n === current;
-    t.classList.toggle("is-active", on);
-    t.setAttribute("aria-selected", String(on));
-    const fill = $("i", t);
-    fill.style.animation = "none";
-    void fill.offsetWidth;
-    fill.style.animation = "";
-  });
-  clearTimeout(timer);
-  if (!reduce) timer = setTimeout(() => show(current + 1), user ? CYCLE * 1.6 : CYCLE);
-}
-tabs.forEach((t, n) => t.addEventListener("click", () => show(n, true)));
-show(0);
+function drawIntro(now) {
+  const p = reduce ? 0 : eased(intro), W = innerWidth, H = intro.firstElementChild.clientHeight, phone = W <= 700;
+  const load = clamp(p / .30), leave = part(p, .30, .56), shrink = part(p, .44, .74), show = part(p, .70, .86), blobs = part(p, .76, .95);
+  percent.textContent = `${String(Math.round(load * 100)).padStart(3, "0")}%`;
+  loadword.textContent = load < 1 ? "Starting system" : "System ready"; scrollHint.style.opacity = 1 - part(p, .02, .1);
 
-/* Hero: the laptop leans toward the pointer */
-const device = $("[data-tilt]");
-if (device && fine && !reduce) {
-  const stage = $(".hero");
-  stage.addEventListener("pointermove", (e) => {
-    const r = device.getBoundingClientRect();
-    const x = (e.clientX - (r.left + r.width / 2)) / r.width;
-    const y = (e.clientY - (r.top + r.height / 2)) / r.height;
-    device.style.transform = `rotateY(${x * 7}deg) rotateX(${-y * 5}deg)`;
-  });
-  stage.addEventListener("pointerleave", () => (device.style.transform = ""));
+  introHead.style.transform = `translateX(${-leave * 110}vw)`; introHead.style.visibility = leave >= 1 ? "hidden" : "";
+  notes.forEach((n, i) => { const t = part(p, .04 + i * .04, .24 + i * .04); n.style.opacity = 1 - part(p, .28, .42); n.style.transform = `translateY(${(1 - t) * (phone ? 0 : -26)}px)`; });
+
+  const zoom = 7 ** (1 - part(p, .42, .76));
+  laptop.style.visibility = p > .42 ? "visible" : "hidden"; laptop.style.setProperty("--zoom", zoom.toFixed(4)); rings.style.opacity = 1 - blobs;
+  hole.setAttribute("r", (show * 640).toFixed(1));
+  introEnd.style.opacity = part(p, .84, .95); introEnd.style.transform = `translateY(${(1 - part(p, .82, .97)) * 60}px)`;
+
+  if (!field) return;
+  const box = laptop.getBoundingClientRect(), stage = intro.firstElementChild.getBoundingClientRect(), unit = Math.min(W, H);
+  const big = Math.min(W * (phone ? .92 : .47), H * .80), centre = [W * .5, H * (phone ? .52 : .61)], screen = [box.left + box.width * .5, box.top - stage.top + box.height * .431];
+  scene.time = reduce ? 3 : now / 1000; scene.wipe = part(p, .02, .34); scene.open = blobs;
+  scene.ring = blobs > 0 ? mix(.05, phone ? .60 : .42, blobs) : mix(.44, .33, load); scene.fill = blobs > 0 ? 1 : 0; scene.shown = blobs > 0 ? 1 : 1 - part(p, .26, .44);
+  scene.width = mix(big, unit * .16, shrink); scene.x = mix(centre[0], screen[0], shrink); scene.y = mix(centre[1], screen[1], shrink);
+  scene.turn = mix(-.32, .0, shrink) + Math.sin(scene.time * .5) * .02; scene.tiltX = lean.x * .45 + Math.sin(p * 9) * .22; scene.tiltY = lean.y * .35 + Math.cos(p * 7) * .12;
+  if (show >= 1) scene.width = 1;
+  field.draw(scene);
 }
 
-/* Cards tilt slightly under the pointer */
-if (fine && !reduce) {
-  $$(".card, .device-card").forEach((card) => {
-    card.addEventListener("pointermove", (e) => {
-      const r = card.getBoundingClientRect();
-      const x = (e.clientX - r.left) / r.width - 0.5;
-      const y = (e.clientY - r.top) / r.height - 0.5;
-      card.style.transition = "transform .15s ease-out";
-      card.style.transform = `perspective(900px) rotateY(${x * 4}deg) rotateX(${-y * 4}deg) translateY(-3px)`;
-    });
-    card.addEventListener("pointerleave", () => {
-      card.style.transition = "transform .6s cubic-bezier(.2,.7,.1,1)";
-      card.style.transform = "";
-    });
-  });
-
-  /* Buttons lean toward the cursor */
-  $$(".btn-dark, .btn-lg, .verdict-cta").forEach((btn) => {
-    btn.addEventListener("pointermove", (e) => {
-      const r = btn.getBoundingClientRect();
-      const x = e.clientX - (r.left + r.width / 2);
-      const y = e.clientY - (r.top + r.height / 2);
-      btn.style.transform = `translate(${x * 0.18}px, ${y * 0.3}px)`;
-    });
-    btn.addEventListener("pointerleave", () => (btn.style.transform = ""));
-  });
+function drawSay() {
+  const p = eased(part2), W = innerWidth, H = part2.firstElementChild.clientHeight, phone = W <= 700;
+  const grow = part(p, .02, .52), move = part(p, .46, .86), line = sayA.offsetHeight;
+  const small = mix(phone ? 60 : 84, Math.min(W * .42, H * .42), grow), endW = phone ? W - 32 : Math.min(W * .50, (H - 130) * 1.6);
+  const w = mix(small, endW, move), h = mix(small, endW / 1.6, move), open = part(p, .0, .16), gap = open * (14 + h * .5);
+  sayA.style.transform = `translateY(${-line - gap}px)`; sayB.style.transform = `translateY(${gap}px)`;
+  sayA.style.opacity = sayB.style.opacity = 1 - part(p, .32, .54);
+  const x = mix(0, phone ? 0 : W * .5 - endW / 2 - W * .045, move), y = mix(0, phone ? -H * .2 : 0, move);
+  tile.style.width = `${w}px`; tile.style.height = `${h}px`; tile.style.opacity = part(p, .08, .17);
+  tile.style.transform = `translate(calc(-50% + ${x}px), calc(-50% + ${y}px))`;
+  tileLeaf.style.transform = `rotate(${mix(-40, 8, grow)}deg)`; tileImg.style.opacity = part(p, .54, .78);
+  const copy = part(p, .68, .92); sayCopy.style.opacity = copy; sayCopy.style.visibility = copy > .01 ? "visible" : "hidden"; if (!phone) sayCopy.style.transform = `translate(${(1 - copy) * -40}px, -50%)`; else sayCopy.style.transform = `translateY(${(1 - copy) * 30}px)`;
 }
 
-/* Numbers count up when they come into view */
-const counters = $$("[data-count]");
-const countIO = new IntersectionObserver((entries) =>
-  entries.forEach((e) => {
-    if (!e.isIntersecting) return;
-    countIO.unobserve(e.target);
-    const end = +e.target.dataset.count;
-    if (reduce) return;
-    const start = performance.now();
-    const tick = (now) => {
-      const t = Math.min(1, (now - start) / 1400);
-      e.target.textContent = Math.round(end * (1 - Math.pow(1 - t, 4)));
-      if (t < 1) requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
-  })
-);
-counters.forEach((c) => countIO.observe(c));
+function drawSlide() {
+  const p = eased(slide), run = Math.max(0, track.scrollWidth - innerWidth), x = clamp((p - .03) / .94) * run;
+  track.style.transform = `translateX(${-x}px)`; rulerMark.style.left = `calc(${(x / Math.max(1, run)) * 100}% - ${(x / Math.max(1, run)) * 6}px)`;
+  let now = 1;
+  sheets.forEach((s, i) => { const left = s.offsetLeft - x; if (left < innerWidth * .5) now = i + 1; s.style.setProperty("--in", clamp((innerWidth - left) / (innerWidth * .75)).toFixed(3)); });
+  if (sheetNow.textContent !== String(now)) sheetNow.textContent = now;
+}
+/* A sheet reached with the keyboard scrolls the page to where it shows */
+track.addEventListener("focusin", (e) => { const s = e.target.closest(".sheet"); if (!s || reduce) return; const run = track.scrollWidth - innerWidth; scrollTo({ top: slide.offsetTop + (slide.offsetHeight - innerHeight) * (.03 + .94 * clamp(s.offsetLeft / run)) }); });
+
+function drawRest() {
+  const y = scrollY, H = innerHeight, probe = part2.getBoundingClientRect();
+  nav.classList.toggle("night", probe.top <= 40 && probe.bottom > 40);
+  nav.classList.toggle("solid", y > intro.offsetHeight && !(probe.top <= 40 && probe.bottom > 40) && (reduce || !(slide.getBoundingClientRect().top <= 40 && slide.getBoundingClientRect().bottom > H)));
+  if (visible(statement)) { const r = statement.getBoundingClientRect(), lit = Math.round(clamp((H * .85 - r.top) / (r.height + H * .35)) * words.length); words.forEach((w, i) => w.classList.toggle("lit", reduce || i < lit)); }
+  const r = rail.parentElement.getBoundingClientRect(), t = reduce ? 1 : clamp((H * .85 - r.top) / (H * .6));
+  rail.style.transform = `scaleX(${t})`; steps.forEach((s, i) => s.classList.toggle("lit", t >= i / steps.length + .02 || t === 1));
+  if (!reduce && visible(finalBox)) finalBox.style.setProperty("--turn", `${mix(-34, 6, clamp((H - finalBox.getBoundingClientRect().top) / (H * 1.6)))}deg`);
+}
+
+/* One loop: it runs on every frame only while the first scene is on screen, otherwise only after a scroll */
+let queued = false;
+function frame(now) {
+  queued = false; moving = false; step = Math.min(now - last, 50); last = now;
+  glideOn();
+  lean.x += (aim.x - lean.x) * .08; lean.y += (aim.y - lean.y) * .08;
+  const first = visible(intro);
+  if (first) drawIntro(now);
+  if (!reduce) { if (visible(part2)) drawSay(); else trail.delete(part2); if (visible(slide)) drawSlide(); else trail.delete(slide); }
+  if (!first) trail.delete(intro);
+  drawRest();
+  if (moving || (first && field && !reduce && !document.hidden)) wake();
+}
+function wake() { if (!queued) { queued = true; requestAnimationFrame(frame); } }
+addEventListener("scroll", wake, { passive: true }); addEventListener("resize", wake); addEventListener("load", wake); document.addEventListener("visibilitychange", wake);
+if (fine) addEventListener("pointermove", (e) => { aim.x = (e.clientX / innerWidth - .5) * 2; aim.y = -(e.clientY / innerHeight - .5) * 2; }, { passive: true });
+wake();
 
 /* Terminal types itself out, then loops */
 const term = $(".term code");
@@ -217,7 +188,6 @@ if (term) {
   });
   termIO.observe(term);
 }
-
 
 const PLAIN_NOTES = {
   "Macs are not supported.": "AerOS doesn't run on Macs.",
@@ -318,8 +288,8 @@ const grid = $(".compat-grid");
 if (grid) {
   const items = $$(".compat-item", grid);
   items.forEach((it) => {
-    const pill = $(".pill", it);
-    it.dataset.s = pill.classList.contains("pill-yes") ? "yes" : pill.classList.contains("pill-exp") ? "exp" : "no";
+    const pill = $(".state", it);
+    it.dataset.s = pill.classList.contains("yes") ? "yes" : pill.classList.contains("exp") ? "exp" : "no";
   });
   const empty = document.createElement("p");
   empty.className = "compat-empty";
@@ -356,12 +326,12 @@ if (grid) {
 }
 
 /* Theme: toggle with a circular reveal from the button */
-const root = document.documentElement;
 const themeMeta = $('meta[name="theme-color"]');
 function applyTheme(t) {
   root.setAttribute("data-theme", t);
-  themeMeta.setAttribute("content", t === "dark" ? "#000000" : "#ffffff");
+  themeMeta.setAttribute("content", t === "dark" ? "#141618" : "#a9adb0");
   $$(".theme").forEach((b) => b.setAttribute("aria-label", t === "dark" ? "Switch to light mode" : "Switch to dark mode"));
+  if (field) { field.colors(); wake(); }
   try {
     localStorage.setItem("aeros-theme", t);
   } catch (e) {}
@@ -384,68 +354,6 @@ $$(".theme").forEach((btn) =>
   })
 );
 
-/* Hero: the laptop starts tipped back and settles as you scroll */
-const stage = $(".tilt-stage");
-const statement = $(".statement-text");
-const toTop = $(".to-top");
-let words = [];
-if (statement && !reduce) {
-  statement.innerHTML = statement.textContent
-    .split(/\s+/)
-    .map((w) => `<span class="sw">${w}</span>`)
-    .join(" ");
-  words = $$(".sw", statement);
-}
-function scrollFx() {
-  const y = window.scrollY;
-  if (stage && !reduce) {
-    const t = Math.min(1, y / (innerHeight * 0.55));
-    stage.style.transform = `perspective(1600px) rotateX(${(1 - t) * 16}deg) scale(${0.9 + t * 0.1})`;
-  }
-  if (words.length) {
-    const r = statement.getBoundingClientRect();
-    const t = Math.min(1, Math.max(0, (innerHeight * 0.85 - r.top) / (r.height + innerHeight * 0.35)));
-    const lit = Math.round(t * words.length);
-    words.forEach((w, i) => w.classList.toggle("lit", i < lit));
-  }
-  toTop.classList.toggle("show", y > innerHeight * 1.5);
-}
-window.addEventListener("scroll", scrollFx, { passive: true });
-window.addEventListener("resize", scrollFx);
-scrollFx();
-
-/* Section labels decode when they appear */
-const glyphs = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/#*";
-function scramble(el) {
-  const final = el.textContent;
-  let frame = 0;
-  const total = 22;
-  el.classList.add("scramble");
-  const tick = () => {
-    frame++;
-    el.textContent = [...final]
-      .map((ch, i) => {
-        if (ch === " " || i < (frame / total) * final.length) return ch;
-        return glyphs[(Math.random() * glyphs.length) | 0];
-      })
-      .join("");
-    if (frame < total) requestAnimationFrame(tick);
-    else el.textContent = final;
-  };
-  requestAnimationFrame(tick);
-}
-if (!reduce) {
-  const kio = new IntersectionObserver((entries) =>
-    entries.forEach((e) => {
-      if (!e.isIntersecting) return;
-      kio.unobserve(e.target);
-      setTimeout(() => scramble(e.target), 150);
-    }),
-    { threshold: 1 }
-  );
-  $$(".kicker").forEach((k) => kio.observe(k));
-}
-
 /* Footer wordmark letters rise in */
 const mark = $(".wordmark");
 if (mark) {
@@ -457,20 +365,6 @@ if (mark) {
     }
   }, { threshold: 0.3 }).observe(mark);
 }
-
-/* Download buttons acknowledge the click */
-$$('a[href$="AerOS-Setup.exe"]').forEach((a) =>
-  a.addEventListener("click", () => {
-    if (a.dataset.busy) return;
-    a.dataset.busy = "1";
-    const html = a.innerHTML;
-    a.innerHTML = '<svg class="ico" viewBox="0 0 24 24"><path d="M6 12.5l4 4 8-9"/></svg>Starting download';
-    setTimeout(() => {
-      a.innerHTML = html;
-      delete a.dataset.busy;
-    }, 3200);
-  })
-);
 
 /* Plain English: swap technical wording for everyday language */
 const plainButtons = $$(".plain");
@@ -518,11 +412,6 @@ plainButtons.forEach((b) =>
   b.addEventListener("click", () => setPlain(!root.classList.contains("plain-on"), true))
 );
 
-/* Boot intro: shown once per visit */
-try {
-  sessionStorage.setItem("aeros-boot", "1");
-} catch (e) {}
-
 /* The AerOS cursor: follows the pointer exactly, inverts over anything clickable */
 const pointer = $(".cursor");
 if (pointer && fine && !reduce) {
@@ -540,7 +429,7 @@ if (pointer && fine && !reduce) {
     pointer.classList.add("on");
     const t = e.target instanceof Element ? e.target : null;
     pointer.classList.toggle("text", !!(t && t.closest('input[type="search"], input[type="text"], textarea')));
-    pointer.classList.toggle("hover", !!(t && t.closest("a, button, summary, label, .tab, .chip, .seg button, input[type=range]")));
+    pointer.classList.toggle("hover", !!(t && t.closest("a, button, summary, label, input[type=range]")));
     place();
   });
   const settle = () => {
@@ -553,36 +442,6 @@ if (pointer && fine && !reduce) {
   window.addEventListener("pointerdown", () => pointer.classList.add("down"));
   window.addEventListener("pointerup", () => pointer.classList.remove("down"));
 }
-
-/* Nav: a soft pill slides to the link under the pointer */
-const links = $(".nav-links");
-if (links && fine) {
-  const pill = document.createElement("span");
-  pill.className = "nav-pill";
-  links.prepend(pill);
-  $$("a", links).forEach((a) =>
-    a.addEventListener("pointerenter", () => {
-      pill.style.left = `${a.offsetLeft - 12}px`;
-      pill.style.width = `${a.offsetWidth + 24}px`;
-    })
-  );
-}
-
-/* Buttons ripple from where you click */
-$$(".btn").forEach((btn) =>
-  btn.addEventListener("pointerdown", (e) => {
-    if (reduce) return;
-    const r = btn.getBoundingClientRect();
-    const size = Math.max(r.width, r.height) * 2.2;
-    const dot = document.createElement("span");
-    dot.className = "ripple";
-    dot.style.width = dot.style.height = `${size}px`;
-    dot.style.left = `${e.clientX - r.left - size / 2}px`;
-    dot.style.top = `${e.clientY - r.top - size / 2}px`;
-    btn.append(dot);
-    setTimeout(() => dot.remove(), 750);
-  })
-);
 
 /* Type "aeros" anywhere: it rains leaves */
 let typed = "";

@@ -1,15 +1,17 @@
 #!/bin/sh
+# For Linux images up to AerOS 0.2.0; the browser now uses Debian's own
+# WebKitGTK (tools/guest-web.sh). Kept because those images are out there.
 # Compiles WPE WebKit and the Cog browser shell from Debian 13's source
 # packages, so the binaries match the libraries of AerOS's Debian userland.
 # Run inside WSL Debian 13 as root:
-#   wsl -d Debian -u root -- sh /mnt/c/Users/hkvla/AerOS/tools/build-webkit.sh
+#   wsl -d Debian -u root -- sh /mnt/c/Users/<you>/AerOS/tools/build-webkit.sh
 # The .deb packages land in build/webkit. JOBS (default 4) bounds the
 # parallel compiles; each WebKit unit can take 2 GiB. SWAP=0 skips the
 # swap file (containers, such as tools/webkit-ci, cannot add one).
 # COG_ONLY=1 rebuilds only Cog against the WebKit packages already in $WORK.
 set -eu
 
-OUT=${OUT:-/mnt/c/Users/hkvla/AerOS/build/webkit}
+OUT=${OUT:-$(cd "$(dirname "$0")/.." && pwd)/build/webkit}
 WORK=${WORK:-/root/webkit-build}
 JOBS=${JOBS:-4}
 SWAP=${SWAP:-8G}

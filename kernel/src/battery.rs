@@ -12,6 +12,8 @@ const REFRESH_NS: u64 = 30_000_000_000;
 pub struct Level {
     pub percent: u8,
     pub charging: bool,
+    /// It runs the machine now. A full battery on mains does neither.
+    pub discharging: bool,
     /// Until empty (or full while charging), when the firmware says.
     pub minutes: Option<u32>,
     /// What a full charge holds now, as a share of what it held new.
@@ -87,6 +89,7 @@ pub fn level(now: u64) -> Option<Level> {
                 level = Some(Level {
                     percent,
                     charging: battery.charging,
+                    discharging: battery.discharging,
                     minutes: battery.minutes(),
                     health,
                     cycles: battery.cycles,
@@ -112,6 +115,51 @@ pub fn level(now: u64) -> Option<Level> {
     level
 }
 
+/// Whether the machine runs from its battery now.
+pub fn in_use(now: u64) -> bool {
+    drains(level(now))
+}
+
+fn drains(level: Option<Level>) -> bool {
+    level.is_some_and(|level| level.discharging)
+}
+
+/// A full battery on mains is "Full" and not in use; one that runs the
+/// machine is in use at any charge; no battery is never in use.
+#[cfg_attr(not(feature = "boot-test"), allow(dead_code))]
+pub fn self_test() -> bool {
+    let with = |percent, charging, discharging| {
+        Some(Level {
+            percent,
+            charging,
+            discharging,
+            minutes: discharging.then_some(130),
+            health: None,
+            cycles: None,
+            charge_mw: None,
+        })
+    };
+    let says = |level, wanted: &str| {
+        let mut text = alloc::string::String::new();
+        describe(level, &mut text);
+        text == wanted
+    };
+    let used = drains(with(100, false, true))
+        && drains(with(40, false, true))
+        && !drains(with(100, false, false))
+        && !drains(with(40, true, false))
+        && !drains(None);
+    let text = says(with(100, false, false), "Full")
+        && says(with(100, false, true), "100%, 2h 10m left")
+        && says(with(40, true, false), "40%, charging")
+        && says(None, "No battery");
+    crate::serial::format(format_args!(
+        "AEROS_BATTERY_STATE used={used} text={text} verified={}\n",
+        used && text
+    ));
+    used && text
+}
+
 /// "Health 87%, 312 cycles" (or nothing known).
 pub fn describe_health(level: Option<Level>, out: &mut impl Write) {
     let Some(level) = level else {
@@ -128,7 +176,7 @@ pub fn describe_health(level: Option<Level>, out: &mut impl Write) {
 pub fn describe(level: Option<Level>, out: &mut impl Write) {
     let _ = match level {
         None => write!(out, "No battery"),
-        Some(level) if level.charging && level.percent >= 100 => write!(out, "Full"),
+        Some(level) if !level.discharging && level.percent >= 100 => write!(out, "Full"),
         Some(level) if level.charging => write!(out, "{}%, charging", level.percent),
         Some(Level {
             percent,

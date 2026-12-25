@@ -5,6 +5,7 @@
 #include <linux/module.h>
 #include <linux/rbtree_augmented.h>
 #include <linux/slab.h>
+#include <aeros/ops.h>
 
 #define NODES 256
 
@@ -121,5 +122,5 @@ static int __init rbtree_selftest(void)
 	return 0;
 }
 
-module_init(rbtree_selftest);
+selftest_init(rbtree_selftest);
 MODULE_LICENSE("MIT");
